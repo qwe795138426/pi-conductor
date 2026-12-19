@@ -134,7 +134,6 @@ async function runSession(
   const output = new SessionOutput((event) => options.onActivity?.(event));
   const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
   const recordRoleFailure = (failure: ReturnType<typeof classifyFailure>) => {
-    if (role === "worker") return;
     const ref = sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined);
     if (!ref) return;
     options.onOutcome?.({ modelRef: ref, sessionId, failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });

@@ -606,7 +606,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
 
   if (workerResult.status !== "done") {
     const workerFailure = classifyFailure(workerResult.error ?? workerResult.summary, workerResult.timedOut);
-    if (workerResult.model && workerResult.status !== "blocked") {
+    if (workerResult.model && workerResult.status !== "blocked" && (workerResult as { errorCode?: string }).errorCode === undefined) {
       ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), failure: true, quotaExhausted: workerFailure.code === "quota_exhausted" });
     }
     transition(ctx, {
