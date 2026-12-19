@@ -202,7 +202,7 @@ async function runSession(
         timedOut: true,
         error: `${role} session timed out after ${request.timeoutMs}ms${output.describeFailure() ? " (" + output.describeFailure() + ")" : ""}`,
         errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
-        model: sessionResult.capabilities.model?.ref,
+        model: sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined),
         thinkingLevel: sessionResult.capabilities.thinkingLevel,
         startedAt,
         endedAt: new Date().toISOString(),
