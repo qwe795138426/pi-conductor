@@ -10,6 +10,9 @@ export interface NormalizedWorkerResult {
   model?: string;
   thinkingLevel?: string;
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
   timedOut: boolean;
 }
 
@@ -34,6 +37,9 @@ export function normalizeWorkerResult(result: RunnerResult, fallbackSummary = ""
     model: result.model,
     thinkingLevel: result.thinkingLevel,
     error: result.error ?? (result.timedOut ? "worker timed out" : undefined),
+    errorCode: result.errorCode,
+    retryable: result.retryable,
+    retryAfterMs: result.retryAfterMs,
     timedOut: result.timedOut === true,
   };
 }
