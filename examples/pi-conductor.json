@@ -158,7 +158,8 @@
     "baseDelayMs": 2000,
     "maxAgentDelayMs": 60000,
     "providerMaxRetries": 0,
-    "providerMaxRetryDelayMs": 60000
+    "providerMaxRetryDelayMs": 60000,
+    "quotaCooldownMs": 300000
   },
   "artifacts": {
     "root": "tmp/pi-conductor",

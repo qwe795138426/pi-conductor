@@ -71,7 +71,7 @@ const ROUTING_KEYS = [
   "priority",
   "exclude",
 ] as const;
-const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs"] as const;
+const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
 const RATE_LIMIT_KEYS = ["default", "providers", "models"] as const;
 const RATE_LIMIT_RULE_KEYS = ["rpm", "adaptive", "minRpm"] as const;
 const ARTIFACT_KEYS = ["root", "persistSessions"] as const;
@@ -198,6 +198,7 @@ export const DEFAULT_RETRY: RetryConfig = {
   maxAgentDelayMs: 60000,
   providerMaxRetries: 0,
   providerMaxRetryDelayMs: 60000,
+  quotaCooldownMs: 300000,
 };
 
 export const DEFAULT_RATE_LIMITS: RateLimitsConfig = {
@@ -473,6 +474,7 @@ export function validateConfigObject(
       if ("providerMaxRetries" in value.retry) checkPositiveInteger(value.retry.providerMaxRetries, "retry.providerMaxRetries", issues, true);
       if ("providerMaxRetryDelayMs" in value.retry) checkPositiveInteger(value.retry.providerMaxRetryDelayMs, "retry.providerMaxRetryDelayMs", issues, true);
       if ("providerTimeoutMs" in value.retry) checkPositiveInteger(value.retry.providerTimeoutMs, "retry.providerTimeoutMs", issues, true);
+      if ("quotaCooldownMs" in value.retry) checkPositiveInteger(value.retry.quotaCooldownMs, "retry.quotaCooldownMs", issues, true);
     }
   }
 

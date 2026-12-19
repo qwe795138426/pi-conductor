@@ -673,6 +673,7 @@ export class AdaptiveModelRouter {
   private readonly now: () => Date;
   private readonly sessions: Map<string, RouterSessionState>;
   private readonly decisions: RoutingDecision[] = [];
+  private readonly quotaCooldowns = new Map<string, number>();
 
   constructor(options: AdaptiveRouterOptions) {
     this.config = options.config;
@@ -753,6 +754,7 @@ export class AdaptiveModelRouter {
   private async isModelUsable(registry: ModelRegistryLike, model: ModelDescriptor): Promise<boolean> {
     if (model.api === "pi-virtual" || model.provider === "conductor") return false;
     if (isModelExcluded(model, this.config)) return false;
+    if (this.isQuotaCooling(modelRef(model))) return false;
     if (availabilityRank(model, undefined) >= 3) return false;
     const availableList = await tryModelList(
       typeof registry.getAvailable === "function" ? () => registry.getAvailable!() : undefined,
@@ -797,14 +799,15 @@ export class AdaptiveModelRouter {
     taskKind?: TaskKind,
   ): Promise<ModelDescriptor> {
     const candidates = await readRegistryCandidates(registry);
-    const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { taskKind });
+    const rankedAll = rankModelsForTier(candidates, tier, this.config, this.metrics, { taskKind });
+    const ranked = rankedAll.filter((candidate) => !this.isQuotaCooling(modelRef(candidate.model)));
     if (ranked.length === 0) {
       const diagnostics = [
         `${candidates.length} registry models`,
         `tier=${tier}`,
         `requirements=${JSON.stringify(this.config.tiers[tier] ?? {})}`,
       ];
-      throw new NoEligibleModelError(tier, diagnostics);
+      throw new NoEligibleModelError(tier, [...diagnostics, "all eligible models are in quota cooldown"]);
     }
     if (excludeRefs.length > 0) {
       const filtered = ranked.filter((candidate) => !excludeRefs.includes(modelRef(candidate.model)));
@@ -821,8 +824,9 @@ export class AdaptiveModelRouter {
     if (!registry) throw new NoModelRegistryError();
     if (options.allowUnavailable) {
       const candidates = await readRegistryCandidates(registry);
-      const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { allowUnavailable: true, taskKind: options.taskKind });
-      if (ranked.length === 0) throw new NoEligibleModelError(tier, [`${candidates.length} registry models`]);
+      const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { allowUnavailable: true, taskKind: options.taskKind })
+        .filter((candidate) => !this.isQuotaCooling(modelRef(candidate.model)));
+      if (ranked.length === 0) throw new NoEligibleModelError(tier, [`${candidates.length} registry models`, "all eligible models are in quota cooldown"]);
       const filtered = options.excludeRefs?.length
         ? ranked.filter((candidate) => !options.excludeRefs!.includes(modelRef(candidate.model)))
         : ranked;
@@ -893,11 +897,23 @@ export class AdaptiveModelRouter {
     }
   }
 
+  private isQuotaCooling(ref: string): boolean {
+    const until = this.quotaCooldowns.get(ref);
+    if (until === undefined) return false;
+    if (this.now().getTime() >= until) { this.quotaCooldowns.delete(ref); return false; }
+    return true;
+  }
+
   recordOutcome(outcome: RoutingOutcome): ModelReliabilityStats | undefined {
     let ref = outcome.modelRef;
     if (!ref && outcome.provider && outcome.id) ref = `${outcome.provider}/${outcome.id}`;
     if (!ref && outcome.sessionId) ref = this.sessions.get(outcome.sessionId)?.modelRef;
     if (!ref) return undefined;
+    if (outcome.quotaExhausted) {
+      this.quotaCooldowns.set(ref, this.now().getTime() + Math.max(0, this.config.retry.quotaCooldownMs ?? 300000));
+    } else if (outcome.success) {
+      this.quotaCooldowns.delete(ref);
+    }
     const stats = this.metrics.record(ref, outcome);
     if (outcome.sessionId) {
       const state = this.sessions.get(outcome.sessionId);

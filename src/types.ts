@@ -109,6 +109,7 @@ export interface RetryConfig {
   providerMaxRetries: number;
   providerMaxRetryDelayMs: number;
   providerTimeoutMs?: number;
+  quotaCooldownMs: number;
 }
 
 export interface RoutingConfig {
@@ -311,6 +312,7 @@ export interface RoutingOutcome {
   thinkingLevel?: string;
   error?: string;
   taskId?: string;
+  quotaExhausted?: boolean;
 }
 
 export interface ModelReliabilityStats {

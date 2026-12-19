@@ -507,7 +507,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     }
     if (result.model && result.status !== "blocked") {
       const failure = Boolean(timedOut || result.timedOut || result.status === "failed" || result.status === "partial");
-      options.onOutcome?.({ modelRef: result.model, taskKind: taskCategory(task), success: !failure, failure });
+      options.onOutcome?.({ modelRef: result.model, taskKind: taskCategory(task), success: !failure, failure, quotaExhausted: result.errorCode === "quota_exhausted" });
     }
     if (timedOut || result.timedOut) {
       taskState.status = "failed";

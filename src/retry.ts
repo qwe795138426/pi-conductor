@@ -1,7 +1,7 @@
 import type { RetryConfig } from "./types.ts";
 
 export interface FailureClassification {
-  code: "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
+  code: "quota_exhausted" | "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
   retryable: boolean;
   retryAfterMs?: number;
 }
@@ -10,11 +10,17 @@ export function classifyFailure(message?: string, timedOut = false): FailureClas
   const text = message ?? "";
   const retryAfterMs = extractRetryAfterMs(text);
   if (/cancel(?:led|ed)|abort(?:ed)?/i.test(text)) return { code: "cancelled", retryable: false };
+  if (isQuotaExhausted(text)) return { code: "quota_exhausted", retryable: true };
   if (isRateLimitError(text)) return { code: "rate_limit", retryable: true, retryAfterMs };
   if (timedOut || /timed?\s*out|timeout/i.test(text)) return { code: "timeout", retryable: true, retryAfterMs };
   if (/empty response|empty output/i.test(text)) return { code: "empty_response", retryable: true };
   if (/error|failed|unavailable|overloaded|5\d\d|ECONN|ENOTFOUND|EAI_AGAIN/i.test(text)) return { code: "provider_error", retryable: true };
   return { code: "unknown", retryable: false };
+}
+
+export function isQuotaExhausted(message?: string): boolean {
+  if (!message) return false;
+  return /(?:insufficient[_ ]quota|quota[_ ]exceeded|out of budget|billing|usage limit|balance|余额不足|额度不足|欠费|subscription[_ ]sharing[_ ]usage[_ ]limit)/i.test(message);
 }
 
 export function isRateLimitError(message?: string): boolean {

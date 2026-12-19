@@ -185,7 +185,8 @@ pi install ./pi-conductor
 - **执行与预算**：reviewer 拒绝触发有界 rework 和 `fast → standard → strong` 升级；worker 失败按 `maxAttemptsPerTask` 重试/升级；强制 `maxIterations`、`maxWaves`、`maxTurnsPerTask` 与时间限制。
 - **失败传播**：session runner 会把超时、限流、provider 错误、空响应分类为结构化 `errorCode`/`retryable`/`retryAfterMs`，写入 task artifact 和事件；planner 在 replan 时收到 blocked/failed 任务及错误详情，可据此拆分、调整依赖或重新定义任务，而不是盲重试。
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。
-- **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
+- **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`、`retry.quotaCooldownMs`；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
+- **额度耗尽**：`quota_exhausted` 与临时 `rate_limit` 分开处理；额度耗尽的模型会进入 `retry.quotaCooldownMs` 冷却（默认 5 分钟），自动路由/重试会切换到其他未被拒绝的模型；全部冷却时明确失败，不会反复请求已耗尽额度的模型。
 - **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，避免单个 worker 多轮工具调用绕过 RPM。
 - **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；命中的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
 - **持久化与恢复**：run 目录写入 `state.json`、`TASKS.json`、`TODO.md`、`events.jsonl`、`report.md`、逐任务 artifacts；`resumeGoal()` 从检查点继续未完成任务。
