@@ -1,6 +1,7 @@
 import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
+import { getMessageBus, messageFilePath, formatMessageForPrompt, type AgentMessage } from "../messaging.ts";
 import { createIsolatedWorkerSession } from "../session.ts";
 import type { ConductorConfig, ModelDescriptor, ModelRegistryLike, PiSdkLike, RoleConfig } from "../types.ts";
 import { GoalOutputError, buildGoalReviewerPrompt, buildPlannerPrompt, buildReviewerPrompt, buildWorkerPrompt, extractStructuredOutput, parseTaskResultBlock } from "./prompts.ts";
@@ -133,12 +134,17 @@ async function runSession(
 
   const output = new SessionOutput((event) => options.onActivity?.(event));
   const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
+  const recipient = taskId ? `${role}:${taskId}` : role;
+  const messageBus = request.artifactDir && typeof sessionResult.session.steer === "function"
+    ? getMessageBus(messageFilePath(request.artifactDir))
+    : undefined;
   const recordRoleFailure = (failure: ReturnType<typeof classifyFailure>) => {
     const ref = sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined);
     if (!ref) return;
     options.onOutcome?.({ modelRef: ref, sessionId, failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
   };
   let unsubscribe: (() => void) | undefined;
+  let unsubscribeBus: (() => void) | undefined;
   try {
     unsubscribe = sessionResult.session.subscribe?.(output.receive);
     let timedOut = false;
@@ -160,8 +166,12 @@ async function runSession(
           request.signal.addEventListener("abort", onAbort, { once: true });
         }
       });
+      const promptPromise = Promise.resolve(sessionResult.session.prompt?.(promptText));
+      unsubscribeBus = messageBus?.subscribe(recipient, async (message: AgentMessage) => {
+        await sessionResult.session.steer?.(formatMessageForPrompt(message));
+      });
       const outcome = await Promise.race([
-        Promise.resolve(sessionResult.session.prompt?.(promptText)).then(() => "done" as const),
+        promptPromise.then(() => "done" as const),
         new Promise<"timeout">((resolve) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -235,6 +245,7 @@ async function runSession(
       endedAt: new Date().toISOString(),
     };
   } finally {
+    unsubscribeBus?.();
     unsubscribe?.();
     await sessionResult.dispose();
   }

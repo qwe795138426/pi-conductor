@@ -24,6 +24,7 @@ export interface AgentMessage {
   requiresReply: boolean;
   status: AgentMessageStatus;
   createdAt: string;
+  deliveredTo?: string[];
   deliveredAt?: string;
   acknowledgedAt?: string;
   resolvedAt?: string;
@@ -65,6 +66,13 @@ function clean(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function recipientMatches(message: AgentMessage, recipient: string): boolean {
+  if (message.to === recipient || message.cc.includes(recipient) || message.to === "all") return true;
+  const taskId = recipient.startsWith("worker:") ? recipient.slice("worker:".length) : recipient.startsWith("task:") ? recipient.slice("task:".length) : undefined;
+  if (taskId && (message.to === `task:${taskId}` || message.to === `worker:${taskId}`)) return true;
+  return false;
+}
+
 function priorityRank(priority: AgentMessagePriority): number {
   return priority === "critical" ? 0 : priority === "urgent" ? 1 : 2;
 }
@@ -102,12 +110,16 @@ export class MessageStore {
   list(filter: MessageFilter = {}): AgentMessage[] {
     return this.readRaw()
       .filter((message) => {
-        if (filter.to && message.to !== filter.to && !message.cc.includes(filter.to) && message.to !== "all") return false;
+        if (filter.to && !recipientMatches(message, filter.to)) return false;
         if (filter.from && message.from !== filter.from) return false;
         if (filter.taskId && message.taskId !== filter.taskId) return false;
         if (filter.kind && message.kind !== filter.kind) return false;
         if (filter.threadId && message.threadId !== filter.threadId) return false;
-        if (filter.unreadOnly && message.status !== "queued") return false;
+        if (filter.unreadOnly) {
+          if (filter.to) {
+            if (message.deliveredTo?.includes(filter.to)) return false;
+          } else if (message.status !== "queued") return false;
+        }
         return true;
       })
       .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority) || a.seq - b.seq);
@@ -154,10 +166,12 @@ export class MessageStore {
     const set = new Set(ids);
     let changed = 0;
     for (const message of this.readRaw()) {
-      if (!set.has(message.id) || message.status !== "queued") continue;
+      if (!set.has(message.id)) continue;
+      const already = recipient ? message.deliveredTo?.includes(recipient) ?? false : message.status !== "queued";
+      if (already) continue;
       message.status = "delivered";
       message.deliveredAt = this.now().toISOString();
-      if (recipient && message.to !== recipient) message.cc = [...new Set([...message.cc, recipient])];
+      if (recipient) message.deliveredTo = [...new Set([...(message.deliveredTo ?? []), recipient])];
       this.append(message);
       changed += 1;
     }
@@ -216,4 +230,149 @@ export function messageFilePath(runDir: string): string {
 export function formatMessageForPrompt(message: AgentMessage): string {
   const reply = message.requiresReply ? " [reply requested]" : "";
   return `[${message.kind}/${message.priority}${reply}] from ${message.from} to ${message.to}: ${message.subject} — ${message.body}`;
+}
+
+export interface MessageMatch {
+  from?: string;
+  kind?: AgentMessageKind;
+  taskId?: string;
+  threadId?: string;
+}
+
+type MessageHandler = (message: AgentMessage) => Promise<unknown> | unknown;
+
+const liveBuses = new Map<string, MessageBus>();
+
+/** Event-driven in-process bus. The JSONL store is an audit trail, not the delivery mechanism. */
+export class MessageBus {
+  readonly filePath: string;
+  readonly store: MessageStore;
+  private readonly subscribers = new Map<string, Set<{ handler: MessageHandler; match?: MessageMatch }>>();
+  private readonly now: () => Date;
+  private connectionSeq = 0;
+
+  constructor(filePath: string, options: MessageStoreOptions = {}) {
+    this.filePath = path.resolve(filePath);
+    this.now = options.now ?? (() => new Date());
+    this.store = new MessageStore(this.filePath, { now: this.now });
+  }
+
+  send(input: SendAgentMessageInput): AgentMessage {
+    const message = this.store.send(input);
+    void this.route(message);
+    return message;
+  }
+
+  /** Method-call semantics: a formal request expecting a correlated reply. */
+  call(input: Omit<SendAgentMessageInput, "kind" | "requiresReply"> & { kind?: AgentMessageKind }): AgentMessage {
+    return this.send({ ...input, kind: input.kind ?? "request", requiresReply: true });
+  }
+
+  /** Signal semantics: broadcast to every current subscriber (and future readers via audit log). */
+  signal(input: Omit<SendAgentMessageInput, "to" | "kind" | "requiresReply"> & { to?: string }): AgentMessage {
+    return this.send({ ...input, to: input.to ?? "all", kind: "broadcast", requiresReply: false });
+  }
+
+  reply(parentId: string, input: Omit<SendAgentMessageInput, "replyTo" | "threadId">): AgentMessage | undefined {
+    const parent = this.store.list().find((message) => message.id === parentId);
+    if (!parent) return undefined;
+    const reply = this.store.reply(parentId, input);
+    if (reply) void this.route(reply);
+    return reply;
+  }
+
+  /** D-Bus style connection: unique id + well-known name + method/signal helpers. */
+  connect(name: string) {
+    const id = `:1.${++this.connectionSeq}`;
+    const unsubscribers = new Set<() => void>();
+    return {
+      id,
+      name,
+      send: (input: Omit<SendAgentMessageInput, "from">) => this.send({ ...input, from: name }),
+      call: (input: Omit<SendAgentMessageInput, "from" | "kind" | "requiresReply">) => this.call({ ...input, from: name }),
+      signal: (input: Omit<SendAgentMessageInput, "from" | "to" | "kind" | "requiresReply">) => this.signal({ ...input, from: name }),
+      reply: (parentId: string, input: Omit<SendAgentMessageInput, "from" | "replyTo" | "threadId">) => this.reply(parentId, { ...input, from: name }),
+      subscribe: (handler: MessageHandler, match?: MessageMatch) => {
+        const off = this.subscribe(name, handler, match);
+        unsubscribers.add(off);
+        return () => { unsubscribers.delete(off); off(); };
+      },
+      close: () => { for (const off of [...unsubscribers]) off(); },
+    };
+  }
+
+  subscribe(recipient: string, handler: MessageHandler, match?: MessageMatch): () => void {
+    const key = clean(recipient);
+    if (!key) throw new Error("recipient is required");
+    let handlers = this.subscribers.get(key);
+    if (!handlers) this.subscribers.set(key, handlers = new Set());
+    const entry = { handler, match };
+    handlers.add(entry);
+    void this.flush(key);
+    return () => {
+      handlers?.delete(entry);
+      if (handlers?.size === 0) this.subscribers.delete(key);
+    };
+  }
+
+  hasSubscriber(recipient: string): boolean {
+    return (this.subscribers.get(recipient)?.size ?? 0) > 0;
+  }
+
+  inbox(recipient: string, options: { unreadOnly?: boolean } = {}): AgentMessage[] {
+    return this.store.inbox(recipient, options);
+  }
+
+  list(filter: MessageFilter = {}): AgentMessage[] {
+    return this.store.list(filter);
+  }
+
+  private matches(message: AgentMessage, recipient: string, match?: MessageMatch): boolean {
+    if (!recipientMatches(message, recipient)) return false;
+    if (match?.from && message.from !== match.from) return false;
+    if (match?.kind && message.kind !== match.kind) return false;
+    if (match?.taskId && message.taskId !== match.taskId) return false;
+    if (match?.threadId && message.threadId !== match.threadId) return false;
+    return true;
+  }
+
+  private async route(message: AgentMessage): Promise<void> {
+    const deliveries: Array<Promise<void>> = [];
+    for (const [recipient, entries] of this.subscribers) {
+      if (!this.matches(message, recipient)) continue;
+      deliveries.push(this.deliver(recipient, message, entries));
+    }
+    await Promise.all(deliveries);
+  }
+
+  private async flush(recipient: string): Promise<void> {
+    const entries = this.subscribers.get(recipient);
+    if (!entries || entries.size === 0) return;
+    const messages = this.store.inbox(recipient, { unreadOnly: true });
+    for (const message of messages) await this.deliver(recipient, message, entries);
+  }
+
+  private async deliver(recipient: string, message: AgentMessage, entries: Set<{ handler: MessageHandler; match?: MessageMatch }>): Promise<void> {
+    if (message.deliveredTo?.includes(recipient)) return;
+    const matching = [...entries].filter((entry) => this.matches(message, recipient, entry.match));
+    if (matching.length === 0) return;
+    this.store.markDelivered([message.id], recipient);
+    for (const entry of matching) {
+      try { await entry.handler(message); } catch { /* A failed subscriber must not break the bus. */ }
+    }
+  }
+}
+
+export function getMessageBus(filePath: string, options: MessageStoreOptions = {}): MessageBus {
+  const key = path.resolve(filePath);
+  let bus = liveBuses.get(key);
+  if (!bus) {
+    bus = new MessageBus(key, options);
+    liveBuses.set(key, bus);
+  }
+  return bus;
+}
+
+export function resetMessageBusesForTests(): void {
+  liveBuses.clear();
 }

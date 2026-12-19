@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { loadFilteredMcpConfig } from "./mcp-config.ts";
 import { parseRetryAfterHeader } from "./rate-limit.ts";
 import { DEFAULT_RETRY, READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
-import { MessageStore, messageFilePath, formatMessageForPrompt, type AgentMessageKind, type AgentMessagePriority } from "./messaging.ts";
+import { getMessageBus, messageFilePath, type AgentMessageKind, type AgentMessagePriority } from "./messaging.ts";
 import { modelRef, resolveThinkingForModel } from "./model-router.ts";
 import {
   type ConductorConfig,
@@ -477,7 +477,7 @@ function sanitizeFilePart(value: string): string {
 function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?: string) {
   return (pi: { registerTool?(definition: Record<string, unknown>): unknown }) => {
     if (typeof pi.registerTool !== "function") return;
-    const store = new MessageStore(messageFilePath(artifactDir));
+    const bus = getMessageBus(messageFilePath(artifactDir));
     const sender = taskId ? `${role}:${taskId}` : role;
     const priorities = ["routine", "urgent", "critical"] as const;
     const normalizePriority = (value: unknown): AgentMessagePriority =>
@@ -485,7 +485,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
     pi.registerTool({
       name: "request_help",
       label: "Request Help",
-      description: "Send a formal upward request for help or coordination to the orchestrator/planner. Returns a message id and thread id; use check_messages for replies.",
+      description: "Send a formal upward request for help or coordination to the orchestrator/planner. Returns a message id and thread id; replies are pushed into this session automatically.",
       parameters: Type.Object({
         question: Type.String({ description: "What help or decision is needed" }),
         to: Type.Optional(Type.String({ description: "Recipient: orchestrator (default), planner, user, or task:<id>" })),
@@ -495,7 +495,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
       async execute(_id: string, params: Record<string, unknown>) {
         const body = typeof params.question === "string" ? params.question.trim() : "";
         if (!body) return { content: [{ type: "text", text: "question is required" }], details: { isError: true } };
-        const message = store.send({
+        const message = bus.call({
           from: sender,
           to: typeof params.to === "string" && params.to.trim() ? params.to.trim() : "orchestrator",
           cc: ["planner"],
@@ -505,11 +505,10 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
           body,
           taskId,
           phase: "execute",
-          requiresReply: true,
           metadata: { category: typeof params.category === "string" ? params.category : "clarification" },
         });
         return {
-          content: [{ type: "text", text: `Request queued (${message.id}, thread ${message.threadId}) to ${message.to}. Continue your task or call check_messages for replies.` }],
+          content: [{ type: "text", text: `Request queued (${message.id}, thread ${message.threadId}) to ${message.to}. Replies will be pushed into this session automatically.` }],
           details: { messageId: message.id, threadId: message.threadId, status: message.status, to: message.to },
         };
       },
@@ -532,7 +531,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
         const kinds = ["memo", "request", "response", "escalation", "decision", "broadcast"] as const;
         const kind = typeof params.kind === "string" && (kinds as readonly string[]).includes(params.kind)
           ? params.kind as AgentMessageKind : "memo";
-        const message = store.send({
+        const message = bus.send({
           from: sender,
           to: typeof params.to === "string" && params.to.trim() ? params.to.trim() : "orchestrator",
           cc: Array.isArray(params.cc) ? params.cc.filter((item): item is string => typeof item === "string") : [],
@@ -547,25 +546,6 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
         return {
           content: [{ type: "text", text: `Message queued (${message.id}, thread ${message.threadId}) to ${message.to}.` }],
           details: { messageId: message.id, threadId: message.threadId, status: message.status, to: message.to },
-        };
-      },
-    });
-    pi.registerTool({
-      name: "check_messages",
-      label: "Check Messages",
-      description: "Read messages addressed to this worker/task from the run mailroom. Marks returned messages as delivered.",
-      parameters: Type.Object({
-        unreadOnly: Type.Optional(Type.Boolean({ description: "Only queued messages (default true)" })),
-        threadId: Type.Optional(Type.String({ description: "Filter by thread id" })),
-      }),
-      async execute(_id: string, params: Record<string, unknown>) {
-        const messages = store.inbox(sender, { unreadOnly: params.unreadOnly !== false }).filter((message) =>
-          !(typeof params.threadId === "string" && params.threadId.trim() && message.threadId !== params.threadId.trim())
-        );
-        if (messages.length > 0) store.markDelivered(messages.map((message) => message.id), sender);
-        return {
-          content: [{ type: "text", text: messages.length > 0 ? messages.map(formatMessageForPrompt).join("\n") : "No messages." }],
-          details: { messages: messages.map((message) => ({ id: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind, priority: message.priority, subject: message.subject, body: message.body, requiresReply: message.requiresReply })) },
         };
       },
     });
@@ -640,7 +620,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     thinkingLevel = resolveThinkingForModel(model, tier, config, role).effective;
   }
 
-  const messagingTools = options.artifactDir ? ["request_help", "send_message", "check_messages"] : [];
+  const messagingTools = options.artifactDir ? ["request_help", "send_message"] : [];
   if (messagingTools.length > 0) {
     grants.tools = dedupe([...grants.tools, ...messagingTools]);
     grants.directTools = dedupe([...grants.directTools, ...messagingTools]);
@@ -657,7 +637,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   };
   const baseSystemPrompt = options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities);
   const systemPrompt = messagingTools.length > 0
-    ? baseSystemPrompt + "\nCoordination tools: request_help, send_message, check_messages. Use request_help for upward help/escalation, send_message for peer coordination, check_messages to read replies."
+    ? baseSystemPrompt + "\nCoordination tools: request_help, send_message. Use request_help for upward help/escalation and send_message for peer coordination. Incoming messages are pushed into your session as steering; do not poll for them."
     : baseSystemPrompt;
 
   let resourceLoader = options.resourceLoader as ResourceLoaderLike | undefined;

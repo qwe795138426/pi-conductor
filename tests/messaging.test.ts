@@ -48,3 +48,29 @@ test("MessageStore broadcast and unread filters remain bounded to the run file",
     assert.equal(store.list({ kind: "escalation" }).length, 0);
   } finally { temp.cleanup(); }
 });
+
+test("MessageBus pushes live messages to subscribers, queues offline recipients, and supports call/reply/signal", async () => {
+  const temp = makeTempDir();
+  try {
+    const { MessageBus } = await import("../src/messaging.ts");
+    const bus = new MessageBus(messageFilePath(temp.dir));
+    const seen: string[] = [];
+    const offPlanner = bus.subscribe("planner", (message) => { seen.push(`planner:${message.subject}`); });
+    const call = bus.call({ from: "worker:T1", to: "planner", cc: ["orchestrator"], subject: "Need API decision", body: "v1 or v2?" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(seen, ["planner:Need API decision"]);
+    assert.ok(bus.inbox("planner", { unreadOnly: true }).length === 0);
+    const reply = bus.reply(call.id, { from: "planner", to: "worker:T1", body: "Keep v2" });
+    assert.equal(reply?.threadId, call.threadId);
+    const offline = bus.signal({ from: "orchestrator", body: "Freeze API", to: "worker:T2" });
+    assert.equal(bus.inbox("worker:T2", { unreadOnly: true }).length, 1);
+    const workerSeen: string[] = [];
+    const offWorker = bus.subscribe("worker:T2", (message) => { workerSeen.push(message.body); });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(workerSeen, ["Freeze API"]);
+    assert.equal(bus.inbox("worker:T2", { unreadOnly: true }).length, 0);
+    assert.equal(offline.kind, "broadcast");
+    offPlanner();
+    offWorker();
+  } finally { temp.cleanup(); }
+});

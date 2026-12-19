@@ -397,6 +397,7 @@ export interface WorkerSessionLike {
   getActiveToolNames?(): string[];
   subscribe?(listener: (event: unknown) => void): () => void;
   prompt?(...args: unknown[]): unknown;
+  steer?(text: string, images?: unknown[], options?: unknown): unknown;
   sessionId?: string;
   sessionFile?: string;
 }

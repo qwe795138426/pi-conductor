@@ -1,6 +1,7 @@
 import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
+import { getMessageBus, messageFilePath, formatMessageForPrompt, type AgentMessage } from "../messaging.ts";
 import { createIsolatedWorkerSession } from "../session.ts";
 import type { ConductorConfig, ModelDescriptor, ModelRegistryLike, PiSdkLike, RoleConfig } from "../types.ts";
 import { parseTaskResultBlock } from "../goal/prompts.ts";
@@ -64,6 +65,7 @@ async function promptSession(
   prompt: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  onStarted?: () => void,
 ): Promise<{ timedOut: boolean; aborted: boolean }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -83,8 +85,10 @@ async function promptSession(
         signal.addEventListener("abort", onAbort, { once: true });
       }
     });
+    const promptPromise = Promise.resolve(session.prompt?.(prompt));
+    onStarted?.();
     const outcome = await Promise.race([
-      Promise.resolve(session.prompt?.(prompt)).then(() => "done" as const),
+      promptPromise.then(() => "done" as const),
       new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), Math.max(1, timeoutMs));
       }),
@@ -163,8 +167,16 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.`,
     });
     const collector = collectSessionText(created.session, options.onActivity);
+    const messageBus = request.artifactDir && typeof created.session.steer === "function"
+      ? getMessageBus(messageFilePath(request.artifactDir))
+      : undefined;
+    let unsubscribeBus: (() => void) | undefined;
     try {
-      const { timedOut, aborted } = await promptSession(created.session, promptText, request.timeoutMs, request.signal);
+      const { timedOut, aborted } = await promptSession(created.session, promptText, request.timeoutMs, request.signal, () => {
+        unsubscribeBus = messageBus?.subscribe(`worker:${request.task.id}`, async (message: AgentMessage) => {
+          await created.session.steer?.(formatMessageForPrompt(message));
+        });
+      });
       if (aborted) {
         return {
           status: "failed",
@@ -221,6 +233,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         endedAt: new Date().toISOString(),
       };
     } finally {
+      unsubscribeBus?.();
       collector.unsubscribe();
       await created.dispose();
     }
