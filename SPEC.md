@@ -48,9 +48,10 @@ pi-conductor/
     config.ts           # config schema/loading/validation
     model-router.ts     # adaptive tier routing, thinking policy, metrics
     session.ts          # shared-runtime isolated worker session factory, capability grants
+    progress.ts         # throttled/redacted tool onUpdate progress
     goal/               # goal loop, planner, executor, reviewer, state/checkpoint
     team/               # task graph waves, worktrees, merge/arbiter, steering
-    orchestrator/       # roles, approval gates, handoffs, scheduler
+    orchestrator/       # roles, approval gates, handoffs, observability
     tui.ts              # status widget/dashboard rendering
     types.ts
   tests/                # node:test unit tests with fake sessions
@@ -60,44 +61,30 @@ pi-conductor/
 
 ## Configuration (`~/.pi/agent/pi-conductor.json` and project `.pi/pi-conductor.json`)
 
-Example shape (must be documented and validated):
+The complete, validated shape is `examples/pi-conductor.json`. It includes:
 
-```json
-{
-  "tiers": {
-    "fast": {
-      "thinking": "max",
-      "prefer": ["gpt-6-luna", "glm-5.3-flash", "deepseek-v4.1-flash"],
-      "minContextWindow": 128000
-    },
-    "standard": {
-      "thinking": "max",
-      "prefer": ["gpt-6.2-sol", "glm-5.4", "gpt-6-luna"]
-    },
-    "strong": {
-      "thinking": "medium",
-      "prefer": ["gpt-6.3-astra", "gpt-6.2-astra", "glm-5.4"]
-    }
-  },
-  "roles": {
-    "planner": { "tier": "strong", "tools": ["read", "grep", "find", "ls"], "mcp": [], "network": false },
-    "worker":  { "tier": "auto", "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"], "mcp": [], "network": true },
-    "reviewer":{ "tier": "strong", "tools": ["read", "grep", "find", "ls"], "mcp": [], "network": true }
-  },
-  "budgets": { "maxIterations": 12, "maxWaves": 8, "maxTurnsPerTask": 40 },
-  "review": { "maxReworks": 3, "requireIndependentReview": true },
-  "team": { "maxConcurrency": 4, "worktrees": true },
-  "routing": { "stickyPerSession": true, "escalateOnFailure": true, "escalateOnReviewReject": true }
-}
-```
+- `tiers` (thinking, `prefer`/`priority` hints, `minContextWindow`,
+  `requireReasoning`, `capabilities`, `exclude`);
+- `roles` with explicit tools/MCP/network/read-only policy;
+- `budgets`, `review`, `team`, `routing`, `artifacts`;
+- `orchestrator.gates`, `roleOverrides`, `modeOverrides`, and `phaseOverrides`.
+
+Behavioral rules:
 
 - Model IDs in `prefer` are optional hints, not hardcoded logic. A missing/unavailable
-  preferred model must fall back to another available model in the tier.
-- Tier requirements may include `minContextWindow`, `requireReasoning`, capability tags.
-- Thinking levels must respect the model's `thinkingLevelMap` / supported levels and be
-  clamped by Pi. Small/fast tiers default to `max`, strong tiers default to `medium`
-  (configurable).
-- Config precedence: project config over user config over built-in defaults.
+  preferred model falls back to another available model in the tier.
+- Tier requirements may include `minContextWindow`, `requireReasoning`, capability tags,
+  and exclusions.
+- Thinking levels respect the model's `thinkingLevelMap` / supported levels; small/fast
+  tiers default to `max`, strong tiers default to `medium` (configurable), and unsupported
+  levels are clamped or fail safe to `off`.
+- Precedence is project config > user config > built-in defaults. Project-local config is
+  read only when the caller explicitly confirms project trust (`ctx.isProjectTrusted()`);
+  otherwise it is skipped fail-closed. A broken trusted project config must not discard a
+  valid user-level config.
+- `PASEO_AGENT_CWD` is used when no explicit cwd is provided (project config path, relative
+  routing log/artifact roots). Paths are validated; NUL control characters are rejected and
+  UTF-8 BOM JSON is tolerated.
 
 ## Model router
 
@@ -108,11 +95,12 @@ Example shape (must be documented and validated):
   health/availability, observed success/review-pass rate, then deterministic stable
   order. Never use `cost`.
 - Stick to the selected model for the whole worker session (avoid mid-session model
-  switching that breaks prompt cache/thinking signatures). Rotate only on failure,
-  context threshold, or explicit escalation.
+  switching that breaks prompt cache/thinking signatures). Rotate on failure, context
+  threshold, reviewer rejection, or explicit escalation; never select by cost.
 - Escalation ladder: fast -> standard -> strong on task failure, invalid result, or
-  reviewer rejection, up to configured max attempts. Record routing decisions and
-  outcomes in `~/.pi/agent/pi-conductor/routing.jsonl` or run artifacts.
+  reviewer rejection, up to configured max attempts. If an escalated tier has no eligible
+  model, rotate within the current tier instead of failing. Record routing decisions and
+  outcomes in the shared append-only `routing.jsonl` or run artifacts.
 - Expose a virtual model or resolver API so other sessions/tools can request
   `conductor/auto` / role aliases if Pi virtual model API supports it.
 
@@ -128,7 +116,10 @@ Example shape (must be documented and validated):
   - MCP servers/tools (from Pi MCP config or explicit allowlist)
   - selected extensions
 - Always exclude recursive orchestration/subagent/goal tools unless explicitly granted.
-- Reviewer/planner roles are read-only by default.
+- Reviewer/planner/goal-reviewer roles are forced read-only even if config tries to make
+  them writable.
+- Worker `SettingsManager` defaults `projectTrusted` to false; trusted project resources
+  require an explicit opt-in.
 - Record effective capabilities and model/thinking per session in run artifacts.
 
 ## Goal mode
@@ -136,11 +127,14 @@ Example shape (must be documented and validated):
 - Input: goal string, optional acceptance criteria/commands, budgets.
 - Planner produces a task graph with: task id/title, scope, acceptance criteria,
   dependencies, risk, suggested tier, predicted files/blast radius.
-- Persist state under `tmp/pi-conductor/<run-id>/` (or configurable artifact root):
+- Persist state under `<artifacts.root>/<run-id>/` (default `tmp/pi-conductor/<run-id>/`
+  relative to cwd):
   `state.json`, `TODO.md`, `TASKS.json`, `events.jsonl`, `report.md`, per-task artifacts.
 - Execution loop: plan -> execute eligible tasks -> independent review -> rework ->
   goal review -> iterate until complete/unmet/budget/timeout/cancelled.
 - Resume from checkpoint; pause/steer/cancel; optional git commits per completed task.
+- `AbortSignal` cancellation propagates through the orchestrator into the engine and
+  default session runners; goal state persists a `cancelled` checkpoint.
 - Reviewer must run with fresh context and read-only tools; it verifies acceptance
   criteria by inspecting files/running checks (where allowed), not just trusting worker.
 - Goal reviewer checks the integrated whole against the original goal and acceptance
@@ -150,11 +144,15 @@ Example shape (must be documented and validated):
 
 - Compute dependency waves from the task graph.
 - Tasks in a wave may run concurrently up to `maxConcurrency`.
-- One writer per worktree; create/cleanup git worktrees under a safe root; branch from
-  the wave base; merge/cleanup after wave completion.
+- One writer per worktree; create/cleanup git worktrees under `team.worktreeRoot/<runId>`;
+  branches include the run ID; Paseo linked worktrees are supported without modifying the
+  parent linked worktree. Paths and refs are validated against traversal, control
+  characters, unsafe refs, and symlink escapes.
 - Merge strategy: fast-forward/disjoint, regenerate generated files, semantic merge
   worker/arbiter for overlaps, then human escalation if unresolved.
 - Steering/mailbox: allow parent/user messages to running workers; record events.
+- `runTeam` forwards `AbortSignal` cancellation, blocks/blocks remaining tasks, skips
+  merging, and cleans up worktrees/branches.
 - Status/TUI: task tree, wave progress, active workers, model/thinking, tokens,
   routing decisions, transcripts, pause/resume/cancel controls.
 
@@ -163,19 +161,24 @@ Example shape (must be documented and validated):
 - Roles: planner, worker, reviewer, merger, goal-reviewer, refactor, arbiter (at minimum).
 - Per-role model tier/thinking/tool/capability config; mode-specific overrides.
 - Optional approval gates before execution/merge; handoff artifacts between phases.
+- Orchestrator tracks active runs and emits progress events (`run_progress`) when callers
+  subscribe via `onProgress`; tools map these to throttled, redacted `onUpdate` partial
+  results and honor `signal`.
 - Observability: `/conductor status`, `/conductor routing`, `/conductor runs`, widgets.
-- Commands/tools should be intuitive and documented.
+- Headless/RPC contexts use `ctx.cwd`, then `PASEO_AGENT_CWD`, then `process.cwd()`; no UI
+  is required for commands/tools/virtual models.
 
 ## Testing and verification
 
 - Unit tests with fake session runners for router selection, tier fallback, thinking
   clamping, config validation, goal state transitions, review/rework/escalation,
-  task graph/waves, worktree path safety, budget/timeout limits.
-- Typecheck/lint if tooling available; at minimum `node --experimental-strip-types`
-  tests and a smoke test that loads the extension in Pi headless mode without network
-  or model calls.
+  task graph/waves, worktree path safety, budget/timeout limits, progress/cancellation,
+  and Paseo/headless/RPC simulations.
+- Typecheck/lint if tooling available; at minimum Node strip-types tests and smoke tests
+  that load the extension in Pi headless/RPC mode without network or model calls.
 - README must clearly document installation, config, commands, tools, architecture,
-  limitations, and how it differs from pi-long-task / pi-goal / pi-subagents.
+  Paseo/headless usage, progress/cancellation, limitations, and how it differs from
+  pi-long-task / pi-goal / pi-subagents.
 
 ## Acceptance criteria for this build
 

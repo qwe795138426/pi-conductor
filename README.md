@@ -56,6 +56,25 @@ pi install ./pi-conductor
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
+### 长任务进度与取消
+
+`conductor_goal` / `conductor_team` 的 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：
+
+- **取消**：传入的 `AbortSignal` 会经 `orchestrator.runGoal()` / `runTeam()` 进入 goal/team engine；engine 在规划、worker、review、merge 等 checkpoint 检查取消，默认 session runner 还会在 prompt 进行中监听 `abort`、立即停止并 dispose 会话。goal/task state 会持久化为 `cancelled`，team 会清理 worktree/分支。自定义 runner 若完全忽略 signal，engine 会先返回，但无法强制终止其后台 promise。
+- **进度**：引擎生命周期事件映射为安全、有界的 `RunProgressUpdate`（phase/status、task/wave、completed/total 等计数），再经 `src/progress.ts` 的 leading/trailing 节流器输出到 `onUpdate`（默认 250ms，收尾 flush）。进度文本最长约 240 字符，且只由事件类型/ID/计数生成；`Bearer` token、API key/token/secret/password 等常见形态会被替换为 `[redacted]`。没有 `onUpdate`/`ctx.ui` 时安全降级为 no-op。
+- `/conductor goal` 与 `/conductor team` 也会转发 `ctx.signal`，cwd 解析规则见下节 Paseo/headless。
+
+### Paseo / headless / RPC 使用
+
+扩展不依赖 TTY；`ctx.ui` 缺失、RPC、`--no-session` 或 print/RPC 模式下，命令、工具和虚拟模型均可注册/运行。
+
+- **cwd 优先级**：`ctx.cwd` > `PASEO_AGENT_CWD` > `process.cwd()`。orchestrator 会在 `session_start` 同步该 cwd，用于相对 `artifacts.root`、相对 `routing.routingLogPath` 和 run 发现；空格和中文路径受测试覆盖。
+- **配置信任**：项目 `.pi/pi-conductor.json` 只有在 `ctx.isProjectTrusted() === true` 时读取；默认 fail-closed 跳过。用户级 `~/.pi/agent/pi-conductor.json`（或 `PI_CODING_AGENT_DIR`）稳定加载；受信任项目配置损坏时跳过项目配置并保留有效用户配置。
+- **linked worktree**：`WorktreeManager` 可以在 Paseo 的 linked worktree 内创建/清理子 worktree，且不会改动父 linked worktree 本身；每个 run 的 worktree 位于 `team.worktreeRoot/<runId>`。
+- **host session**：扩展不写 `PI_SESSION_FILE` 或 `~/.pi/agent/settings.json`；worker 会话默认使用 in-memory `SessionManager`，除非显式配置 `artifacts.persistSessions: true`。
+- **并发 Paseo agents**：goal/team run ID 带随机后缀；artifact 目录为 `<artifactRoot>/<runId>`，worktree 根为 `<worktreeRoot>/<runId>`，分支含 runId。全局路由日志为追加式 JSONL，每个 run 另有自己的 `routing.jsonl`。`worktrees: false` 时同一进程内串行化共享 checkout；跨进程写同一 checkout 仍需外部协调。
+- **审批 gate**：没有交互 UI 且未启用 `orchestrator.gates.autoApprove` 时 gate 会安全拒绝并阻塞 run。
+
 ### TUI / 状态 widget
 
 `src/tui.ts` 提供：
@@ -67,7 +86,7 @@ pi install ./pi-conductor
 
 ## 配置
 
-配置优先级：**项目 `.pi/pi-conductor.json` > 用户 `~/.pi/agent/pi-conductor.json` > 内置默认值**。对象深度合并，数组整体替换。项目配置仅在项目受信任时读取（扩展通过 `ctx.isProjectTrusted()` 判断）。完整示例见 `examples/pi-conductor.json`。
+配置优先级：**项目 `.pi/pi-conductor.json` > 用户 `~/.pi/agent/pi-conductor.json` > 内置默认值**。对象深度合并，数组整体替换。项目配置仅在项目受信任时读取（扩展通过 `ctx.isProjectTrusted()` 判断；无法确认信任时默认跳过，失败关闭）。项目配置损坏时扩展会给出警告并回退到有效的用户级配置，避免丢掉 `~/.pi/agent/pi-conductor.json`。项目路径在未显式传入 `cwd` 时也会尊重 `PASEO_AGENT_CWD`。完整示例见 `examples/pi-conductor.json`。
 
 ```json
 {
@@ -77,7 +96,7 @@ pi install ./pi-conductor
       "prefer": ["gpt-6-luna", "glm-5.3-flash", "deepseek-v4.1-flash"],
       "minContextWindow": 128000
     },
-    "standard": { "thinking": "max", "prefer": ["gpt-6.2-sol", "glm-5.4"] },
+    "standard": { "thinking": "max", "prefer": ["gpt-6.2-sol", "glm-5.4", "gpt-6-luna"] },
     "strong": {
       "thinking": "medium",
       "prefer": ["gpt-6.3-astra", "gpt-6.2-astra", "glm-5.4"],
@@ -121,7 +140,7 @@ pi install ./pi-conductor
 - `tiers.<tier>.prefer` / `priority` 只是可选提示/模式（精确 ID、通配符或子串），不是硬编码模型 ID；模型消失时会回退到同层级其他可用模型。
 - `minContextWindow`、`requireReasoning`、`capabilities`、`exclude` 约束候选模型。
 - 角色工具/MCP/网络为显式授权；`planner` / `reviewer` / `goal-reviewer` 始终强制只读（即使 override 试图设为可写，也会被强制 `readOnly: true` 并过滤 `bash/edit/write` 等写工具）。
-- `mcp` 支持服务器名（`"docs"` → `mcp__docs__*`）、精确工具名（`mcp__server__tool`）或通配符 `"*"`。
+- `mcp` 支持服务器名（`"docs"` → `mcp__docs__*`）、命名空间（`"mcp__docs"` → `mcp__docs__*`）、精确工具名（`mcp__server__tool`）或通配符 `"*"`；非法字符按 Pi MCP 工具命名规则归一化为 `_`，只有 `*` 作为通配符（与 Pi 工具匹配器一致）。
 - `extensions` 可列出需要为该角色加载的扩展路径/`builtin:` 名称。
 - `orchestrator.roleOverrides`、`modeOverrides`（`goal`/`team`/`direct` 等）和 `phaseOverrides`（`plan`/`execute`/`review`/`merge` 等）按 **角色默认 → roleOverrides → modeOverrides → phaseOverrides** 叠加，可覆盖 tier、thinking、tools、mcp、network、readOnly、extensions。显式 runtime override 优先级更高。
 - `orchestrator.gates` 控制审批 gate：`beforeExecution`、`beforeMerge`、`requiredKinds`、`autoApprove`。在交互式 UI 中通过 `ctx.ui.confirm` 询问；无 UI 且未设置 `autoApprove` 时安全拒绝并阻塞 run。
@@ -140,7 +159,7 @@ pi install ./pi-conductor
   价格字段完全不参与排序。
 - **思考等级策略**：`fast`/`standard` 默认 `max`，`strong` 默认 `medium`（均可配置）；按模型的 `thinkingLevelMap`、`thinkingLevels`/`supportedThinkingLevels` 和 `reasoning` 能力夹取到支持范围。
 - **会话粘性**：同一 `sessionId` 默认保持同一模型与思考等级；仅在失败、上下文超阈值或明确升级时轮换/升级。
-- **路由决策记录**：内存决策列表 + JSONL 日志。默认写入 `~/.pi/agent/pi-conductor/routing.jsonl`（可通过 `routing.routingLogPath` 覆盖；也可通过 `PI_CODING_AGENT_DIR` 改变 agent 目录）。orchestrator 还会把每次 run 期间产生的路由决策写入该 run 目录的 `routing.jsonl` 并记录到 `orchestrator.json`。
+- **路由决策记录**：内存决策列表 + JSONL 日志。默认写入 `~/.pi/agent/pi-conductor/routing.jsonl`（可通过 `routing.routingLogPath` 覆盖；也可通过 `PI_CODING_AGENT_DIR` 改变 agent 目录；相对路径会随 `ctx.cwd` / `PASEO_AGENT_CWD` 解析）。该共享日志是追加式 JSONL，用于并发 agent 场景不会互相覆盖；orchestrator 还会把每次 run 期间产生的路由决策写入该 run 目录的 `routing.jsonl` 并记录到 `orchestrator.json`。
 - **虚拟模型**：通过 `createVirtualModelDefinitions` / `registerVirtualModels` 注册 `conductor/*`；支持 continuation 粘性、retry 升级/轮换和角色别名。
 
 ## 目标模式（Goal mode）
@@ -161,7 +180,7 @@ pi install ./pi-conductor
 
 - **依赖 wave 调度**：按任务图拓扑分层计算 wave，wave 内按 `maxConcurrency` 并发，且不跨 wave 重排；无 worktree 时强制单 writer（并发 1）。
 - **安全 worktree 隔离**：
-  - 每个 task 在配置的 `worktreeRoot` 下获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支，从当前 wave base 创建；
+  - 每个 run 在配置的 `worktreeRoot/<runId>` 下隔离，每个 task 获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支（不安全/Unicode 名称会加短哈希避免碰撞），从当前 wave base 创建；支持从 Paseo 的 linked worktree 创建/清理子 worktree 而不破坏父 worktree；
   - 严格拒绝路径穿越（`..`、分隔符、绝对路径、NUL/控制字符、`-` 开头）、根目录外路径和 symlink 逃逸；
   - writer lease 保证一个 worktree 同时只有一个 writer；
   - wave 完成后清理 worktree 和（非 escalated）分支；测试全部使用临时 git 仓库。
@@ -194,7 +213,7 @@ pi install ./pi-conductor
 `src/session.ts` 提供 `createIsolatedWorkerSession()`：
 
 - **共享宿主运行时**：优先使用 `modelRuntime` 或宿主 `modelRegistry.runtime`，其次复用宿主 `modelRegistry` / `authStorage`；仅当宿主未暴露这些服务时才通过 SDK `ModelRuntime.create` 或旧版 `AuthStorage.create()` + `ModelRegistry.create()` 回退，并在 capabilities 中记录 `runtimeSource: "host" | "fallback"`。
-- **会话隔离**：每个 worker 独立创建 `SessionManager`（默认内存，`artifacts.persistSessions` 或 `sessionPersistence: "persisted"` 时落盘）、`SettingsManager`、资源加载器、system prompt、`cwd`/worktree 和工具白名单；不继承父会话消息与扩展运行时。
+- **会话隔离**：每个 worker 独立创建 `SessionManager`（默认内存，`artifacts.persistSessions` 或 `sessionPersistence: "persisted"` 时落盘）、`SettingsManager`、资源加载器、system prompt、`cwd`/worktree 和工具白名单；不继承父会话消息与扩展运行时。worker 的 `SettingsManager` 默认将项目视为不受信任（只有显式传入 `projectTrusted: true` 才读取受信任项目资源），避免未受信任项目通过 MCP 配置影响 worker。
 - **安全默认值**：`planner`/`reviewer`/`goal-reviewer` 只读；`network` 默认关闭；`mcp` 默认空；递归编排/子代理/目标工具默认排除，只有显式点名才允许。
 - **显式授权**：`network: true` 允许网络类工具；`mcp: ["docs"]` 加载 MCP 扩展并把 `mcp__docs__*` 加入白名单；`extensions` 加载指定扩展。
 - **能力记录**：提供 `artifactDir` 时写入 `sessions/<role>-<taskId>.json`。
@@ -204,8 +223,9 @@ pi install ./pi-conductor
 - 单元测试使用 fake registry / fake SDK / fake runners；**未在自动化测试中调用真实远端模型**。真实 provider/凭据下的端到端模型请求需用户在 Pi 中配置后验证；扩展已通过 `pi --offline -e` headless 加载冒烟（无模型调用）。
 - `network: false` 通过过滤网络工具和 MCP 授权实现，不是操作系统级网络沙箱；被授予 `bash` 的角色仍可能通过 shell 访问网络。
 - MCP 服务器过滤依赖 Pi 的 `mcp__<server>__*` 工具白名单模式；MCP 扩展可能读取用户/项目 `mcp.json` 并连接服务器，但未授权工具不会进入该会话活动工具列表。
-- Team 模式要求 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
-- Goal/team 的 pause/resume/steer 依赖控制器在安全 checkpoint/worker 轮次读取；运行中的工具调用不会被强制中断。
+- Team 模式要求 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（同一进程内并发 run 串行化；跨进程并发写同一 checkout 仍需外部协调）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
+- Goal/team 的 pause/resume/steer 依赖控制器在安全 checkpoint/worker 轮次读取；`AbortSignal` 取消会中断默认 session runner 的 prompt 并 dispose 会话，但对完全不配合 signal 的自定义 runner 无法强制终止。
+- `worktrees: false` 的跨进程并发、同一 checkout 的外部 git 操作仍需外部协调；团队模式要求 git 仓库。
 - 审批 gate 在没有交互式 UI 且未启用 `autoApprove` 时会安全拒绝并阻塞 run。
 - `/conductor team` 需要任务图 JSON 或文件路径；自然语言目标可先通过 planner（或 `conductor_goal`）生成任务图。
 
@@ -230,9 +250,10 @@ npm run check     # typecheck + tests
 - worker 会话共享运行时/回退、会话/cwd/提示隔离、只读与递归工具排除、网络/MCP/扩展开关、能力落盘；
 - goal 状态机转换、独立评审、rework/升级、goal review/replan、resume、预算/超时、pause/cancel/steer；
 - team 依赖 wave、并发上限、worktree 路径安全与清理、lease、fast-forward/disjoint/generated/arbiter/escalation 合并、steering 投递、wave/turn/timeout 预算；
-- orchestrator 角色策略、gates、handoff、usage ledger、observability、goal/team orchestration 元数据；
+- orchestrator 角色策略、gates、handoff、usage ledger、observability、goal/team orchestration 元数据、progress 事件与 signal 取消清理；
+- 工具 progress reporter 节流/脱色/bounded、Paseo/headless/RPC、linked worktree、含空格/中文路径、config trust、并发 agent 隔离；
 - TUI 渲染/widget/dashboard 控制；
-- 扩展入口 fake-Pi 加载/命令/工具注册 smoke（以及 `pi --offline -e` headless 加载验证）。
+- 扩展入口 fake-Pi 加载/命令/工具注册 smoke（以及 `pi --offline -e` headless/RPC 加载验证）。
 
 Headless 加载冒烟（不修改用户设置）：
 
@@ -259,6 +280,7 @@ pi-conductor/
     config.ts               # 默认值、加载、深度合并、校验（含 orchestrator 配置）
     model-router.ts         # 自适应层级/模型/思考路由、指标、虚拟模型
     session.ts              # 共享运行时隔离 worker 会话与能力授权
+    progress.ts             # 工具 onUpdate 节流/格式化/脱敏
     pi-sdk.d.ts
     goal/                   # 目标循环：planner/executor/reviewer/goal-reviewer/state/store/engine
     team/                   # 团队并行：waves/worktree/merge/steering/store/engine/session-runners
@@ -274,6 +296,8 @@ pi-conductor/
     team-steering.test.ts
     orchestrator.test.ts
     extension.test.ts
+    progress.test.ts
+    paseo.test.ts
     helpers/fakes.ts
     helpers/team-git.ts
 ```

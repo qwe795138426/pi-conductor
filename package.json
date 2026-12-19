@@ -2,7 +2,7 @@
   "name": "pi-conductor",
   "version": "0.1.0",
   "type": "module",
-  "description": "Unified orchestration extension for Pi: adaptive cost-free model routing, isolated worker sessions, goal loops, team waves, and orchestrator controls.",
+  "description": "Unified Pi orchestration extension: tier-based model routing without cost ranking, isolated worker sessions, goal loops, team waves, and orchestrator controls.",
   "license": "MIT",
   "engines": {
     "node": ">=22.19.0"
@@ -17,7 +17,8 @@
     "subagent",
     "model-router",
     "team",
-    "worktree"
+    "worktree",
+    "paseo"
   ],
   "files": [
     "README.md",
