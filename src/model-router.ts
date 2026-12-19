@@ -113,6 +113,10 @@ export function modelHasCapability(model: ModelDescriptor, tag: string): boolean
   }
 }
 
+export function isModelExcluded(model: Pick<ModelDescriptor, "provider" | "id">, config: ConductorConfig): boolean {
+  return (config.routing.exclude ?? []).some((pattern) => matchesModelPattern(model, pattern));
+}
+
 export function meetsTierRequirements(
   model: ModelDescriptor,
   tier: TierName,
@@ -409,6 +413,7 @@ export function rankModelsForTier(
   const ranked: RankedModelCandidate[] = [];
   for (const candidate of candidates) {
     if (candidate.model.api === "pi-virtual" || candidate.model.provider === "conductor") continue;
+    if (isModelExcluded(candidate.model, config)) continue;
     const requirement = meetsTierRequirements(candidate.model, tier, config);
     if (!requirement.ok) continue;
     const avail = availabilityRank(candidate.model, candidate.available);
@@ -747,6 +752,7 @@ export class AdaptiveModelRouter {
 
   private async isModelUsable(registry: ModelRegistryLike, model: ModelDescriptor): Promise<boolean> {
     if (model.api === "pi-virtual" || model.provider === "conductor") return false;
+    if (isModelExcluded(model, this.config)) return false;
     if (availabilityRank(model, undefined) >= 3) return false;
     const availableList = await tryModelList(
       typeof registry.getAvailable === "function" ? () => registry.getAvailable!() : undefined,

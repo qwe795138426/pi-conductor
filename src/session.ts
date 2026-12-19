@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { loadFilteredMcpConfig } from "./mcp-config.ts";
+import { parseRetryAfterHeader } from "./rate-limit.ts";
 import { DEFAULT_RETRY, READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
 import { modelRef, resolveThinkingForModel } from "./model-router.ts";
 import {
@@ -559,6 +560,25 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
         extensionFactories.push(sdk.createMcpExtension({
           loadConfig: () => loadFilteredMcpConfig({ agentDir, cwd, projectTrusted: options.projectTrusted === true, grants }),
         }));
+      }
+      if (options.rateLimiter && model && typeof model === "object" && "provider" in model && "id" in model) {
+        const limiter = options.rateLimiter;
+        const provider = model.provider;
+        const modelId = model.id;
+        extensionFactories.push((pi: { on(event: string, handler: (event: any) => unknown): void }) => {
+          pi.on("before_provider_request", async () => {
+            await limiter.acquire(provider, modelId, options.signal);
+            return undefined;
+          });
+          pi.on("after_provider_response", (event: { status?: number; headers?: Record<string, string> }) => {
+            const status = typeof event?.status === "number" ? event.status : 0;
+            if (status === 429 || status === 503) {
+              limiter.onRateLimit(provider, modelId, parseRetryAfterHeader(event.headers?.["retry-after"]));
+            } else if (status >= 200 && status < 300) {
+              limiter.onSuccess(provider, modelId);
+            }
+          });
+        });
       }
       const hasGrantedExtensions = grants.extensions.length > 0 || extensionFactories.length > 0;
       const loaderOptions: Record<string, unknown> = {

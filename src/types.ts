@@ -83,6 +83,24 @@ export interface TeamConfig {
   mergeStrategy: "auto" | "ff" | "merge" | "arbiter";
 }
 
+export interface RateLimitRule {
+  rpm: number;
+  adaptive?: boolean;
+  minRpm?: number;
+}
+
+export interface RateLimitsConfig {
+  default?: RateLimitRule;
+  providers?: Record<string, RateLimitRule>;
+  models?: Record<string, RateLimitRule>;
+}
+
+export interface RateLimiterLike {
+  acquire(provider: string, model: string, signal?: AbortSignal): Promise<void>;
+  onSuccess(provider: string, model: string): void;
+  onRateLimit(provider: string, model: string, retryAfterMs?: number): void;
+}
+
 export interface RetryConfig {
   enabled: boolean;
   maxRetries: number;
@@ -103,6 +121,8 @@ export interface RoutingConfig {
   routingLogPath?: string;
   /** Global explicit priority patterns applied after per-tier priority. */
   priority: string[];
+  /** Global model/provider deny patterns; denied models are never auto-selected. */
+  exclude: string[];
 }
 
 export interface ArtifactsConfig {
@@ -135,6 +155,7 @@ export interface ConductorConfig {
   team: TeamConfig;
   routing: RoutingConfig;
   retry: RetryConfig;
+  rateLimits: RateLimitsConfig;
   artifacts: ArtifactsConfig;
   orchestrator: OrchestratorConfig;
 }
@@ -240,6 +261,12 @@ export interface RoutingDecision {
 }
 
 /** Bounded, non-sensitive progress update emitted by goal/team engines. */
+export interface RunActivityEvent {
+  kind: string;
+  at?: string;
+  detail?: string;
+}
+
 export interface RunProgressUpdate {
   type: string;
   message: string;
@@ -409,6 +436,8 @@ export interface WorkerSessionOptions {
   authStorage?: unknown;
   settingsManager?: unknown;
   resourceLoader?: unknown;
+  rateLimiter?: RateLimiterLike;
+  signal?: AbortSignal;
   sessionManager?: unknown;
   sessionPersistence?: "memory" | "persisted";
   sessionDir?: string;

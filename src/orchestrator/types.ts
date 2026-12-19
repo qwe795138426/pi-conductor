@@ -150,6 +150,16 @@ export interface OrchestratorMetadata {
   error?: string;
 }
 
+export interface RunActivity {
+  runId: string;
+  startedAt: string;
+  lastActivityAt: string;
+  lastModelResponseAt?: string;
+  phase?: string;
+  taskId?: string;
+  message?: string;
+}
+
 export interface ActiveRunInfo {
   runId: string;
   mode: "goal" | "team";

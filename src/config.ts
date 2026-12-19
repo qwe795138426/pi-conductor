@@ -10,6 +10,8 @@ import {
   type GatesConfig,
   type LoadedConfig,
   type OrchestratorConfig,
+  type RateLimitRule,
+  type RateLimitsConfig,
   type ReviewConfig,
   type RetryConfig,
   type RoleConfig,
@@ -67,8 +69,11 @@ const ROUTING_KEYS = [
   "recordDecisions",
   "routingLogPath",
   "priority",
+  "exclude",
 ] as const;
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs"] as const;
+const RATE_LIMIT_KEYS = ["default", "providers", "models"] as const;
+const RATE_LIMIT_RULE_KEYS = ["rpm", "adaptive", "minRpm"] as const;
 const ARTIFACT_KEYS = ["root", "persistSessions"] as const;
 const ORCHESTRATOR_KEYS = ["gates", "roleOverrides", "modeOverrides", "phaseOverrides"] as const;
 const GATE_KEYS = ["beforeExecution", "beforeMerge", "requiredKinds", "autoApprove"] as const;
@@ -183,6 +188,7 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   contextRotationThresholdPercent: 85,
   recordDecisions: true,
   priority: [],
+  exclude: [],
 };
 
 export const DEFAULT_RETRY: RetryConfig = {
@@ -192,6 +198,11 @@ export const DEFAULT_RETRY: RetryConfig = {
   maxAgentDelayMs: 60000,
   providerMaxRetries: 0,
   providerMaxRetryDelayMs: 60000,
+};
+
+export const DEFAULT_RATE_LIMITS: RateLimitsConfig = {
+  providers: {},
+  models: {},
 };
 
 export const DEFAULT_ARTIFACTS: ArtifactsConfig = {
@@ -221,6 +232,7 @@ export const DEFAULT_CONFIG: ConductorConfig = {
   team: { ...DEFAULT_TEAM },
   routing: { ...DEFAULT_ROUTING },
   retry: { ...DEFAULT_RETRY },
+  rateLimits: { providers: {}, models: {} },
   artifacts: { ...DEFAULT_ARTIFACTS },
   orchestrator: cloneValue(DEFAULT_ORCHESTRATOR),
 };
@@ -289,6 +301,23 @@ function checkPathString(value: unknown, pathPrefix: string, issues: string[]): 
   }
 }
 
+function checkRateLimitRule(value: unknown, pathPrefix: string, issues: string[]): void {
+  if (!isPlainObject(value)) {
+    issues.push(pathPrefix + ": expected an object");
+    return;
+  }
+  checkKnownKeys(value, RATE_LIMIT_RULE_KEYS, pathPrefix, issues);
+  if (!("rpm" in value)) issues.push(pathPrefix + ".rpm: required");
+  else checkPositiveInteger(value.rpm, pathPrefix + ".rpm", issues);
+  if ("adaptive" in value) checkBoolean(value.adaptive, pathPrefix + ".adaptive", issues);
+  if ("minRpm" in value) {
+    checkPositiveInteger(value.minRpm, pathPrefix + ".minRpm", issues);
+    if (typeof value.minRpm === "number" && typeof value.rpm === "number" && value.minRpm > value.rpm) {
+      issues.push(pathPrefix + ".minRpm: must not exceed rpm");
+    }
+  }
+}
+
 function checkTierConfig(value: unknown, pathPrefix: string, issues: string[]): void {
   if (!isPlainObject(value)) {
     issues.push(`${pathPrefix}: expected an object`);
@@ -336,7 +365,7 @@ export function validateConfigObject(
     throw new ConfigValidationError([`${options.source ?? "config"}: expected a JSON object`]);
   }
 
-  const allowedTop = ["tiers", "roles", "budgets", "review", "team", "routing", "retry", "artifacts", "orchestrator"];
+  const allowedTop = ["tiers", "roles", "budgets", "review", "team", "routing", "retry", "rateLimits", "artifacts", "orchestrator"];
   checkKnownKeys(value, allowedTop, options.source ?? "config", issues);
 
   if ("tiers" in value) {
@@ -428,6 +457,7 @@ export function validateConfigObject(
         checkPathString(value.routing.routingLogPath, "routing.routingLogPath", issues);
       }
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
+      if ("exclude" in value.routing) checkStringArray(value.routing.exclude, "routing.exclude", issues);
     }
   }
 
@@ -443,6 +473,24 @@ export function validateConfigObject(
       if ("providerMaxRetries" in value.retry) checkPositiveInteger(value.retry.providerMaxRetries, "retry.providerMaxRetries", issues, true);
       if ("providerMaxRetryDelayMs" in value.retry) checkPositiveInteger(value.retry.providerMaxRetryDelayMs, "retry.providerMaxRetryDelayMs", issues, true);
       if ("providerTimeoutMs" in value.retry) checkPositiveInteger(value.retry.providerTimeoutMs, "retry.providerTimeoutMs", issues, true);
+    }
+  }
+
+  if ("rateLimits" in value) {
+    if (!isPlainObject(value.rateLimits)) {
+      issues.push("rateLimits: expected an object");
+    } else {
+      checkKnownKeys(value.rateLimits, RATE_LIMIT_KEYS, "rateLimits", issues);
+      if ("default" in value.rateLimits) checkRateLimitRule(value.rateLimits.default, "rateLimits.default", issues);
+      for (const scope of ["providers", "models"] as const) {
+        if (!(scope in value.rateLimits)) continue;
+        const map = value.rateLimits[scope];
+        if (!isPlainObject(map)) {
+          issues.push("rateLimits." + scope + ": expected an object");
+          continue;
+        }
+        for (const [key, rule] of Object.entries(map)) checkRateLimitRule(rule, "rateLimits." + scope + "." + key, issues);
+      }
     }
   }
 

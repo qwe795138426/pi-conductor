@@ -42,6 +42,9 @@ test("built-in defaults match documented safe defaults", () => {
     assert.equal(config.retry.maxRetries, 3);
     assert.equal(config.retry.baseDelayMs, 2000);
     assert.equal(config.retry.maxAgentDelayMs, 60000);
+    assert.deepEqual(config.routing.exclude, []);
+    assert.deepEqual(config.rateLimits.providers, {});
+    assert.deepEqual(config.rateLimits.models, {});
   } finally {
     temp.cleanup();
   }

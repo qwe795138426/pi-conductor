@@ -94,7 +94,7 @@ function progressDetails(update: RunProgressUpdate): Record<string, unknown> {
 export interface HeartbeatOptions {
   intervalMs?: number;
   now?: () => number;
-  getStatus: () => { runId: string; mode: "goal" | "team"; startedAt: string; lastUpdate?: RunProgressUpdate } | undefined;
+  getStatus: () => { runId: string; mode: "goal" | "team"; startedAt: string; lastUpdate?: RunProgressUpdate; activity?: { lastActivityAt?: string; lastModelResponseAt?: string } } | undefined;
   onUpdate: (update: RunProgressUpdate) => void;
 }
 
@@ -109,6 +109,10 @@ export function startHeartbeat(options: HeartbeatOptions): () => void {
     const elapsed = Number.isFinite(started) ? Math.max(0, Math.round((now() - started) / 1000)) : 0;
     const last = status.lastUpdate;
     const detail = last?.message ? sanitizeProgressText(last.message, 120) : "waiting for model response";
+    const activityAge = status.activity?.lastActivityAt ? Math.max(0, Math.round((now() - Date.parse(status.activity.lastActivityAt)) / 1000)) : undefined;
+    const modelAge = status.activity?.lastModelResponseAt ? Math.max(0, Math.round((now() - Date.parse(status.activity.lastModelResponseAt)) / 1000)) : undefined;
+    const activity = activityAge !== undefined && Number.isFinite(activityAge) ? `last activity ${activityAge}s ago` : "no activity yet";
+    const model = modelAge !== undefined && Number.isFinite(modelAge) ? `last model reply ${modelAge}s ago` : "no model reply yet";
     options.onUpdate({
       type: "heartbeat",
       runId: status.runId,
@@ -118,7 +122,7 @@ export function startHeartbeat(options: HeartbeatOptions): () => void {
       taskId: last?.taskId,
       completedTasks: last?.completedTasks,
       totalTasks: last?.totalTasks,
-      message: `running ${elapsed}s · ${detail}`,
+      message: `running ${elapsed}s · ${activity} · ${model} · ${detail}`,
     });
   }, interval);
   (timer as unknown as { unref?: () => void }).unref?.();

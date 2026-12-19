@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { AdaptiveModelRouter } from "../model-router.ts";
+import { AdaptiveRateLimiter } from "../rate-limit.ts";
 import { GoalController, type GoalRunResult } from "../goal/types.ts";
 import { resumeGoal, runGoal } from "../goal/engine.ts";
 import { createSessionGoalRunners } from "../goal/session-runners.ts";
@@ -33,7 +34,7 @@ import {
   type RunSummary,
 } from "./observability.ts";
 import { resolveAllRolePolicies, resolveRolePolicy } from "./roles.ts";
-import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
+import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type RunActivity, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
 import { UsageLedger } from "./usage.ts";
 
 const PHASE_BY_ROLE: Record<string, string> = {
@@ -56,11 +57,13 @@ export class Orchestrator {
   private readonly modelRegistry?: unknown;
   private readonly sdk?: OrchestratorOptions["sdk"];
   private readonly router: AdaptiveModelRouter;
+  private readonly rateLimiter: AdaptiveRateLimiter;
   private readonly gates: ApprovalGateManager;
   private readonly usage: UsageLedger;
   private readonly overrides: OrchestratorPolicyOverrides;
   private readonly now: () => Date;
   private readonly activeRuns = new Map<string, ActiveRunInfo>();
+  private readonly runActivity = new Map<string, RunActivity>();
   private readonly listeners = new Set<(event: OrchestratorEvent) => void>();
   private routingLogPath: string;
 
@@ -76,6 +79,7 @@ export class Orchestrator {
     this.overrides = options.overrides ?? {};
     this.now = options.now ?? (() => new Date());
     this.routingLogPath = options.routingLogPath ?? resolveRoutingLogPath({ config: this.config, cwd: this.cwd, agentDir: this.agentDir });
+    this.rateLimiter = new AdaptiveRateLimiter(this.config.rateLimits, () => this.now().getTime());
     this.router =
       options.router ??
       new AdaptiveModelRouter({
@@ -105,6 +109,7 @@ export class Orchestrator {
   setConfig(config: ConductorConfig): void {
     this.config = config;
     this.router.setConfig(config);
+    this.rateLimiter.setConfig(config.rateLimits);
     this.gates.applyConfig(config.orchestrator.gates);
     this.setRoutingLogPath(undefined);
   }
@@ -132,6 +137,10 @@ export class Orchestrator {
 
   getRouter(): AdaptiveModelRouter {
     return this.router;
+  }
+
+  getRateLimiter(): AdaptiveRateLimiter {
+    return this.rateLimiter;
   }
 
   getGates(): ApprovalGateManager {
@@ -206,6 +215,7 @@ export class Orchestrator {
   trackRun(info: Omit<ActiveRunInfo, "startedAt"> & { startedAt?: string }): ActiveRunInfo {
     const entry: ActiveRunInfo = { ...info, startedAt: info.startedAt ?? this.now().toISOString() };
     this.activeRuns.set(entry.runId, entry);
+    this.runActivity.set(entry.runId, { runId: entry.runId, startedAt: entry.startedAt, lastActivityAt: entry.startedAt });
     this.emit({ type: "run_started", runId: entry.runId, mode: entry.mode, message: `${entry.mode} run ${entry.runId} started` });
     return entry;
   }
@@ -214,7 +224,26 @@ export class Orchestrator {
     const entry = this.activeRuns.get(runId);
     if (!entry) return;
     this.activeRuns.delete(runId);
+    this.runActivity.delete(runId);
     this.emit({ type: "run_finished", runId, mode: entry.mode, message: `${entry.mode} run ${runId} finished` });
+  }
+
+  recordActivity(runId: string, event: { kind?: string; at?: string; detail?: string; phase?: string; taskId?: string; message?: string }): void {
+    const current = this.runActivity.get(runId);
+    if (!current) return;
+    const at = event.at ?? this.now().toISOString();
+    current.lastActivityAt = at;
+    if (event.kind === "model_response") current.lastModelResponseAt = at;
+    if (event.phase) current.phase = event.phase;
+    if (event.taskId) current.taskId = event.taskId;
+    if (event.message) current.message = event.message;
+  }
+
+  getActiveRunActivity(runId?: string): RunActivity | undefined {
+    const run = this.getActiveRun(runId);
+    if (!run) return undefined;
+    const activity = this.runActivity.get(run.runId);
+    return activity ? { ...activity } : undefined;
   }
 
   listActiveRuns(): ActiveRunInfo[] {
@@ -302,6 +331,8 @@ export class Orchestrator {
         registry: this.registry,
         modelRuntime: this.modelRuntime,
         modelRegistry: this.modelRegistry ?? this.registry,
+        rateLimiter: this.rateLimiter,
+        onActivity: (event) => this.recordActivity(runId, event),
         sdk: this.sdk,
         roleOverrides: (role) => {
           const policy = this.resolvePolicy(role, { mode: "goal", phase: PHASE_BY_ROLE[role] ?? "handoff" });
@@ -319,6 +350,7 @@ export class Orchestrator {
     const progressCallback = options.onProgress;
     const onProgress = progressCallback
       ? (update: RunProgressUpdate): void => {
+          this.recordActivity(runId, { kind: "progress", at: this.now().toISOString(), phase: update.phase, taskId: update.taskId, message: update.message });
           try {
             progressCallback(update);
           } catch {
@@ -480,6 +512,8 @@ export class Orchestrator {
         registry: this.registry,
         modelRuntime: this.modelRuntime,
         modelRegistry: this.modelRegistry ?? this.registry,
+        rateLimiter: this.rateLimiter,
+        onActivity: (event) => this.recordActivity(runId, event),
         sdk: this.sdk,
         roleOverrides: (role) => {
           const policy = this.resolvePolicy(role, { mode: "team", phase: PHASE_BY_ROLE[role] ?? "handoff" });
@@ -500,6 +534,7 @@ export class Orchestrator {
     const progressCallback = options.onProgress;
     const onProgress = progressCallback
       ? (update: RunProgressUpdate): void => {
+          this.recordActivity(runId, { kind: "progress", at: this.now().toISOString(), phase: update.phase, taskId: update.taskId, message: update.message });
           try {
             progressCallback(update);
           } catch {

@@ -26,6 +26,8 @@ export interface SessionGoalRunnerOptions {
   modelRuntime?: unknown;
   modelRegistry?: unknown;
   sdk?: PiSdkLike;
+  rateLimiter?: import("../types.ts").RateLimiterLike;
+  onActivity?: (event: import("../types.ts").RunActivityEvent) => void;
   /** Optional orchestrator role/mode/phase overrides applied to sessions. */
   roleOverrides?:
     | Partial<Record<RunnerRole, Partial<RoleConfig>>>
@@ -121,12 +123,14 @@ async function runSession(
     thinkingLevel: selected.thinkingLevel,
     modelRuntime: options.modelRuntime,
     modelRegistry: options.modelRegistry,
+    rateLimiter: options.rateLimiter,
+    signal: request.signal,
     capabilityOverrides,
     sdk: options.sdk,
     systemPrompt: `You are the pi-conductor ${role}. Follow the requested output contract precisely. Work in ${request.cwd}.`,
   });
 
-  const output = new SessionOutput();
+  const output = new SessionOutput((event) => options.onActivity?.(event));
   let unsubscribe: (() => void) | undefined;
   try {
     unsubscribe = sessionResult.session.subscribe?.(output.receive);

@@ -547,7 +547,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, encoding: "utf8" }).stdout?.trim() === "true",
           flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
           configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
-          observedModels: Object.keys(router.getMetrics().snapshot()).length,
+          observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           providerConnectivity: "untested", mcpConnectivity: "untested",
         };
         return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };
@@ -602,7 +602,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               intervalMs: extensionOptions.heartbeatIntervalMs,
               getStatus: () => {
                 const active = orchestrator.getActiveRun();
-                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress } : undefined;
+                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress, activity: orchestrator.getActiveRunActivity(active.runId) } : undefined;
               },
               onUpdate: reportProgress,
             })
@@ -685,7 +685,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               intervalMs: extensionOptions.heartbeatIntervalMs,
               getStatus: () => {
                 const active = orchestrator.getActiveRun();
-                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress } : undefined;
+                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress, activity: orchestrator.getActiveRunActivity(active.runId) } : undefined;
               },
               onUpdate: reportProgress,
             })

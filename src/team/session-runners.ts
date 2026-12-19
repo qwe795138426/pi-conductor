@@ -20,6 +20,8 @@ export interface SessionTeamRunnerOptions {
   modelRuntime?: unknown;
   modelRegistry?: unknown;
   sdk?: PiSdkLike;
+  rateLimiter?: import("../types.ts").RateLimiterLike;
+  onActivity?: (event: import("../types.ts").RunActivityEvent) => void;
   roleOverrides?: Partial<Record<string, Partial<RoleConfig>>> | ((role: string) => Partial<RoleConfig> | undefined);
 }
 
@@ -97,8 +99,8 @@ async function promptSession(
 
 function collectSessionText(session: {
   subscribe?: (listener: (event: unknown) => void) => () => void;
-}): { getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
-  const output = new SessionOutput();
+}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void): { getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
+  const output = new SessionOutput(onActivity);
   const unsubscribe = session.subscribe?.(output.receive) ?? (() => {});
   return { getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, describeFailure: () => output.describeFailure(), unsubscribe };
 }
@@ -154,11 +156,13 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       thinkingLevel: selected.thinkingLevel,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
+      rateLimiter: options.rateLimiter,
+      signal: request.signal,
       capabilityOverrides: roleOverrideFor(options, "worker"),
       sdk: options.sdk,
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.`,
     });
-    const collector = collectSessionText(created.session);
+    const collector = collectSessionText(created.session, options.onActivity);
     try {
       const { timedOut, aborted } = await promptSession(created.session, promptText, request.timeoutMs, request.signal);
       if (aborted) {
@@ -251,12 +255,14 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       thinkingLevel: selected.thinkingLevel,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
+      rateLimiter: options.rateLimiter,
+      signal: request.signal,
       capabilityOverrides: roleOverrideFor(options, "arbiter"),
       sdk: options.sdk,
       systemPrompt:
         "You are a pi-conductor semantic merge arbiter. Resolve overlapping edits in the git working tree, preserve both intents, stage resolved files, and leave no unmerged paths. Do not create unrelated changes.",
     });
-    const collector = collectSessionText(created.session);
+    const collector = collectSessionText(created.session, options.onActivity);
     try {
       const { timedOut, aborted } = await promptSession(
         created.session,

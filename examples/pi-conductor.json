@@ -145,7 +145,12 @@
     "maxEscalations": 2,
     "contextRotationThresholdPercent": 85,
     "recordDecisions": true,
-    "priority": []
+    "priority": [],
+    "exclude": []
+  },
+  "rateLimits": {
+    "providers": {},
+    "models": {}
   },
   "retry": {
     "enabled": true,

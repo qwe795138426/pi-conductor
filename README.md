@@ -72,7 +72,7 @@ pi install ./pi-conductor
 `conductor_goal` / `conductor_team` 的 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：
 
 - **取消**：传入的 `AbortSignal` 会经 `orchestrator.runGoal()` / `runTeam()` 进入 goal/team engine；engine 在规划、worker、review、merge 等 checkpoint 检查取消，默认 session runner 还会在 prompt 进行中监听 `abort`、立即停止并 dispose 会话。goal/task state 会持久化为 `cancelled`，team 会清理 worktree/分支。自定义 runner 若完全忽略 signal，engine 会先返回，但无法强制终止其后台 promise。
-- **进度**：引擎生命周期事件映射为安全、有界的 `RunProgressUpdate`（phase/status、task/wave、completed/total 等计数），再经 `src/progress.ts` 的 leading/trailing 节流器输出到 `onUpdate`（默认 250ms，收尾 flush）。运行期间每 5 秒还会发送 `heartbeat` 进度（已运行秒数 + 最近阶段/任务），因此即使模型单次响应很久也能判断进程是否还活着。进度文本最长约 240 字符，且只由事件类型/ID/计数生成；`Bearer` token、API key/token/secret/password 等常见形态会被替换为 `[redacted]`。没有 `onUpdate`/`ctx.ui` 时安全降级为 no-op。
+- **进度**：引擎生命周期事件映射为安全、有界的 `RunProgressUpdate`（phase/status、task/wave、completed/total 等计数），再经 `src/progress.ts` 的 leading/trailing 节流器输出到 `onUpdate`（默认 250ms，收尾 flush）。运行期间每 5 秒发送 `heartbeat`，内容由最近进程/会话活动、最近模型响应时间和最近阶段/任务自动计算（例如 `running 30s · last activity 2s ago · last model reply 5s ago · task T1`），因此即使模型单次响应很久也能判断是否还活着。进度文本最长约 240 字符，且只由事件类型/ID/计数生成；`Bearer` token、API key/token/secret/password 等常见形态会被替换为 `[redacted]`。没有 `onUpdate`/`ctx.ui` 时安全降级为 no-op。
 - **运行中追加需求**：活跃 goal/team 运行期间，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
 - `/conductor goal` 与 `/conductor team` 也会转发 `ctx.signal`，cwd 解析规则见下节 Paseo/headless。
 
@@ -186,6 +186,8 @@ pi install ./pi-conductor
 - **失败传播**：session runner 会把超时、限流、provider 错误、空响应分类为结构化 `errorCode`/`retryable`/`retryAfterMs`，写入 task artifact 和事件；planner 在 replan 时收到 blocked/failed 任务及错误详情，可据此拆分、调整依赖或重新定义任务，而不是盲重试。
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。
 - **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
+- **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，避免单个 worker 多轮工具调用绕过 RPM。
+- **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；命中的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
 - **持久化与恢复**：run 目录写入 `state.json`、`TASKS.json`、`TODO.md`、`events.jsonl`、`report.md`、逐任务 artifacts；`resumeGoal()` 从检查点继续未完成任务。
 - **上下文控制**会去除重复反馈，缩短上次尝试与最终评审中的长摘要并保留首尾。原始目标、验收条件和用户指导保留全文。稳定的提示前缀允许支持缓存的 provider 复用，实际缓存由 provider 决定。
 - **任务验收**要求 reviewer 逐条原样返回验收标准，并为每条提供非空证据。漏项、重复、额外条目或未通过的条目都会触发拒绝。

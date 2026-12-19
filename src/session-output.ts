@@ -1,5 +1,6 @@
 /** Pi sends final assistant content as blocks. Only the last turn is an answer. */
 export class SessionOutput {
+  private readonly onActivity?: (event: { kind: string; at?: string; detail?: string }) => void;
   text = "";
   turns = 0;
   private failed = false;
@@ -7,6 +8,18 @@ export class SessionOutput {
   lastStopReason?: string;
   retryAttempts = 0;
   lastRetryDelayMs?: number;
+
+  constructor(onActivity?: (event: { kind: string; at?: string; detail?: string }) => void) {
+    this.onActivity = onActivity;
+  }
+
+  private activity(kind: string, detail?: string): void {
+    try {
+      this.onActivity?.({ kind, at: new Date().toISOString(), detail });
+    } catch {
+      // Activity observers must not break response handling.
+    }
+  }
 
   describeFailure(): string {
     const parts: string[] = [];
@@ -30,6 +43,7 @@ export class SessionOutput {
       this.failed = false;
       this.text = "";
       this.lastStopReason = undefined;
+      this.activity("retry", typeof record.errorMessage === "string" ? record.errorMessage : undefined);
       return;
     }
     if (record.type === "auto_retry_end") {
@@ -40,6 +54,7 @@ export class SessionOutput {
       } else {
         this.failed = false;
       }
+      this.activity("retry", typeof record.finalError === "string" ? record.finalError : undefined);
       return;
     }
     if (record.type === "message_start") {
@@ -47,18 +62,27 @@ export class SessionOutput {
       if (message?.role === "assistant") {
         this.text = "";
         this.failed = false;
+        this.activity("model_activity");
       }
       return;
     }
     if (record.type === "turn_end") this.turns++;
+    if (record.type === "tool_execution_start" || record.type === "tool_execution_end") {
+      this.activity("tool", typeof record.toolName === "string" ? record.toolName : undefined);
+      return;
+    }
     if (record.type === "message_update") {
       const update = record.assistantMessageEvent as Record<string, unknown> | undefined;
-      if (update?.type === "text_delta" && typeof update.delta === "string") this.text += update.delta;
+      if (update?.type === "text_delta" && typeof update.delta === "string") {
+        this.text += update.delta;
+        this.activity("model_activity");
+      }
       return;
     }
     if (record.type !== "message_end") return;
     const message = record.message as Record<string, unknown> | undefined;
     if (message?.role !== "assistant") return;
+    this.activity("model_response", typeof message.stopReason === "string" ? message.stopReason : undefined);
     if (typeof message.stopReason === "string") this.lastStopReason = message.stopReason;
     this.failed = message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "length";
     if (this.failed) {
