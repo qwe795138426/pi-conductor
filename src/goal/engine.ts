@@ -332,7 +332,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   persist(ctx);
   let result;
   let plannerAttempts = 0;
-  const maxPlannerAttempts = Math.max(1, Math.min(4, (ctx.config.retry.maxRetries ?? 3) + 1));
+  const maxPlannerAttempts = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
   for (;;) {
     try {
       result = await runWithTimeout(ctx, planGoal(request, ctx.options.runners.planner), "planner");
@@ -694,7 +694,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     prompt: "",
   };
   let review: ReviewResult;
-  const maxRoleRetries = Math.max(1, Math.min(4, (ctx.config.retry.maxRetries ?? 3) + 1));
+  const maxRoleRetries = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
   for (let attempt = 1; ; attempt += 1) {
     try {
       review = await runWithTimeout(
@@ -839,7 +839,7 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   recordEvent(ctx, { type: "goal_review_started", message: "goal review started" });
   persist(ctx);
   let review;
-  const maxRoleRetries = Math.max(1, Math.min(4, (ctx.config.retry.maxRetries ?? 3) + 1));
+  const maxRoleRetries = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
   for (let attempt = 1; ; attempt += 1) {
     try {
       review = await runWithTimeout(ctx, runGoalReview(request, ctx.options.runners.goalReviewer), "goal reviewer");
