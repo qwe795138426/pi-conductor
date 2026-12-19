@@ -1,0 +1,1235 @@
+import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
+
+import { resolveRoleConfig, tierThinkingDefault } from "./config.ts";
+import {
+  type ConductorConfig,
+  type MaybePromise,
+  type ModelDescriptor,
+  type ModelRegistryLike,
+  type ModelReliabilityStats,
+  type RouterSessionState,
+  type RoutingDecision,
+  type RoutingOutcome,
+  type TaskRoutingInput,
+  type ThinkingLevel,
+  type ThinkingResolution,
+  type TierDecision,
+  type TierName,
+  TIER_NAMES,
+  THINKING_LEVELS,
+  type VirtualModelContextLike,
+  type VirtualModelRequestLike,
+  type VirtualRouterState,
+} from "./types.ts";
+
+const TIER_INDEX: Record<TierName, number> = { fast: 0, standard: 1, strong: 2 };
+
+const RISK_KEYWORDS =
+  /\b(security|auth(?:entication|orization)?|credentials?|secrets?|payments?|billing|financial|migration|migrate|production|deploy(?:ment)?|release|rollback|destructive|delete|drop|truncate|destroy|race condition|deadlock|concurrency|critical|vulnerab\w*|encrypt\w*)\b/i;
+const COMPLEX_KEYWORDS =
+  /\b(architecture|architectural|system design|cross[- ]?(?:cutting|component|module|package)|distributed|multi[- ]?(?:module|service|package)|integration|refactor(?:ing)?|performance|optimi[sz]\w*|end[- ]?to[- ]?end|repository[- ]?wide|codebase[- ]?wide|redesign|overhaul|framework|scheduler|orchestrat\w*)\b/i;
+const SIMPLE_KEYWORDS =
+  /\b(typo|typos|readme|docs?|documentation|comment|comments|rename|small|simple|trivial|straightforward|format(?:ting)?|wording|label|constant|one[- ]?line|single[- ]?file)\b/i;
+
+export class NoModelRegistryError extends Error {
+  constructor(message = "No live model registry is available for routing") {
+    super(message);
+    this.name = "NoModelRegistryError";
+  }
+}
+
+export class NoEligibleModelError extends Error {
+  readonly tier: TierName;
+  readonly diagnostics: string[];
+
+  constructor(tier: TierName, diagnostics: string[] = []) {
+    super(`No eligible model found for tier "${tier}"${diagnostics.length ? `: ${diagnostics.join("; ")}` : ""}`);
+    this.name = "NoEligibleModelError";
+    this.tier = tier;
+    this.diagnostics = diagnostics;
+  }
+}
+
+export function modelRef(model: Pick<ModelDescriptor, "provider" | "id">): string {
+  return `${model.provider}/${model.id}`;
+}
+
+export function parseModelRef(ref: string): { provider: string; id: string } | undefined {
+  const slash = ref.indexOf("/");
+  if (slash <= 0 || slash === ref.length - 1) return undefined;
+  return { provider: ref.slice(0, slash), id: ref.slice(slash + 1) };
+}
+
+function globToRegExp(glob: string): RegExp {
+  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+export function matchesModelPattern(model: Pick<ModelDescriptor, "provider" | "id">, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  const ref = modelRef(model);
+  if (trimmed === ref || trimmed === model.id || trimmed === model.provider) return true;
+  if (/[*?]/.test(trimmed)) {
+    const re = globToRegExp(trimmed);
+    return re.test(ref) || re.test(model.id) || re.test(model.provider);
+  }
+  const needle = trimmed.toLowerCase();
+  return ref.toLowerCase().includes(needle) || model.id.toLowerCase().includes(needle);
+}
+
+function patternRank(model: Pick<ModelDescriptor, "provider" | "id">, patterns: readonly string[] | undefined): number {
+  if (!patterns || patterns.length === 0) return Number.POSITIVE_INFINITY;
+  for (let index = 0; index < patterns.length; index += 1) {
+    if (matchesModelPattern(model, patterns[index])) return index;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+export function modelHasCapability(model: ModelDescriptor, tag: string): boolean {
+  const normalized = tag.trim().toLowerCase();
+  if (!normalized) return true;
+  const explicit = [...(model.capabilities ?? []), ...(model.tags ?? [])].map((item) => item.toLowerCase());
+  if (explicit.includes(normalized)) return true;
+  switch (normalized) {
+    case "reasoning":
+    case "thinking":
+      return model.reasoning === true;
+    case "vision":
+    case "image":
+    case "images":
+      return Array.isArray(model.input) && model.input.includes("image");
+    case "tools":
+    case "tool-use":
+    case "function-calling":
+      return model.tools !== false && model.supportsTools !== false;
+    case "long-context":
+      return typeof model.contextWindow === "number" && model.contextWindow >= 200000;
+    default:
+      return false;
+  }
+}
+
+export function meetsTierRequirements(
+  model: ModelDescriptor,
+  tier: TierName,
+  config: ConductorConfig,
+): { ok: boolean; reasons: string[] } {
+  const requirements = config.tiers[tier];
+  const reasons: string[] = [];
+  if (!requirements) return { ok: true, reasons };
+  if (requirements.minContextWindow !== undefined) {
+    const context = typeof model.contextWindow === "number" ? model.contextWindow : 0;
+    if (context < requirements.minContextWindow) {
+      reasons.push(`contextWindow ${context} < ${requirements.minContextWindow}`);
+    }
+  }
+  if (requirements.requireReasoning && model.reasoning !== true) {
+    reasons.push("requires reasoning support");
+  }
+  for (const capability of requirements.capabilities ?? []) {
+    if (!modelHasCapability(model, capability)) {
+      reasons.push(`missing capability "${capability}"`);
+    }
+  }
+  for (const pattern of requirements.exclude ?? []) {
+    if (matchesModelPattern(model, pattern)) {
+      reasons.push(`excluded by pattern "${pattern}"`);
+    }
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+export function getSupportedThinkingLevels(model: ModelDescriptor): string[] {
+  const explicit = model.thinkingLevels ?? model.supportedThinkingLevels;
+  if (Array.isArray(explicit)) {
+    const set = new Set(explicit.filter((level): level is string => typeof level === "string"));
+    const ordered = THINKING_LEVELS.filter((level) => set.has(level));
+    if (ordered.length > 0) return ordered;
+    if (explicit.length === 0) return ["off"];
+  }
+  if (model.reasoning === false) return ["off"];
+  const map = model.thinkingLevelMap;
+  if (map && typeof map === "object") {
+    const supported: string[] = [];
+    for (const level of THINKING_LEVELS) {
+      const hasKey = Object.prototype.hasOwnProperty.call(map, level);
+      if (hasKey) {
+        if (typeof map[level] === "string") supported.push(level);
+      } else if (level !== "xhigh" && level !== "max") {
+        supported.push(level);
+      }
+    }
+    return supported.length > 0 ? supported : ["off"];
+  }
+  return ["off", "minimal", "low", "medium", "high"];
+}
+
+export function clampThinkingLevel(desired: ThinkingLevel, supported: readonly string[]): ThinkingLevel {
+  const validSupported = THINKING_LEVELS.filter((level) => supported.includes(level));
+  if (validSupported.includes(desired)) return desired;
+  if (validSupported.length === 0) return "off";
+  const desiredIndex = THINKING_LEVELS.indexOf(desired);
+  const below = validSupported.filter((level) => THINKING_LEVELS.indexOf(level) <= desiredIndex);
+  if (below.length > 0) return below[below.length - 1];
+  const above = validSupported.filter((level) => THINKING_LEVELS.indexOf(level) >= desiredIndex);
+  return above[0] ?? validSupported[0];
+}
+
+export function resolveThinkingForModel(
+  model: ModelDescriptor,
+  tier: TierName,
+  config: ConductorConfig,
+  role?: string,
+): ThinkingResolution {
+  const roleConfig = role ? resolveRoleConfig(config, role) : undefined;
+  const desired =
+    roleConfig?.thinking && roleConfig.thinking !== "auto" ? roleConfig.thinking : tierThinkingDefault(config, tier);
+  const supported = getSupportedThinkingLevels(model);
+  const effective = clampThinkingLevel(desired, supported);
+  return {
+    desired,
+    effective,
+    supported,
+    clamped: effective !== desired,
+    reasoningCapable: supported.some((level) => level !== "off"),
+  };
+}
+
+export class RoutingMetricsStore {
+  private readonly stats = new Map<string, ModelReliabilityStats>();
+
+  constructor(initial?: Record<string, Partial<ModelReliabilityStats>>) {
+    if (initial) {
+      for (const [key, value] of Object.entries(initial)) {
+        this.stats.set(key, normalizeStats(value));
+      }
+    }
+  }
+
+  record(ref: string, outcome: RoutingOutcome): ModelReliabilityStats {
+    const current = this.stats.get(ref) ?? normalizeStats();
+    const next: ModelReliabilityStats = { ...current };
+    if (outcome.success) next.successes += 1;
+    if (outcome.failure) next.failures += 1;
+    if (outcome.reviewPass) next.reviewPasses += 1;
+    if (outcome.reviewFail) next.reviewFailures += 1;
+    next.lastOutcome =
+      outcome.error ??
+      (outcome.failure
+        ? "failure"
+        : outcome.reviewFail
+          ? "review_fail"
+          : outcome.reviewPass
+            ? "review_pass"
+            : outcome.success
+              ? "success"
+              : "recorded");
+    next.lastUpdatedAt = new Date().toISOString();
+    this.stats.set(ref, next);
+    return { ...next };
+  }
+
+  get(ref: string): ModelReliabilityStats {
+    return { ...(this.stats.get(ref) ?? normalizeStats()) };
+  }
+
+  reliabilityScore(ref: string): number {
+    const stats = this.stats.get(ref);
+    if (!stats) return 0.5;
+    const successes = stats.successes + stats.reviewPasses;
+    const failures = stats.failures + stats.reviewFailures;
+    return (successes + 1) / (successes + failures + 2);
+  }
+
+  snapshot(): Record<string, ModelReliabilityStats> {
+    const out: Record<string, ModelReliabilityStats> = {};
+    for (const [key, value] of this.stats) out[key] = { ...value };
+    return out;
+  }
+}
+
+function normalizeStats(value: Partial<ModelReliabilityStats> = {}): ModelReliabilityStats {
+  return {
+    successes: Number.isFinite(value.successes) ? Number(value.successes) : 0,
+    failures: Number.isFinite(value.failures) ? Number(value.failures) : 0,
+    reviewPasses: Number.isFinite(value.reviewPasses) ? Number(value.reviewPasses) : 0,
+    reviewFailures: Number.isFinite(value.reviewFailures) ? Number(value.reviewFailures) : 0,
+    lastOutcome: value.lastOutcome,
+    lastUpdatedAt: value.lastUpdatedAt,
+  };
+}
+
+export interface RankedModelCandidate {
+  model: ModelDescriptor;
+  preferRank: number;
+  priorityRank: number;
+  availabilityRank: number;
+  reliability: number;
+  requirementsReasons: string[];
+}
+
+interface RegistryCandidate {
+  model: ModelDescriptor;
+  available?: boolean;
+}
+
+function isModelDescriptor(value: unknown): value is ModelDescriptor {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.provider === "string" && typeof record.id === "string" && record.provider.length > 0 && record.id.length > 0;
+}
+
+async function tryModelList(fn: (() => MaybePromise<ModelDescriptor[]>) | undefined): Promise<ModelDescriptor[] | undefined> {
+  if (!fn) return undefined;
+  try {
+    const result = await fn();
+    if (!Array.isArray(result)) return undefined;
+    return result.filter(isModelDescriptor);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function readRegistryCandidates(registry: ModelRegistryLike): Promise<RegistryCandidate[]> {
+  if (!registry || typeof registry !== "object") {
+    throw new NoModelRegistryError();
+  }
+  const availableList = await tryModelList(
+    typeof registry.getAvailable === "function" ? () => registry.getAvailable!() : undefined,
+  );
+  const allList =
+    (await tryModelList(typeof registry.getAll === "function" ? () => registry.getAll!() : undefined)) ??
+    (await tryModelList(typeof registry.getModels === "function" ? () => registry.getModels!() : undefined)) ??
+    (await tryModelList(typeof registry.getAllModels === "function" ? () => registry.getAllModels!() : undefined)) ??
+    (await tryModelList(typeof registry.listModels === "function" ? () => registry.listModels!() : undefined));
+
+  const candidates: RegistryCandidate[] = [];
+  const seen = new Set<string>();
+  if (allList && allList.length > 0) {
+    const availableKeys = availableList ? new Set(availableList.map((model) => modelRef(model))) : undefined;
+    for (const model of allList) {
+      const key = modelRef(model);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push({ model, available: availableKeys ? availableKeys.has(key) : undefined });
+    }
+  }
+  if (availableList && availableList.length > 0) {
+    for (const model of availableList) {
+      const key = modelRef(model);
+      if (seen.has(key)) {
+        const existing = candidates.find((item) => modelRef(item.model) === key);
+        if (existing) existing.available = true;
+        continue;
+      }
+      seen.add(key);
+      candidates.push({ model, available: true });
+    }
+  }
+  if (candidates.length === 0 && availableList && availableList.length === 0) {
+    throw new NoEligibleModelError("fast", ["registry reports no available models"]);
+  }
+  if (candidates.length === 0) {
+    throw new NoModelRegistryError("Model registry did not return any models");
+  }
+  return candidates;
+}
+
+function availabilityRank(model: ModelDescriptor, availableFromRegistry?: boolean): number {
+  if (model.disabled === true || model.available === false || model.healthy === false) return 3;
+  const status = typeof model.status === "string" ? model.status.toLowerCase() : "";
+  if (["unavailable", "down", "offline", "disabled", "error"].includes(status)) return 3;
+  if (availableFromRegistry === false) return 3;
+  if (status === "degraded" || model.health === "degraded" || model.health === "poor") return 1;
+  if (typeof model.health === "number") {
+    if (model.health <= 0) return 3;
+    if (model.health < 0.5) return 1;
+  }
+  return 0;
+}
+
+function compareRank(a: number, b: number): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function compareStable(a: ModelDescriptor, b: ModelDescriptor): number {
+  const provider = a.provider.localeCompare(b.provider);
+  if (provider !== 0) return provider;
+  return a.id.localeCompare(b.id);
+}
+
+export function rankModelsForTier(
+  candidates: readonly RegistryCandidate[],
+  tier: TierName,
+  config: ConductorConfig,
+  metrics: RoutingMetricsStore,
+  options: { allowUnavailable?: boolean } = {},
+): RankedModelCandidate[] {
+  const tierConfig = config.tiers[tier] ?? {};
+  const priorityPatterns = [...(tierConfig.priority ?? []), ...config.routing.priority];
+  const ranked: RankedModelCandidate[] = [];
+  for (const candidate of candidates) {
+    const requirement = meetsTierRequirements(candidate.model, tier, config);
+    if (!requirement.ok) continue;
+    const avail = availabilityRank(candidate.model, candidate.available);
+    if (avail >= 3 && !options.allowUnavailable) continue;
+    const ref = modelRef(candidate.model);
+    ranked.push({
+      model: candidate.model,
+      preferRank: patternRank(candidate.model, tierConfig.prefer),
+      priorityRank: patternRank(candidate.model, priorityPatterns),
+      availabilityRank: avail,
+      reliability: metrics.reliabilityScore(ref),
+      requirementsReasons: requirement.reasons,
+    });
+  }
+  ranked.sort((a, b) => {
+    return (
+      compareRank(a.preferRank, b.preferRank) ||
+      compareRank(a.priorityRank, b.priorityRank) ||
+      compareRank(a.availabilityRank, b.availabilityRank) ||
+      compareRank(b.reliability, a.reliability) ||
+      compareStable(a.model, b.model)
+    );
+  });
+  return ranked;
+}
+
+export function selectTier(input: TaskRoutingInput, config: ConductorConfig): TierDecision {
+  const signals: string[] = [];
+  const reasons: string[] = [];
+  const roleConfig = input.role ? resolveRoleConfig(config, input.role) : undefined;
+  let baseTier: TierName;
+  if (input.suggestedTier && TIER_NAMES.includes(input.suggestedTier)) {
+    baseTier = input.suggestedTier;
+    reasons.push(`suggested tier ${baseTier}`);
+  } else if (roleConfig?.tier && roleConfig.tier !== "auto") {
+    baseTier = roleConfig.tier;
+    reasons.push(`role ${input.role} pinned tier ${baseTier}`);
+  } else {
+    let score = 1;
+    const kind = input.taskKind ?? "general";
+    if (["planning", "review", "goal-review", "merge", "arbiter"].includes(kind)) {
+      score = Math.max(score, 2);
+      reasons.push(`task kind ${kind} requires strong tier`);
+    } else if (["implementation", "refactor", "general"].includes(kind)) {
+      score = Math.max(score, 1);
+    } else {
+      reasons.push(`unknown task kind ${kind} defaults to standard`);
+    }
+
+    if (input.estimatedSize === "small") {
+      score -= 1;
+      signals.push("size_small");
+    } else if (input.estimatedSize === "large") {
+      score += 1;
+      signals.push("size_large");
+    }
+
+    const text = [input.title, input.description, ...(input.keywords ?? [])].filter(Boolean).join("\n");
+    const hasRisk = RISK_KEYWORDS.test(text);
+    const hasComplex = COMPLEX_KEYWORDS.test(text);
+    const hasSimple = SIMPLE_KEYWORDS.test(text);
+    if (hasRisk) {
+      score += 1;
+      signals.push("risk_keywords");
+    }
+    if (hasComplex) {
+      score += 1;
+      signals.push("complexity_keywords");
+    }
+    if (hasSimple && !hasRisk && !hasComplex) {
+      score -= 1;
+      signals.push("simple_keywords");
+    }
+    if (input.risk === "high") {
+      score += 1;
+      signals.push("risk_high");
+    } else if (input.risk === "low") {
+      score -= 1;
+      signals.push("risk_low");
+    }
+    const dependencyCount = Array.isArray(input.dependencies)
+      ? input.dependencies.length
+      : typeof input.dependencies === "number"
+        ? input.dependencies
+        : 0;
+    if (dependencyCount >= 2) {
+      score += 1;
+      signals.push("many_dependencies");
+    }
+    const clampedScore = Math.max(0, Math.min(2, score));
+    baseTier = TIER_NAMES[clampedScore];
+    reasons.push(`classified ${baseTier} from task signals`);
+  }
+
+  let escalationSteps = 0;
+  if ((input.retryAttempt ?? 0) > 0) {
+    escalationSteps += 1;
+    signals.push("retry_attempt");
+    reasons.push(`retry attempt ${input.retryAttempt}`);
+  }
+  if (input.previousFailure || (input.failureCount ?? 0) > 0) {
+    escalationSteps += 1;
+    signals.push("previous_failure");
+    reasons.push("previous failure");
+  }
+  if (input.reviewerRejected || (input.reviewRejectCount ?? 0) > 0) {
+    escalationSteps += 1;
+    signals.push("reviewer_rejection");
+    reasons.push("reviewer rejection");
+  }
+  const maxSteps = Math.min(2, config.routing.maxEscalations);
+  const appliedSteps = Math.min(escalationSteps, maxSteps);
+  const baseIndex = TIER_INDEX[baseTier];
+  const finalIndex = Math.min(2, baseIndex + appliedSteps);
+  const tier = TIER_NAMES[finalIndex];
+  if (appliedSteps > 0) {
+    reasons.push(`escalated ${baseTier} -> ${tier}`);
+  }
+  return {
+    tier,
+    baseTier,
+    escalated: tier !== baseTier,
+    escalationSteps: appliedSteps,
+    score: baseIndex,
+    signals,
+    reasons,
+  };
+}
+
+export interface AdaptiveRouterOptions {
+  config: ConductorConfig;
+  registry?: ModelRegistryLike;
+  metrics?: RoutingMetricsStore;
+  decisionSink?: (decision: RoutingDecision) => void;
+  outcomeSink?: (outcome: RoutingOutcome) => void;
+  routingLogPath?: string;
+  now?: () => Date;
+  sessionStore?: Map<string, RouterSessionState>;
+}
+
+export interface InternalRouteResult {
+  decision: RoutingDecision;
+  model: ModelDescriptor;
+  state?: RouterSessionState;
+}
+
+export interface VirtualModelDefinition {
+  provider: string;
+  id: string;
+  name: string;
+  thinkingLevels: string[];
+  route(
+    request: VirtualModelRequestLike,
+    ctx: VirtualModelContextLike,
+  ): Promise<{ model: ModelDescriptor; thinkingLevel: ThinkingLevel; state?: VirtualRouterState }>;
+}
+
+function isVirtualRouterState(value: unknown): value is VirtualRouterState {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.modelRef === "string" &&
+    typeof record.thinkingLevel === "string" &&
+    typeof record.tier === "string" &&
+    (TIER_NAMES as readonly string[]).includes(record.tier)
+  );
+}
+
+function textFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      parts.push(block);
+    } else if (block && typeof block === "object") {
+      const record = block as Record<string, unknown>;
+      if (typeof record.text === "string") parts.push(record.text);
+      else if (record.text && typeof record.text === "object" && typeof (record.text as Record<string, unknown>).value === "string") {
+        parts.push(String((record.text as Record<string, unknown>).value));
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+export function lastUserText(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index] as Record<string, unknown> | undefined;
+    if (!message || message.role !== "user") continue;
+    const text = textFromContent(message.content);
+    if (text.trim()) return text;
+  }
+  const last = messages[messages.length - 1] as Record<string, unknown> | undefined;
+  return last ? textFromContent(last.content) : "";
+}
+
+function inferVirtualTaskKind(role: string | undefined, text: string): TaskRoutingInput["taskKind"] {
+  switch (role) {
+    case "planner":
+      return "planning";
+    case "reviewer":
+      return "review";
+    case "goal-reviewer":
+      return "goal-review";
+    case "merger":
+      return "merge";
+    case "arbiter":
+      return "arbiter";
+    case "refactor":
+      return "refactor";
+    case "worker":
+      return text.trim() ? "implementation" : "general";
+    default:
+      return "general";
+  }
+}
+
+export class AdaptiveModelRouter {
+  private config: ConductorConfig;
+  private registry?: ModelRegistryLike;
+  private readonly metrics: RoutingMetricsStore;
+  private readonly decisionSink?: (decision: RoutingDecision) => void;
+  private readonly outcomeSink?: (outcome: RoutingOutcome) => void;
+  private routingLogPath?: string;
+  private readonly now: () => Date;
+  private readonly sessions: Map<string, RouterSessionState>;
+  private readonly decisions: RoutingDecision[] = [];
+
+  constructor(options: AdaptiveRouterOptions) {
+    this.config = options.config;
+    this.registry = options.registry;
+    this.metrics = options.metrics ?? new RoutingMetricsStore();
+    this.decisionSink = options.decisionSink;
+    this.outcomeSink = options.outcomeSink;
+    this.routingLogPath = options.routingLogPath ?? options.config.routing.routingLogPath;
+    this.now = options.now ?? (() => new Date());
+    this.sessions = options.sessionStore ?? new Map();
+  }
+
+  getConfig(): ConductorConfig {
+    return this.config;
+  }
+
+  setConfig(config: ConductorConfig): void {
+    this.config = config;
+  }
+
+  setRegistry(registry: ModelRegistryLike | undefined): void {
+    this.registry = registry;
+  }
+
+  setRoutingLogPath(logPath: string | undefined): void {
+    this.routingLogPath = logPath;
+  }
+
+  getMetrics(): RoutingMetricsStore {
+    return this.metrics;
+  }
+
+  getDecisions(): RoutingDecision[] {
+    return [...this.decisions];
+  }
+
+  getSessionState(sessionId: string): RouterSessionState | undefined {
+    const state = this.sessions.get(sessionId);
+    return state ? { ...state, model: { ...state.model } } : undefined;
+  }
+
+  resetSession(sessionId: string): void {
+    this.sessions.delete(sessionId);
+  }
+
+  clear(): void {
+    this.sessions.clear();
+    this.decisions.length = 0;
+  }
+
+  async findModelByRef(registry: ModelRegistryLike, provider: string, id: string): Promise<ModelDescriptor | undefined> {
+    if (typeof registry.find === "function") {
+      try {
+        const found = registry.find(provider, id);
+        if (isModelDescriptor(found)) return found;
+      } catch {
+        // try next lookup path
+      }
+    }
+    if (typeof registry.getModel === "function") {
+      try {
+        const found = await registry.getModel(provider, id);
+        if (isModelDescriptor(found)) return found;
+      } catch {
+        // try list lookup
+      }
+    }
+    try {
+      const candidates = await readRegistryCandidates(registry);
+      const match = candidates.find(
+        (candidate) => candidate.model.provider === provider && candidate.model.id === id,
+      );
+      if (match && availabilityRank(match.model, match.available) < 3) return match.model;
+    } catch {
+      // not found
+    }
+    return undefined;
+  }
+
+  private async resolveModelWithExclusions(
+    tier: TierName,
+    registry: ModelRegistryLike,
+    excludeRefs: readonly string[] = [],
+  ): Promise<ModelDescriptor> {
+    const candidates = await readRegistryCandidates(registry);
+    const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics);
+    if (ranked.length === 0) {
+      const diagnostics = [
+        `${candidates.length} registry models`,
+        `tier=${tier}`,
+        `requirements=${JSON.stringify(this.config.tiers[tier] ?? {})}`,
+      ];
+      throw new NoEligibleModelError(tier, diagnostics);
+    }
+    if (excludeRefs.length > 0) {
+      const filtered = ranked.filter((candidate) => !excludeRefs.includes(modelRef(candidate.model)));
+      if (filtered.length > 0) return filtered[0].model;
+    }
+    return ranked[0].model;
+  }
+
+  async resolveModelForTier(
+    tier: TierName,
+    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; allowUnavailable?: boolean } = {},
+  ): Promise<ModelDescriptor> {
+    const registry = options.registry ?? this.registry;
+    if (!registry) throw new NoModelRegistryError();
+    if (options.allowUnavailable) {
+      const candidates = await readRegistryCandidates(registry);
+      const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { allowUnavailable: true });
+      if (ranked.length === 0) throw new NoEligibleModelError(tier, [`${candidates.length} registry models`]);
+      const filtered = options.excludeRefs?.length
+        ? ranked.filter((candidate) => !options.excludeRefs!.includes(modelRef(candidate.model)))
+        : ranked;
+      return (filtered.length > 0 ? filtered : ranked)[0].model;
+    }
+    return this.resolveModelWithExclusions(tier, registry, options.excludeRefs ?? []);
+  }
+
+  private makeDecision(params: {
+    sessionId?: string;
+    role?: string;
+    taskKind?: string;
+    tier: TierName;
+    baseTier?: TierName;
+    model: ModelDescriptor;
+    thinking: ThinkingResolution;
+    sticky: boolean;
+    escalated: boolean;
+    rotated: boolean;
+    escalationSteps: number;
+    reasons: string[];
+    signals: string[];
+    contextUsagePercent?: number;
+  }): RoutingDecision {
+    return {
+      id: randomUUID(),
+      timestamp: this.now().toISOString(),
+      sessionId: params.sessionId,
+      role: params.role,
+      taskKind: params.taskKind,
+      tier: params.tier,
+      baseTier: params.baseTier,
+      model: {
+        provider: params.model.provider,
+        id: params.model.id,
+        ref: modelRef(params.model),
+        contextWindow: params.model.contextWindow,
+        reasoning: params.model.reasoning,
+      },
+      thinkingLevel: params.thinking.effective,
+      desiredThinkingLevel: params.thinking.desired,
+      thinkingClamped: params.thinking.clamped,
+      supportedThinkingLevels: params.thinking.supported,
+      sticky: params.sticky,
+      escalated: params.escalated,
+      rotated: params.rotated,
+      escalationSteps: params.escalationSteps,
+      reasons: params.reasons,
+      signals: params.signals,
+      contextUsagePercent: params.contextUsagePercent,
+    };
+  }
+
+  private recordDecision(decision: RoutingDecision): void {
+    this.decisions.push(decision);
+    if (this.decisions.length > 500) this.decisions.shift();
+    this.decisionSink?.(decision);
+    this.appendLog({ type: "decision", ...decision });
+  }
+
+  private appendLog(event: unknown): void {
+    if (!this.routingLogPath || !this.config.routing.recordDecisions) return;
+    try {
+      mkdirSync(path.dirname(this.routingLogPath), { recursive: true });
+      appendFileSync(this.routingLogPath, `${JSON.stringify(event)}\n`, "utf8");
+    } catch {
+      // Routing log writes are best-effort and must never fail a task.
+    }
+  }
+
+  recordOutcome(outcome: RoutingOutcome): ModelReliabilityStats | undefined {
+    let ref = outcome.modelRef;
+    if (!ref && outcome.provider && outcome.id) ref = `${outcome.provider}/${outcome.id}`;
+    if (!ref && outcome.sessionId) ref = this.sessions.get(outcome.sessionId)?.modelRef;
+    if (!ref) return undefined;
+    const stats = this.metrics.record(ref, outcome);
+    if (outcome.sessionId) {
+      const state = this.sessions.get(outcome.sessionId);
+      if (state) {
+        if (outcome.failure) state.failures += 1;
+        state.updatedAt = this.now().toISOString();
+      }
+    }
+    this.outcomeSink?.(outcome);
+    this.appendLog({ type: "outcome", timestamp: this.now().toISOString(), ...outcome, modelRef: ref });
+    return stats;
+  }
+
+  private async routeInternal(input: TaskRoutingInput): Promise<InternalRouteResult> {
+    const registry = input.registry ?? this.registry;
+    if (!registry) throw new NoModelRegistryError();
+    const nowIso = this.now().toISOString();
+    const sessionId = input.sessionId;
+    const existing = sessionId && this.config.routing.stickyPerSession ? this.sessions.get(sessionId) : undefined;
+
+    if (existing) {
+      const failureSignal =
+        Boolean(input.previousFailure) ||
+        (input.failureCount ?? 0) > 0 ||
+        (input.retryAttempt ?? 0) > 0 ||
+        input.rotationReason === "failure" ||
+        Boolean(input.forceEscalation);
+      const reviewSignal = Boolean(input.reviewerRejected) || (input.reviewRejectCount ?? 0) > 0;
+      const escalationRequested =
+        Boolean(input.forceEscalation) ||
+        (failureSignal && this.config.routing.escalateOnFailure) ||
+        (reviewSignal && this.config.routing.escalateOnReviewReject);
+      const threshold = input.contextThresholdPercent ?? this.config.routing.contextRotationThresholdPercent;
+      const contextRotation =
+        input.rotationReason === "context_threshold" ||
+        Boolean(input.forceRotation) ||
+        (input.contextUsagePercent !== undefined && input.contextUsagePercent >= threshold);
+      const rotationOnly = failureSignal || reviewSignal || contextRotation || input.rotationReason === "failure";
+
+      if (!escalationRequested && !contextRotation && !failureSignal && !reviewSignal && input.rotationReason !== "failure") {
+        const current = await this.findModelByRef(registry, existing.model.provider, existing.model.id);
+        if (current) {
+          const thinking = resolveThinkingForModel(current, existing.tier, this.config, existing.role);
+          const state: RouterSessionState = {
+            ...existing,
+            model: current,
+            thinkingLevel: thinking.effective,
+            desiredThinkingLevel: thinking.desired,
+            updatedAt: nowIso,
+          };
+          this.sessions.set(sessionId!, state);
+          const decision = this.makeDecision({
+            sessionId,
+            role: input.role ?? existing.role,
+            taskKind: input.taskKind,
+            tier: existing.tier,
+            baseTier: existing.tier,
+            model: current,
+            thinking,
+            sticky: true,
+            escalated: false,
+            rotated: false,
+            escalationSteps: 0,
+            reasons: ["sticky_session"],
+            signals: [],
+            contextUsagePercent: input.contextUsagePercent,
+          });
+          this.recordDecision(decision);
+          return { decision, model: current, state };
+        }
+        const tierDecision = selectTier(input, this.config);
+        let finalTier: TierName = existing.tier;
+        let model: ModelDescriptor;
+        try {
+          model = await this.resolveModelForTier(finalTier, { registry });
+        } catch {
+          finalTier = tierDecision.tier;
+          model = await this.resolveModelForTier(finalTier, { registry });
+        }
+        const thinking = resolveThinkingForModel(model, finalTier, this.config, input.role ?? existing.role);
+        const state: RouterSessionState = {
+          ...existing,
+          tier: finalTier,
+          model,
+          modelRef: modelRef(model),
+          thinkingLevel: thinking.effective,
+          desiredThinkingLevel: thinking.desired,
+          rotations: existing.rotations + 1,
+          updatedAt: nowIso,
+        };
+        this.sessions.set(sessionId!, state);
+        const decision = this.makeDecision({
+          sessionId,
+          role: input.role ?? existing.role,
+          taskKind: input.taskKind,
+          tier: finalTier,
+          baseTier: existing.tier,
+          model,
+          thinking,
+          sticky: false,
+          escalated: false,
+          rotated: modelRef(model) !== existing.modelRef,
+          escalationSteps: 0,
+          reasons: ["sticky_model_unavailable", "resolved_from_live_registry"],
+          signals: ["model_unavailable"],
+          contextUsagePercent: input.contextUsagePercent,
+        });
+        this.recordDecision(decision);
+        return { decision, model, state };
+      }
+
+      let tier: TierName = existing.tier;
+      let escalated = false;
+      let escalatedThisStep = false;
+      const reasons: string[] = [];
+      const signals: string[] = [];
+      if (failureSignal) signals.push("failure");
+      if (reviewSignal) signals.push("reviewer_rejection");
+      if (contextRotation) signals.push("context_threshold");
+
+      const canEscalate =
+        escalationRequested && existing.tier !== "strong" && existing.escalations < this.config.routing.maxEscalations;
+      if (canEscalate) {
+        const nextTier = TIER_NAMES[TIER_INDEX[existing.tier] + 1];
+        try {
+          const model = await this.resolveModelForTier(nextTier, { registry, excludeRefs: [existing.modelRef] });
+          tier = nextTier;
+          escalated = true;
+          escalatedThisStep = true;
+          reasons.push(`escalated ${existing.tier} -> ${nextTier}`);
+          const thinking = resolveThinkingForModel(model, tier, this.config, input.role ?? existing.role);
+          const state: RouterSessionState = {
+            ...existing,
+            tier,
+            model,
+            modelRef: modelRef(model),
+            thinkingLevel: thinking.effective,
+            desiredThinkingLevel: thinking.desired,
+            escalations: existing.escalations + 1,
+            failures: existing.failures + (failureSignal ? 1 : 0),
+            rotations: existing.rotations + (modelRef(model) !== existing.modelRef ? 1 : 0),
+            updatedAt: nowIso,
+          };
+          this.sessions.set(sessionId!, state);
+          const decision = this.makeDecision({
+            sessionId,
+            role: input.role ?? existing.role,
+            taskKind: input.taskKind,
+            tier,
+            baseTier: existing.tier,
+            model,
+            thinking,
+            sticky: false,
+            escalated,
+            rotated: modelRef(model) !== existing.modelRef,
+            escalationSteps: existing.escalations + 1,
+            reasons,
+            signals,
+            contextUsagePercent: input.contextUsagePercent,
+          });
+          this.recordDecision(decision);
+          return { decision, model, state };
+        } catch {
+          // Fall through to rotation when the higher tier has no eligible model.
+        }
+      }
+
+      if (rotationOnly || escalationRequested) {
+        const model = await this.resolveModelForTier(existing.tier, {
+          registry,
+          excludeRefs: [existing.modelRef],
+        });
+        const thinking = resolveThinkingForModel(model, existing.tier, this.config, input.role ?? existing.role);
+        const rotated = modelRef(model) !== existing.modelRef;
+        if (contextRotation && !escalationRequested) reasons.push("rotated_on_context_threshold");
+        else if (reviewSignal) reasons.push("rotated_after_reviewer_rejection");
+        else if (failureSignal) reasons.push("rotated_on_failure");
+        else reasons.push("rotated");
+        const state: RouterSessionState = {
+          ...existing,
+          model,
+          modelRef: modelRef(model),
+          thinkingLevel: thinking.effective,
+          desiredThinkingLevel: thinking.desired,
+          failures: existing.failures + (failureSignal ? 1 : 0),
+          rotations: existing.rotations + (rotated ? 1 : 0),
+          updatedAt: nowIso,
+        };
+        this.sessions.set(sessionId!, state);
+        const decision = this.makeDecision({
+          sessionId,
+          role: input.role ?? existing.role,
+          taskKind: input.taskKind,
+          tier: existing.tier,
+          baseTier: existing.tier,
+          model,
+          thinking,
+          sticky: false,
+          escalated: escalatedThisStep,
+          rotated,
+          escalationSteps: existing.escalations,
+          reasons,
+          signals,
+          contextUsagePercent: input.contextUsagePercent,
+        });
+        this.recordDecision(decision);
+        return { decision, model, state };
+      }
+    }
+
+    const tierDecision = selectTier(input, this.config);
+    const model = await this.resolveModelForTier(tierDecision.tier, { registry });
+    const thinking = resolveThinkingForModel(model, tierDecision.tier, this.config, input.role);
+    let state: RouterSessionState | undefined;
+    if (sessionId) {
+      state = {
+        sessionId,
+        role: input.role,
+        tier: tierDecision.tier,
+        model,
+        modelRef: modelRef(model),
+        thinkingLevel: thinking.effective,
+        desiredThinkingLevel: thinking.desired,
+        escalations: tierDecision.escalationSteps,
+        failures: input.previousFailure ? 1 : 0,
+        rotations: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.sessions.set(sessionId, state);
+    }
+    const decision = this.makeDecision({
+      sessionId,
+      role: input.role,
+      taskKind: input.taskKind,
+      tier: tierDecision.tier,
+      baseTier: tierDecision.baseTier,
+      model,
+      thinking,
+      sticky: false,
+      escalated: tierDecision.escalated,
+      rotated: false,
+      escalationSteps: tierDecision.escalationSteps,
+      reasons: [...tierDecision.reasons, "resolved_from_live_registry"],
+      signals: tierDecision.signals,
+      contextUsagePercent: input.contextUsagePercent,
+    });
+    this.recordDecision(decision);
+    return { decision, model, state };
+  }
+
+  async route(input: TaskRoutingInput = {}): Promise<RoutingDecision> {
+    return (await this.routeInternal(input)).decision;
+  }
+
+  async routeWithModel(input: TaskRoutingInput = {}): Promise<InternalRouteResult> {
+    return this.routeInternal(input);
+  }
+
+  async routeVirtualRequest(
+    request: VirtualModelRequestLike,
+    ctx: VirtualModelContextLike,
+    options: { role?: string } = {},
+  ): Promise<{ model: ModelDescriptor; thinkingLevel: ThinkingLevel; state?: VirtualRouterState }> {
+    const registry = ctx?.modelRegistry ?? this.registry;
+    if (!registry) throw new NoModelRegistryError();
+    const state = isVirtualRouterState(request.state) ? request.state : undefined;
+    const role = options.role ?? state?.role;
+    const reason = request.reason ?? "user";
+    const previous = request.previous;
+
+    if (reason === "continuation" || (reason === "retry" && !request.failed)) {
+      const ref = previous?.provider && previous?.id ? `${previous.provider}/${previous.id}` : state?.modelRef;
+      const parsed = ref ? parseModelRef(ref) : undefined;
+      const model = parsed ? await this.findModelByRef(registry, parsed.provider, parsed.id) : undefined;
+      if (model) {
+        const thinking = continuationThinking(
+          model,
+          previous?.thinkingLevel,
+          state?.thinkingLevel,
+          state?.tier ?? "standard",
+          this.config,
+          role,
+        );
+        return { model, thinkingLevel: thinking, state };
+      }
+    }
+
+    if (reason === "user" && this.config.routing.stickyPerSession && state) {
+      const parsed = parseModelRef(state.modelRef);
+      const model = parsed ? await this.findModelByRef(registry, parsed.provider, parsed.id) : undefined;
+      if (model) return { model, thinkingLevel: state.thinkingLevel, state };
+    }
+
+    const text = lastUserText(request.messages);
+    const routingInput: TaskRoutingInput = {
+      taskKind: inferVirtualTaskKind(role, text),
+      role,
+      description: text,
+      registry,
+    };
+    let tier: TierName;
+    let escalations = 0;
+    let escalated = false;
+    let rotated = false;
+    const reasons: string[] = [];
+    const signals: string[] = [];
+    const excludeRefs: string[] = [];
+
+    if (reason === "retry" && request.failed) {
+      const failedRef =
+        request.failed.provider && request.failed.id
+          ? `${request.failed.provider}/${request.failed.id}`
+          : state?.modelRef;
+      if (failedRef) excludeRefs.push(failedRef);
+      signals.push("previous_failure");
+      if (!state) {
+        const tierDecision = selectTier(
+          { ...routingInput, previousFailure: true, retryAttempt: 1 },
+          this.config,
+        );
+        tier = tierDecision.tier;
+        escalations = tierDecision.escalationSteps;
+        escalated = tierDecision.escalated;
+        reasons.push(...tierDecision.reasons);
+      } else {
+        escalations = state.escalations;
+        if (
+          this.config.routing.escalateOnFailure &&
+          state.tier !== "strong" &&
+          state.escalations < this.config.routing.maxEscalations
+        ) {
+          tier = TIER_NAMES[TIER_INDEX[state.tier] + 1];
+          escalations += 1;
+          escalated = true;
+          reasons.push(`escalated ${state.tier} -> ${tier} on retry failure`);
+        } else {
+          tier = state.tier;
+          reasons.push("retry rotation within tier");
+        }
+      }
+    } else {
+      const tierDecision = selectTier(routingInput, this.config);
+      tier = tierDecision.tier;
+      escalations = tierDecision.escalationSteps;
+      escalated = tierDecision.escalated;
+      reasons.push(...tierDecision.reasons);
+      signals.push(...tierDecision.signals);
+    }
+
+    const model = await this.resolveModelForTier(tier, { registry, excludeRefs });
+    const newRef = modelRef(model);
+    if (state && newRef !== state.modelRef) rotated = true;
+    const thinking = resolveThinkingForModel(model, tier, this.config, role);
+    const newState: VirtualRouterState = {
+      tier,
+      modelRef: newRef,
+      thinkingLevel: thinking.effective,
+      escalations,
+      role,
+    };
+    const decision = this.makeDecision({
+      role,
+      taskKind: routingInput.taskKind,
+      tier,
+      baseTier: tier,
+      model,
+      thinking,
+      sticky: false,
+      escalated,
+      rotated,
+      escalationSteps: escalations,
+      reasons,
+      signals,
+    });
+    this.recordDecision(decision);
+    return { model, thinkingLevel: thinking.effective, state: newState };
+  }
+}
+
+function continuationThinking(
+  model: ModelDescriptor,
+  previousLevel: string | undefined,
+  stateLevel: string | undefined,
+  tier: TierName,
+  config: ConductorConfig,
+  role?: string,
+): ThinkingLevel {
+  const supported = getSupportedThinkingLevels(model);
+  for (const candidate of [previousLevel, stateLevel]) {
+    if (candidate && (THINKING_LEVELS as readonly string[]).includes(candidate)) {
+      return clampThinkingLevel(candidate as ThinkingLevel, supported);
+    }
+  }
+  return resolveThinkingForModel(model, tier, config, role).effective;
+}
+
+export function createVirtualModelDefinitions(
+  config: ConductorConfig,
+  router: AdaptiveModelRouter,
+  options: { provider?: string } = {},
+): VirtualModelDefinition[] {
+  const provider = options.provider ?? "conductor";
+  const definitions: VirtualModelDefinition[] = [
+    {
+      provider,
+      id: "auto",
+      name: "Conductor Auto",
+      thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
+      route: (request, ctx) => router.routeVirtualRequest(request, ctx),
+    },
+  ];
+  for (const role of Object.keys(config.roles)) {
+    definitions.push({
+      provider,
+      id: role,
+      name: `Conductor ${role}`,
+      thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
+      route: (request, ctx) => router.routeVirtualRequest(request, ctx, { role }),
+    });
+  }
+  return definitions;
+}
+
+export function registerVirtualModels(
+  pi: { registerVirtualModel?: (definition: unknown) => unknown },
+  config: ConductorConfig,
+  router: AdaptiveModelRouter,
+  options: { provider?: string } = {},
+): { registered: string[]; errors: Array<{ id: string; error: string }> } {
+  const registered: string[] = [];
+  const errors: Array<{ id: string; error: string }> = [];
+  if (!pi || typeof pi.registerVirtualModel !== "function") return { registered, errors };
+  for (const definition of createVirtualModelDefinitions(config, router, options)) {
+    const id = `${definition.provider}/${definition.id}`;
+    try {
+      pi.registerVirtualModel(definition);
+      registered.push(id);
+    } catch (error) {
+      errors.push({ id, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { registered, errors };
+}
+

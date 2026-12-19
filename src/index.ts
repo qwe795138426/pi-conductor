@@ -1,0 +1,748 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { Type } from "typebox";
+
+import { defaultConfig, loadConfig } from "./config.ts";
+import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
+import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
+import { formatRoutingEntries, formatRunList, resolveRoutingLogPath } from "./orchestrator/observability.ts";
+import type { OrchestratorGoalOptions, OrchestratorTeamOptions } from "./orchestrator/types.ts";
+import { normalizeTeamTasks } from "./team/waves.ts";
+import {
+  ConductorDashboard,
+  createConductorWidget,
+  renderConductorStatus,
+  snapshotFromGoalState,
+  snapshotFromTeamState,
+  type TuiSnapshot,
+} from "./tui.ts";
+import type { ConductorConfig, LoadedConfig } from "./types.ts";
+import type { GoalState } from "./goal/types.ts";
+import type { TeamState, TeamTask } from "./team/types.ts";
+
+interface ExtensionUiLike {
+  notify?: (message: string, level?: string) => void;
+  setStatus?: (key: string, value: string | undefined) => void;
+  setWidget?: (key: string, content: string[] | undefined, options?: Record<string, unknown>) => void;
+  confirm?: (title: string, message: string) => Promise<boolean> | boolean;
+}
+
+interface ExtensionContextLike {
+  cwd?: string;
+  mode?: string;
+  hasUI?: boolean;
+  model?: { provider?: string; id?: string };
+  modelRegistry?: unknown;
+  isProjectTrusted?: () => boolean;
+  signal?: AbortSignal;
+  ui?: ExtensionUiLike;
+}
+
+interface ToolResultLike {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+  isError?: boolean;
+}
+
+interface ToolDefinitionLike {
+  name: string;
+  label: string;
+  description: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+  parameters: unknown;
+  execute: (
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    onUpdate?: (update: unknown) => void,
+    ctx?: ExtensionContextLike,
+  ) => Promise<ToolResultLike>;
+}
+
+interface ExtensionApiLike {
+  on(event: string, handler: (event: unknown, ctx: ExtensionContextLike) => unknown): void;
+  registerCommand(
+    name: string,
+    definition: {
+      description?: string;
+      getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string }> | null;
+      handler: (args: string, ctx: ExtensionContextLike) => unknown;
+    },
+  ): void;
+  registerTool?(definition: ToolDefinitionLike): unknown;
+  registerVirtualModel?: (definition: unknown) => unknown;
+}
+
+function safeLoadConfig(cwd: string, projectTrusted?: boolean): { loaded: LoadedConfig; error?: string } {
+  try {
+    return { loaded: loadConfig({ cwd, projectTrusted }) };
+  } catch (error) {
+    const fallback: LoadedConfig = {
+      config: defaultConfig(),
+      sources: { defaults: "built-in defaults", user: "skipped due to config error", project: "skipped due to config error" },
+      userConfigPath: "",
+      projectConfigPath: "",
+    };
+    return { loaded: fallback, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function splitSubcommand(args: string): { subcommand: string; rest: string } {
+  const trimmed = args.trim();
+  if (!trimmed) return { subcommand: "status", rest: "" };
+  const space = trimmed.indexOf(" ");
+  if (space < 0) return { subcommand: trimmed, rest: "" };
+  return { subcommand: trimmed.slice(0, space), rest: trimmed.slice(space + 1).trim() };
+}
+
+function splitLeadingRunId(input: string, activeRunIds: readonly string[]): { runId?: string; rest: string } {
+  const trimmed = input.trim();
+  if (!trimmed) return { rest: "" };
+  const space = trimmed.indexOf(" ");
+  const first = space < 0 ? trimmed : trimmed.slice(0, space);
+  const rest = space < 0 ? "" : trimmed.slice(space + 1).trim();
+  if (activeRunIds.includes(first)) return { runId: first, rest };
+  return { rest: trimmed };
+}
+
+function parseNumberOption(value: unknown, fallback?: number): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) {
+    const parsed = Number(value);
+    return parsed > 0 ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function errorResult(error: unknown): ToolResultLike {
+  const message = error instanceof Error ? error.message : String(error);
+  return { content: [{ type: "text", text: `pi-conductor error: ${message}` }], details: { error: message }, isError: true };
+}
+
+export default function piConductor(pi: ExtensionApiLike): void {
+  let loadedState = safeLoadConfig(process.cwd());
+  let config: ConductorConfig = loadedState.loaded.config;
+  let configError = loadedState.error;
+
+  const orchestrator: Orchestrator = createOrchestrator({
+    config,
+    cwd: process.cwd(),
+  });
+  const router: AdaptiveModelRouter = orchestrator.getRouter();
+  let virtualModels = registerVirtualModels(pi, config, router);
+  let activeCtx: ExtensionContextLike | undefined;
+  let widget: { update: (snapshot: TuiSnapshot) => void; close: () => void } | undefined;
+  let dashboard: ConductorDashboard | undefined;
+
+  orchestrator.setGateApprover(async (request) => {
+    if (config.orchestrator.gates.autoApprove) return { approved: true, approver: "config:autoApprove" };
+    const ui = activeCtx?.ui;
+    if (ui?.confirm) {
+      const ok = await Promise.resolve(
+        ui.confirm(
+          `pi-conductor approval: ${request.kind}`,
+          request.title ?? request.description ?? request.kind,
+        ),
+      );
+      return { approved: Boolean(ok), approver: "user" };
+    }
+    return { approved: false, reason: "no interactive UI available for approval gate" };
+  });
+
+  function readLatestRunState(): { mode: "goal" | "team"; state: GoalState | TeamState } | undefined {
+    const latest = orchestrator.listRuns(1)[0];
+    if (!latest) return undefined;
+    try {
+      const raw = JSON.parse(readFileSync(latest.statePath, "utf8")) as Record<string, unknown>;
+      if (latest.mode === "goal" && typeof raw.goal === "string") return { mode: "goal", state: raw as unknown as GoalState };
+      if (latest.mode === "team" && Array.isArray(raw.waves)) return { mode: "team", state: raw as unknown as TeamState };
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  function buildSnapshot(): TuiSnapshot {
+    const usage = orchestrator.getUsage().summary();
+    const activeRuns = orchestrator.listActiveRuns().map((run) => ({
+      runId: run.runId,
+      mode: run.mode,
+      paused: run.controller.isPaused(),
+      cancelled: run.controller.isCancelled(),
+    }));
+    const routingDecisions = orchestrator.getRecentRoutingDecisions(5);
+    const latest = readLatestRunState();
+    const extras: Partial<TuiSnapshot> = {
+      activeRuns,
+      usage,
+      routingDecisions,
+      model: activeCtx?.model ? `${activeCtx.model.provider ?? "?"}/${activeCtx.model.id ?? "?"}` : undefined,
+    };
+    if (latest?.mode === "goal") return snapshotFromGoalState(latest.state as GoalState, extras);
+    if (latest?.mode === "team") return snapshotFromTeamState(latest.state as TeamState, extras);
+    return {
+      title: "pi-conductor",
+      tasks: [],
+      waves: [],
+      activeWorkers: [],
+      ...extras,
+      routingLines: formatRoutingEntries(routingDecisions, 3),
+    };
+  }
+
+  function refreshWidget(): void {
+    const snapshot = buildSnapshot();
+    if (!dashboard) {
+      dashboard = new ConductorDashboard({ snapshot, controller: orchestrator });
+    } else {
+      dashboard.update(snapshot);
+    }
+    if (widget) {
+      widget.update(snapshot);
+    } else if (activeCtx?.ui?.setWidget) {
+      widget = createConductorWidget(activeCtx.ui, snapshot);
+    }
+  }
+
+  orchestrator.onEvent(() => {
+    refreshWidget();
+  });
+
+  function setActiveContext(ctx: ExtensionContextLike): void {
+    activeCtx = ctx;
+  }
+
+  function applyLoadedConfig(ctx: ExtensionContextLike): void {
+    const cwd = typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
+    const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : undefined;
+    loadedState = safeLoadConfig(cwd, trusted);
+    config = loadedState.loaded.config;
+    configError = loadedState.error;
+    orchestrator.setConfig(config);
+    if (ctx.modelRegistry) orchestrator.setRegistry(ctx.modelRegistry as never);
+    orchestrator.setRoutingLogPath(
+      config.routing.recordDecisions
+        ? resolveRoutingLogPath({ config, cwd, agentDir: orchestrator.agentDir })
+        : undefined,
+    );
+    if (!config.routing.recordDecisions) orchestrator.getRouter().setRoutingLogPath(undefined);
+    virtualModels = registerVirtualModels(pi, config, orchestrator.getRouter());
+    refreshWidget();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Commands
+  // ---------------------------------------------------------------------------
+
+  const commandNames = [
+    "status",
+    "routing",
+    "runs",
+    "config",
+    "capabilities",
+    "goal",
+    "team",
+    "pause",
+    "resume",
+    "cancel",
+    "steer",
+    "gates",
+    "help",
+  ];
+
+  pi.registerCommand("conductor", {
+    description: "Run and control pi-conductor goal/team orchestration, status, routing, and runs",
+    getArgumentCompletions: (prefix: string) => {
+      const trimmed = prefix.trim();
+      const matches = commandNames.filter((name) => name.startsWith(trimmed)).map((name) => ({ value: name, label: name }));
+      return matches.length > 0 ? matches : null;
+    },
+    handler: async (args: string, ctx: ExtensionContextLike) => {
+      setActiveContext(ctx);
+      const { subcommand, rest } = splitSubcommand(args);
+      const notify = (message: string, level = "info") => ctx.ui?.notify?.(message, level);
+
+      if (subcommand === "help") {
+        notify(
+          [
+            "Usage: /conductor <command>",
+            "  status [runId]                     show status, active runs, usage, routing, recent runs",
+            "  routing [limit]                    show recent routing decisions",
+            "  runs [limit]                       list goal/team runs under artifacts root",
+            "  config                             print merged effective config",
+            "  capabilities [role] [phase]        show resolved role policy/capabilities",
+            "  goal <goal text>                   run goal mode with planner/worker/reviewer pipeline",
+            "  team <tasks-json|path>             run team mode from a task graph JSON array or file",
+            "  pause [runId]                      pause active run",
+            "  resume [runId]                     resume paused run",
+            "  cancel [runId] [reason]            cancel active run",
+            "  steer [runId] <message>            send steering message to active run",
+            "  gates                              show approval gate policy and decision history",
+            "  help                               show this help",
+            "",
+            "Tools: conductor_goal, conductor_team, conductor_status, conductor_runs, conductor_control",
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      if (subcommand === "config") {
+        notify(JSON.stringify(config, null, 2));
+        return;
+      }
+
+      if (subcommand === "gates") {
+        const required = orchestrator.getGates().requiredKindsList();
+        const history = orchestrator.getGates().history();
+        const lines = [
+          `required gates: ${required.join(", ") || "none"}`,
+          `autoApprove: ${config.orchestrator.gates.autoApprove}`,
+          ...history.map(
+            (decision) =>
+              `${decision.decidedAt} ${decision.kind} ${decision.approved ? "approved" : "denied"} by ${decision.approver ?? "?"}${decision.reason ? ` (${decision.reason})` : ""}`,
+          ),
+        ];
+        notify(lines.join("\n"));
+        return;
+      }
+
+      if (subcommand === "routing") {
+        const limit = parseNumberOption(rest, 10) ?? 10;
+        const decisions = orchestrator.getRecentRoutingDecisions(limit);
+        const entries = decisions.length > 0 ? decisions : orchestrator.getRoutingLogEntries(limit);
+        const lines = [
+          `routing log: ${orchestrator.getRoutingLogPath()}`,
+          ...formatRoutingEntries(entries, limit),
+        ];
+        notify(lines.join("\n"));
+        return;
+      }
+
+      if (subcommand === "runs") {
+        const limit = parseNumberOption(rest, 15) ?? 15;
+        const runs = orchestrator.listRuns(limit);
+        notify(formatRunList(runs).join("\n"));
+        return;
+      }
+
+      if (subcommand === "capabilities") {
+        const parts = rest.split(/\s+/).filter(Boolean);
+        const role = parts[0] ?? "worker";
+        const phase = parts[1];
+        const mode = parts[2];
+        const policy = orchestrator.resolvePolicy(role, { phase, mode });
+        const lines = [
+          `role=${policy.role} tier=${policy.tier} thinking=${policy.thinking} readOnly=${policy.readOnly} network=${policy.network}`,
+          `tools=[${policy.tools.join(", ") || "none"}]`,
+          `mcp=[${policy.mcp.join(", ") || "none"}]`,
+          `extensions=[${policy.extensions.join(", ") || "none"}]`,
+          `sources=[${policy.sources.join(", ") || "none"}]`,
+          ...(policy.reasons.length > 0 ? [`reasons=${policy.reasons.join("; ")}`] : []),
+        ];
+        notify(lines.join("\n"));
+        return;
+      }
+
+      if (subcommand === "pause") {
+        const run = orchestrator.pauseRun(rest || undefined);
+        refreshWidget();
+        notify(run ? `paused ${run.runId}` : "no active run to pause", run ? "info" : "warning");
+        return;
+      }
+
+      if (subcommand === "resume") {
+        const run = orchestrator.resumeRun(rest || undefined);
+        refreshWidget();
+        notify(run ? `resumed ${run.runId}` : "no active run to resume", run ? "info" : "warning");
+        return;
+      }
+
+      if (subcommand === "cancel") {
+        const activeIds = orchestrator.listActiveRuns().map((run) => run.runId);
+        const { runId, rest: reason } = splitLeadingRunId(rest, activeIds);
+        const run = orchestrator.cancelRun(runId, reason || undefined);
+        refreshWidget();
+        notify(run ? `cancelled ${run.runId}` : "no active run to cancel", run ? "info" : "warning");
+        return;
+      }
+
+      if (subcommand === "steer") {
+        const activeIds = orchestrator.listActiveRuns().map((run) => run.runId);
+        const { runId, rest: message } = splitLeadingRunId(rest, activeIds);
+        if (!message) {
+          notify("Usage: /conductor steer [runId] <message>", "warning");
+          return;
+        }
+        const run = orchestrator.steerRun(message, runId);
+        notify(run ? `steering queued for ${run.runId}: ${message}` : "no active run to steer", run ? "info" : "warning");
+        return;
+      }
+
+      if (subcommand === "goal") {
+        if (!rest) {
+          notify("Usage: /conductor goal <goal text>", "warning");
+          return;
+        }
+        notify(`starting goal run: ${rest}`);
+        try {
+          const result = await orchestrator.runGoal({ goal: rest, cwd: ctx.cwd ?? process.cwd() });
+          const snapshot = snapshotFromGoalState(result.state);
+          dashboard?.update(snapshot);
+          widget?.update(snapshot);
+          notify(
+            [
+              `goal ${result.state.status} run=${result.state.runId}`,
+              `tasks: ${result.state.tasks.filter((task) => task.status === "completed").length}/${result.state.tasks.length}`,
+              `report: ${result.reportPath}`,
+              result.state.error ? `error: ${result.state.error}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            result.state.status === "complete" ? "info" : "warning",
+          );
+        } catch (error) {
+          notify(error instanceof Error ? error.message : String(error), "error");
+        }
+        return;
+      }
+
+      if (subcommand === "team") {
+        if (!rest) {
+          notify("Usage: /conductor team <tasks-json|path-to-json>", "warning");
+          return;
+        }
+        try {
+          const trimmed = rest.trim();
+          const rawText = trimmed.startsWith("[") || trimmed.startsWith("{")
+            ? trimmed
+            : readFileSync(path.resolve(ctx.cwd ?? process.cwd(), trimmed), "utf8");
+          const parsed = JSON.parse(rawText) as unknown;
+          const tasks = normalizeTeamTasks(parsed);
+          notify(`starting team run with ${tasks.length} task(s)`);
+          const result = await orchestrator.runTeam({
+            tasks,
+            repoRoot: ctx.cwd ?? process.cwd(),
+            cwd: ctx.cwd ?? process.cwd(),
+          });
+          const snapshot = snapshotFromTeamState(result.state);
+          dashboard?.update(snapshot);
+          widget?.update(snapshot);
+          notify(
+            [
+              `team ${result.state.status} run=${result.state.runId}`,
+              `waves: ${result.state.waves.map((wave) => `${wave.index}:${wave.status}`).join(", ")}`,
+              `report: ${result.reportPath}`,
+              result.state.error ? `error: ${result.state.error}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            result.state.status === "complete" ? "info" : "warning",
+          );
+        } catch (error) {
+          notify(error instanceof Error ? error.message : String(error), "error");
+        }
+        return;
+      }
+
+      // status (default)
+      refreshWidget();
+      const lines = [
+        `pi-conductor config: user=${loadedState.loaded.sources.user} project=${loadedState.loaded.sources.project}`,
+        `virtual models: ${virtualModels.registered.join(", ") || "none"}`,
+        ...orchestrator.formatStatusLines({ runLimit: 5, routingLimit: 5 }),
+        ...(dashboard ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 6, routingLimit: 3 }) : []),
+      ];
+      if (configError) lines.unshift(`config error: ${configError}`);
+      if (virtualModels.errors.length > 0) {
+        lines.push(`virtual model errors: ${virtualModels.errors.map((item) => `${item.id}: ${item.error}`).join("; ")}`);
+      }
+      notify(lines.join("\n"), configError ? "warning" : "info");
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tools
+  // ---------------------------------------------------------------------------
+
+  const teamTaskSchema = Type.Object({
+    id: Type.String({ description: "Unique task id" }),
+    title: Type.String({ description: "Short task title" }),
+    scope: Type.Optional(Type.String({ description: "Task scope/instructions" })),
+    acceptanceCriteria: Type.Array(Type.String({ description: "Acceptance criterion" })),
+    dependencies: Type.Optional(Type.Array(Type.String({ description: "Dependency task id" }))),
+    risk: Type.Optional(Type.String({ description: "low | medium | high" })),
+    suggestedTier: Type.Optional(Type.String({ description: "fast | standard | strong | auto" })),
+    predictedFiles: Type.Optional(Type.Array(Type.String({ description: "Expected touched file" }))),
+    blastRadius: Type.Optional(Type.String({ description: "small | medium | large" })),
+    checks: Type.Optional(Type.Array(Type.String({ description: "Verification command" }))),
+    generatedFiles: Type.Optional(Type.Array(Type.String({ description: "Generated file paths" }))),
+  });
+
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "conductor_goal",
+      label: "Conductor Goal",
+      description:
+        "Run pi-conductor goal mode: planner produces a task graph, isolated workers execute it, independent reviewers verify each task, and a goal reviewer checks the integrated result.",
+      promptSnippet: "Run pi-conductor goal mode for a multi-step coding goal with planning, review, rework, and persistence.",
+      promptGuidelines: [
+        "Use conductor_goal when the user asks to plan and execute a multi-step goal with independent review.",
+        "Do not use conductor_goal for a single trivial edit where direct tools are sufficient.",
+      ],
+      parameters: Type.Object({
+        goal: Type.String({ description: "Goal to accomplish" }),
+        acceptanceCriteria: Type.Optional(Type.Array(Type.String({ description: "Goal-level acceptance criterion" }))),
+        runId: Type.Optional(Type.String({ description: "Optional run id" })),
+        commit: Type.Optional(Type.Boolean({ description: "Commit each completed task when possible" })),
+        maxDurationMs: Type.Optional(Type.Number({ description: "Overall time limit in milliseconds" })),
+        taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-runner timeout in milliseconds" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        if (ctx) setActiveContext(ctx);
+        try {
+          const goal = typeof params.goal === "string" ? params.goal.trim() : "";
+          if (!goal) return errorResult("goal is required");
+          const options: OrchestratorGoalOptions = {
+            goal,
+            cwd: ctx?.cwd ?? process.cwd(),
+            acceptanceCriteria: Array.isArray(params.acceptanceCriteria)
+              ? params.acceptanceCriteria.filter((item): item is string => typeof item === "string")
+              : undefined,
+            runId: typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined,
+            commit: params.commit === true,
+            maxDurationMs: parseNumberOption(params.maxDurationMs),
+            taskTimeoutMs: parseNumberOption(params.taskTimeoutMs),
+            signal,
+          };
+          const result = await orchestrator.runGoal(options);
+          const snapshot = snapshotFromGoalState(result.state);
+          dashboard?.update(snapshot);
+          widget?.update(snapshot);
+          const completed = result.state.tasks.filter((task) => task.status === "completed").length;
+          const summary = `goal ${result.state.status} (run ${result.state.runId}): ${completed}/${result.state.tasks.length} task(s) completed`;
+          return {
+            content: [{ type: "text", text: `${summary}\nreport: ${result.reportPath}${result.state.error ? `\nerror: ${result.state.error}` : ""}` }],
+            details: {
+              runId: result.state.runId,
+              status: result.state.status,
+              phase: result.state.phase,
+              completedTasks: completed,
+              totalTasks: result.state.tasks.length,
+              runDir: result.runDir,
+              reportPath: result.reportPath,
+              statePath: result.statePath,
+              error: result.state.error,
+            },
+          };
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    });
+
+    pi.registerTool({
+      name: "conductor_team",
+      label: "Conductor Team",
+      description:
+        "Run pi-conductor team mode: schedule a task graph in dependency waves using isolated git worktrees, bounded concurrency, merge/arbiter handling, and steering.",
+      promptSnippet: "Run pi-conductor team mode to execute a dependency task graph in parallel isolated worktrees.",
+      promptGuidelines: [
+        "Use conductor_team when a task graph can be parallelized across waves and git worktrees.",
+        "Provide explicit dependencies and acceptance criteria for every team task.",
+      ],
+      parameters: Type.Object({
+        tasks: Type.Array(teamTaskSchema, { description: "Task graph" }),
+        runId: Type.Optional(Type.String({ description: "Optional run id" })),
+        baseRef: Type.Optional(Type.String({ description: "Git base ref/commit for wave 0" })),
+        maxConcurrency: Type.Optional(Type.Number({ description: "Maximum parallel workers" })),
+        worktrees: Type.Optional(Type.Boolean({ description: "Enable isolated git worktrees" })),
+        autoCommit: Type.Optional(Type.Boolean({ description: "Auto-commit worker changes inside worktrees" })),
+        taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-worker timeout in milliseconds" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        if (ctx) setActiveContext(ctx);
+        try {
+          if (!Array.isArray(params.tasks)) return errorResult("tasks must be an array");
+          const options: OrchestratorTeamOptions = {
+            tasks: params.tasks as TeamTask[],
+            repoRoot: ctx?.cwd ?? process.cwd(),
+            cwd: ctx?.cwd ?? process.cwd(),
+            runId: typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined,
+            baseRef: typeof params.baseRef === "string" && params.baseRef.trim() ? params.baseRef.trim() : undefined,
+            maxConcurrency: parseNumberOption(params.maxConcurrency),
+            worktrees: typeof params.worktrees === "boolean" ? params.worktrees : undefined,
+            autoCommit: typeof params.autoCommit === "boolean" ? params.autoCommit : undefined,
+            taskTimeoutMs: parseNumberOption(params.taskTimeoutMs),
+            signal,
+          };
+          const result = await orchestrator.runTeam(options);
+          const snapshot = snapshotFromTeamState(result.state);
+          dashboard?.update(snapshot);
+          widget?.update(snapshot);
+          const summary = `team ${result.state.status} (run ${result.state.runId}): ${result.state.waves.length} wave(s), ${result.state.tasks.filter((task) => task.status === "completed").length}/${result.state.tasks.length} task(s) completed`;
+          return {
+            content: [{ type: "text", text: `${summary}\nreport: ${result.reportPath}${result.state.error ? `\nerror: ${result.state.error}` : ""}` }],
+            details: {
+              runId: result.state.runId,
+              status: result.state.status,
+              waves: result.state.waves.map((wave) => ({ index: wave.index, status: wave.status, taskIds: wave.taskIds })),
+              tasks: result.state.tasks.map((task) => ({ id: task.id, status: task.status, merge: task.merge?.method })),
+              runDir: result.runDir,
+              reportPath: result.reportPath,
+              statePath: result.statePath,
+              error: result.state.error,
+            },
+          };
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    });
+
+    pi.registerTool({
+      name: "conductor_status",
+      label: "Conductor Status",
+      description: "Show pi-conductor status: active runs, recent runs, usage, routing, roles, and gates.",
+      promptSnippet: "Inspect pi-conductor status, active runs, usage, and recent routing decisions.",
+      parameters: Type.Object({
+        runId: Type.Optional(Type.String({ description: "Optional active run id to inspect" })),
+      }),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        if (ctx) setActiveContext(ctx);
+        try {
+          refreshWidget();
+          const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
+          const active = orchestrator.getActiveRun(runId);
+          const lines = [
+            ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5 }),
+            ...(active ? [`active run: ${active.runId} mode=${active.mode} paused=${active.controller.isPaused()} cancelled=${active.controller.isCancelled()}`] : []),
+            ...(dashboard ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
+          ];
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            details: {
+              activeRuns: orchestrator.listActiveRuns().map((run) => ({ runId: run.runId, mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() })),
+              recentRuns: orchestrator.listRuns(8).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
+              usage: orchestrator.getUsage().summary(),
+              routingLogPath: orchestrator.getRoutingLogPath(),
+            },
+          };
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    });
+
+    pi.registerTool({
+      name: "conductor_runs",
+      label: "Conductor Runs",
+      description: "List recent pi-conductor goal and team runs with status, task counts, and artifact locations.",
+      promptSnippet: "List recent pi-conductor goal/team runs and their statuses.",
+      parameters: Type.Object({
+        limit: Type.Optional(Type.Number({ description: "Maximum number of runs to list" })),
+      }),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        if (ctx) setActiveContext(ctx);
+        try {
+          const limit = parseNumberOption(params.limit, 20) ?? 20;
+          const runs = orchestrator.listRuns(limit);
+          return {
+            content: [{ type: "text", text: formatRunList(runs).join("\n") }],
+            details: {
+              runs: runs.map((run) => ({
+                runId: run.runId,
+                mode: run.mode,
+                status: run.status,
+                phase: run.phase,
+                updatedAt: run.updatedAt,
+                runDir: run.runDir,
+                taskCount: run.taskCount,
+                waveCount: run.waveCount,
+                goal: run.goal,
+              })),
+            },
+          };
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    });
+
+    pi.registerTool({
+      name: "conductor_control",
+      label: "Conductor Control",
+      description: "Pause, resume, cancel, or steer an active pi-conductor goal/team run.",
+      promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer).",
+      promptGuidelines: [
+        "Use conductor_control with action=steer to send guidance to a running worker or goal loop.",
+      ],
+      parameters: Type.Object({
+        action: Type.String({ description: "pause | resume | cancel | steer" }),
+        runId: Type.Optional(Type.String({ description: "Target active run id (default latest)" })),
+        message: Type.Optional(Type.String({ description: "Steering message or cancel reason" })),
+      }),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        if (ctx) setActiveContext(ctx);
+        try {
+          const action = typeof params.action === "string" ? params.action.trim().toLowerCase() : "";
+          const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
+          const message = typeof params.message === "string" ? params.message.trim() : "";
+          let run;
+          if (action === "pause") run = orchestrator.pauseRun(runId);
+          else if (action === "resume") run = orchestrator.resumeRun(runId);
+          else if (action === "cancel") run = orchestrator.cancelRun(runId, message || undefined);
+          else if (action === "steer") {
+            if (!message) return errorResult("message is required for steer");
+            run = orchestrator.steerRun(message, runId);
+          } else {
+            return errorResult(`unknown control action: ${action || "(empty)"}`);
+          }
+          if (!run) {
+            return {
+              content: [{ type: "text", text: `no active run found${runId ? ` for ${runId}` : ""}` }],
+              details: { ok: false, action, runId },
+            };
+          }
+          refreshWidget();
+          return {
+            content: [{ type: "text", text: `${action} sent to ${run.runId}${message ? `: ${message}` : ""}` }],
+            details: {
+              ok: true,
+              action,
+              runId: run.runId,
+              mode: run.mode,
+              paused: run.controller.isPaused(),
+              cancelled: run.controller.isCancelled(),
+            },
+          };
+        } catch (error) {
+          return errorResult(error);
+        }
+      },
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  pi.on("session_start", async (_event, ctx) => {
+    setActiveContext(ctx);
+    applyLoadedConfig(ctx);
+    if (configError) ctx.ui?.notify?.(configError, "warning");
+    const roleCount = Object.keys(config.roles).length;
+    ctx.ui?.setStatus?.("pi-conductor", `conductor ready (${roleCount} roles)`);
+    refreshWidget();
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    widget?.close();
+    widget = undefined;
+    dashboard = undefined;
+    ctx.ui?.setStatus?.("pi-conductor", undefined);
+  });
+}
+
+export { piConductor };

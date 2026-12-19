@@ -1,0 +1,933 @@
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+
+import { resolveCapabilityGrants } from "../session.ts";
+import type { ConductorConfig } from "../types.ts";
+import { GoalRunnerError } from "./errors.ts";
+import { executeWorkerTask } from "./executor.ts";
+import { runGoalReview } from "./goal-reviewer.ts";
+import {
+  allTasksSettled,
+  computeTierForTask,
+  createTaskState,
+  eligibleTasks,
+  escalateTaskTier,
+  markBlockedDependents,
+  mergeReplannedTasks,
+  taskGraphWaves,
+} from "./graph.ts";
+import { planGoal } from "./planner.ts";
+import { runIndependentReview } from "./reviewer.ts";
+import {
+  GoalStateError,
+  GoalStore,
+  createGoalRunId,
+  createGoalState,
+  type GoalStorePaths,
+} from "./store.ts";
+import {
+  applyTransition,
+  isTerminalGoalStatus,
+  type GoalTransition,
+} from "./state-machine.ts";
+import {
+  GoalController,
+  type GoalRunOptions,
+  type GoalRunResult,
+  type GoalState,
+  type GoalTaskState,
+  type GoalReviewerRequest,
+  type PlannerRequest,
+  type ReplanScope,
+  type ResumeGoalOptions,
+  type ReviewResult,
+  type ReviewerRequest,
+  type RunnerCapabilities,
+  type RunnerRole,
+  type WorkerRequest,
+} from "./types.ts";
+import type { GoalTask } from "./types.ts";
+
+class RunnerTimeoutError extends Error {
+  constructor(label: string) {
+    super(`${label} timed out`);
+    this.name = "RunnerTimeoutError";
+  }
+}
+
+interface EngineContext {
+  options: GoalRunOptions;
+  config: ConductorConfig;
+  store: GoalStore;
+  state: GoalState;
+  now: () => Date;
+  controller?: GoalController;
+  executionGateApproved: boolean;
+}
+
+function nowIso(ctx: { now: () => Date }): string {
+  return ctx.now().toISOString();
+}
+
+function getTask(state: GoalState, taskId: string): GoalTaskState {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) throw new GoalStateError(`task not found in state: ${taskId}`);
+  return task;
+}
+
+function stripTaskState(task: GoalTaskState): GoalTask {
+  return {
+    id: task.id,
+    title: task.title,
+    scope: task.scope,
+    acceptanceCriteria: task.acceptanceCriteria,
+    dependencies: task.dependencies,
+    risk: task.risk,
+    suggestedTier: task.suggestedTier,
+    predictedFiles: task.predictedFiles,
+    blastRadius: task.blastRadius,
+    checks: task.checks,
+  };
+}
+
+function roleCapabilities(config: ConductorConfig, role: RunnerRole): RunnerCapabilities {
+  const readOnlyRole = role === "planner" || role === "reviewer" || role === "goal-reviewer";
+  const grants = resolveCapabilityGrants(config, role, {
+    overrides: readOnlyRole ? { readOnly: true } : undefined,
+  });
+  return {
+    role,
+    readOnly: grants.readOnly,
+    network: grants.network,
+    tools: grants.directTools,
+    mcp: grants.mcpServers,
+  };
+}
+
+function recordEvent(
+  ctx: EngineContext,
+  input: { type: string; message: string; taskId?: string; details?: Record<string, unknown> },
+): void {
+  ctx.store.appendEvent(
+    ctx.state,
+    {
+      type: input.type,
+      phase: ctx.state.phase,
+      message: input.message,
+      taskId: input.taskId,
+      details: input.details,
+    },
+    ctx.now,
+  );
+}
+
+function persist(ctx: EngineContext): void {
+  ctx.state.updatedAt = nowIso(ctx);
+  ctx.store.saveAll(ctx.state);
+}
+
+function transition(ctx: EngineContext, next: GoalTransition): void {
+  ctx.state = applyTransition(ctx.state, next);
+}
+
+function stopWith(
+  ctx: EngineContext,
+  type: "cancelled" | "paused" | "budget_exhausted" | "timeout" | "unmet" | "blocked" | "failed",
+  reason: string,
+): void {
+  const transitionType = type === "cancelled" ? "cancelled" : type;
+  transition(ctx, { type: transitionType, reason } as GoalTransition);
+  recordEvent(ctx, { type: `goal_${type}`, message: reason });
+  persist(ctx);
+}
+
+function checkAbort(ctx: EngineContext, checkpoint: string): boolean {
+  if (isTerminalGoalStatus(ctx.state.status)) return true;
+  if (ctx.controller?.isCancelled() || ctx.options.signal?.aborted) {
+    const reason = ctx.controller?.getCancelReason() ?? "goal cancelled";
+    stopWith(ctx, "cancelled", reason);
+    return true;
+  }
+  const deadline = Date.parse(ctx.state.deadlineAt);
+  if (Number.isFinite(deadline) && ctx.now().getTime() >= deadline) {
+    stopWith(ctx, "timeout", `goal time limit exceeded at ${checkpoint}`);
+    return true;
+  }
+  return false;
+}
+
+function checkControl(ctx: EngineContext, checkpoint: string): boolean {
+  if (checkAbort(ctx, checkpoint)) return true;
+  if (ctx.controller?.isPaused()) {
+    if (ctx.state.status === "paused") return true;
+    transition(ctx, { type: "paused" });
+    recordEvent(ctx, { type: "goal_paused", message: `paused at ${checkpoint}` });
+    persist(ctx);
+    return true;
+  }
+  return false;
+}
+
+function consumeSteering(ctx: EngineContext): string[] {
+  const messages = ctx.controller?.drainSteering() ?? [];
+  for (const message of messages) {
+    ctx.state.steering.push(message);
+    recordEvent(ctx, { type: "steering_received", message, details: { steering: message } });
+  }
+  return messages;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RunnerTimeoutError(label)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function baseRequest(ctx: EngineContext, role: RunnerRole) {
+  return {
+    role,
+    cwd: ctx.state.cwd,
+    runId: ctx.state.runId,
+    artifactDir: ctx.state.runDir,
+    goal: ctx.state.goal,
+    acceptanceCriteria: ctx.state.acceptanceCriteria,
+    steering: consumeSteering(ctx),
+    timeoutMs: ctx.state.limits.taskTimeoutMs,
+    capabilities: roleCapabilities(ctx.config, role),
+    signal: ctx.options.signal,
+    prompt: "",
+  };
+}
+
+function addTurns(ctx: EngineContext, task: GoalTaskState | undefined, turns: number | undefined): void {
+  const count = typeof turns === "number" && Number.isFinite(turns) && turns > 0 ? turns : 1;
+  ctx.state.totalTurns += count;
+  if (task) task.turns += count;
+}
+
+function turnBudgetExceeded(ctx: EngineContext, task: GoalTaskState): boolean {
+  if (task.turns <= ctx.state.limits.maxTurnsPerTask) return false;
+  stopWith(
+    ctx,
+    "budget_exhausted",
+    `turn budget exceeded for task ${task.id}: ${task.turns} > ${ctx.state.limits.maxTurnsPerTask}`,
+  );
+  return true;
+}
+
+function applyEscalation(ctx: EngineContext, taskId: string, reason: string): boolean {
+  const task = getTask(ctx.state, taskId);
+  const fromTier = task.tier;
+  const changed = escalateTaskTier(task, ctx.config);
+  task.tier = computeTierForTask(task);
+  if (changed) {
+    recordEvent(ctx, {
+      type: "task_escalated",
+      message: `task ${task.id} escalated ${fromTier} -> ${task.tier} (${reason})`,
+      taskId: task.id,
+      details: { fromTier, toTier: task.tier, escalationCount: task.escalationCount, reason },
+    });
+  }
+  return changed;
+}
+
+async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<void> {
+  const scope: ReplanScope | undefined = isReplan ? (ctx.state.replanScope ?? "targeted") : undefined;
+  if (isReplan && ctx.state.iterations >= ctx.state.limits.maxIterations) {
+    stopWith(ctx, "unmet", `max iterations reached (${ctx.state.limits.maxIterations}) before goal complete`);
+    return;
+  }
+  const iteration = isReplan ? ctx.state.iterations + 1 : 1;
+  const base = baseRequest(ctx, "planner");
+  const request: PlannerRequest = {
+    ...base,
+    role: "planner",
+    iteration,
+    replanScope: scope,
+    feedback: isReplan ? [...(ctx.state.goalReview?.remainingWork ?? [])] : [],
+    remainingWork: isReplan ? [...(ctx.state.goalReview?.remainingWork ?? [])] : [],
+    previousTasks: isReplan ? ctx.state.tasks.map(stripTaskState) : [],
+    prompt: "",
+  };
+  recordEvent(ctx, {
+    type: isReplan ? "replan_started" : "plan_started",
+    message: `${isReplan ? "replanning" : "planning"} goal (iteration ${iteration}, scope ${scope ?? "initial"})`,
+  });
+  persist(ctx);
+  let result;
+  try {
+    result = await withTimeout(planGoal(request, ctx.options.runners.planner), ctx.state.limits.taskTimeoutMs, "planner");
+  } catch (error) {
+    if (error instanceof RunnerTimeoutError) {
+      stopWith(ctx, "timeout", `planner timed out after ${ctx.state.limits.taskTimeoutMs}ms`);
+      return;
+    }
+    throw error;
+  }
+  addTurns(ctx, undefined, result.turns);
+  ctx.store.writeTaskArtifact("_planner", `plan-iter-${iteration}.json`, {
+    iteration,
+    scope: scope ?? "initial",
+    summary: result.summary,
+    notes: result.notes,
+    tasks: result.tasks,
+    model: result.model,
+    thinkingLevel: result.thinkingLevel,
+  });
+  if (checkControl(ctx, "after planner")) return;
+
+  const taskStates = isReplan
+    ? mergeReplannedTasks(ctx.state.tasks, result.tasks, scope ?? "targeted", ctx.config)
+    : result.tasks.map((task) => createTaskState(task, ctx.config));
+  const waves = taskGraphWaves(taskStates);
+  ctx.state.waves = waves.length;
+  if (waves.length > ctx.state.limits.maxWaves) {
+    transition(ctx, {
+      type: isReplan ? "replan_completed" : "plan_completed",
+      tasks: taskStates,
+      scope: scope ?? "targeted",
+      notes: result.notes,
+    } as GoalTransition);
+    stopWith(
+      ctx,
+      "budget_exhausted",
+      `wave budget exceeded: ${waves.length} waves > maxWaves ${ctx.state.limits.maxWaves}`,
+    );
+    return;
+  }
+  if (isReplan) {
+    transition(ctx, {
+      type: "replan_completed",
+      tasks: taskStates,
+      scope: scope ?? "targeted",
+      notes: result.notes,
+    });
+  } else {
+    transition(ctx, { type: "plan_completed", tasks: taskStates, notes: result.notes });
+  }
+  recordEvent(ctx, {
+    type: isReplan ? "replan_completed" : "plan_completed",
+    message: `planned ${taskStates.length} task(s) across ${waves.length} wave(s)`,
+    details: {
+      tasks: taskStates.map((task) => task.id),
+      waves: waves.length,
+      model: result.model,
+      thinkingLevel: result.thinkingLevel,
+    },
+  });
+  persist(ctx);
+}
+
+async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<void> {
+  if (!ctx.options.commit) return;
+  const task = getTask(ctx.state, taskId);
+  const hook = ctx.options.gitCommit ?? defaultGitCommit;
+  let outcome: { hash?: string; error?: string; skipped?: boolean };
+  try {
+    outcome = await hook({ task, state: ctx.state, cwd: ctx.state.cwd, runId: ctx.state.runId });
+  } catch (error) {
+    outcome = { error: error instanceof Error ? error.message : String(error) };
+  }
+  ctx.state.gitCommits.push({ taskId, ...outcome });
+  recordEvent(ctx, {
+    type: outcome.hash ? "task_committed" : outcome.skipped ? "task_commit_skipped" : "task_commit_failed",
+    message: outcome.hash
+      ? `committed task ${taskId} as ${outcome.hash}`
+      : outcome.skipped
+        ? `commit skipped for task ${taskId}`
+        : `commit failed for task ${taskId}: ${outcome.error ?? "unknown error"}`,
+    taskId,
+    details: outcome as Record<string, unknown>,
+  });
+  persist(ctx);
+}
+
+function defaultGitCommit(context: {
+  task: GoalTaskState;
+  state: GoalState;
+  cwd: string;
+  runId: string;
+}): { hash?: string; error?: string; skipped?: boolean } {
+  const git = (args: string[]) => spawnSync("git", args, { cwd: context.cwd, encoding: "utf8" });
+  const inside = git(["rev-parse", "--is-inside-work-tree"]);
+  if (inside.status !== 0 || inside.stdout.trim() !== "true") {
+    return { skipped: true, error: "not a git work tree" };
+  }
+  const add = git(["add", "-A"]);
+  if (add.status !== 0) return { error: add.stderr.trim() || add.stdout.trim() || "git add failed" };
+  const staged = git(["diff", "--cached", "--quiet"]);
+  if (staged.status === 0) return { skipped: true };
+  const message = `pi-conductor(${context.runId}): ${context.task.id} ${context.task.title}`;
+  const commit = git(["commit", "-m", message]);
+  if (commit.status !== 0) return { error: commit.stderr.trim() || commit.stdout.trim() || "git commit failed" };
+  const head = git(["rev-parse", "HEAD"]);
+  return { hash: head.status === 0 ? head.stdout.trim() : undefined };
+}
+
+async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void> {
+  let task = getTask(ctx.state, taskId);
+  task.tier = computeTierForTask(task);
+  if (!ctx.executionGateApproved && ctx.options.approvalGate) {
+    const decision = await ctx.options.approvalGate({
+      kind: "before_execution",
+      runId: ctx.state.runId,
+      mode: "goal",
+      phase: ctx.state.phase,
+      taskId,
+      title: `Approve goal execution (task ${taskId})`,
+      description: `Goal: ${ctx.state.goal}`,
+      details: {
+        goal: ctx.state.goal,
+        acceptanceCriteria: ctx.state.acceptanceCriteria,
+        taskId,
+        taskTitle: task.title,
+        tasks: ctx.state.tasks.map((item) => ({ id: item.id, title: item.title, status: item.status })),
+      },
+    });
+    const approved = decision?.approved === true;
+    recordEvent(ctx, {
+      type: approved ? "approval_gate_approved" : "approval_gate_denied",
+      message: approved
+        ? `approval gate before_execution approved${decision.approver ? ` by ${decision.approver}` : ""}`
+        : `approval gate before_execution denied${decision.reason ? `: ${decision.reason}` : ""}`,
+      taskId,
+      details: { kind: "before_execution", approver: decision?.approver, reason: decision?.reason },
+    });
+    if (!approved) {
+      stopWith(ctx, "blocked", `approval gate before_execution denied${decision?.reason ? `: ${decision.reason}` : ""}`);
+      return;
+    }
+    ctx.executionGateApproved = true;
+  }
+  transition(ctx, { type: "task_started", taskId });
+  task = getTask(ctx.state, taskId);
+  recordEvent(ctx, {
+    type: "task_started",
+    message: `task ${task.id} started (attempt ${task.workerAttempts}, tier ${task.tier})`,
+    taskId: task.id,
+    details: { attempt: task.workerAttempts, tier: task.tier, reworkCount: task.reworkCount },
+  });
+  persist(ctx);
+
+  const base = baseRequest(ctx, "worker");
+  const workerRequest: WorkerRequest = {
+    ...base,
+    role: "worker",
+    task: stripTaskState(task),
+    attempt: task.workerAttempts,
+    workerAttempt: task.workerAttempts,
+    reworkAttempt: task.reworkCount,
+    feedback: [...task.reviewerFeedback],
+    previousSummary: task.lastWorkerSummary,
+    tier: task.tier,
+    prompt: "",
+  };
+
+  let workerResult;
+  try {
+    workerResult = await withTimeout(
+      executeWorkerTask(workerRequest, ctx.options.runners.worker),
+      ctx.state.limits.taskTimeoutMs,
+      "worker",
+    );
+  } catch (error) {
+    if (error instanceof RunnerTimeoutError) {
+      workerResult = {
+        status: "failed" as const,
+        summary: "worker timed out",
+        turns: 1,
+        error: `worker timed out after ${ctx.state.limits.taskTimeoutMs}ms`,
+        timedOut: true,
+      };
+    } else if (error instanceof GoalRunnerError) {
+      workerResult = { status: "failed" as const, summary: error.message, turns: 1, error: error.message, timedOut: false };
+    } else {
+      throw error;
+    }
+  }
+  task = getTask(ctx.state, taskId);
+  addTurns(ctx, task, workerResult.turns);
+  const workerArtifact = ctx.store.writeTaskArtifact(taskId, `worker-attempt-${task.workerAttempts}.json`, {
+    taskId,
+    attempt: task.workerAttempts,
+    tier: task.tier,
+    result: workerResult,
+    recordedAt: nowIso(ctx),
+  });
+  if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
+  if (checkAbort(ctx, "after worker")) {
+    // Cancellation/timeout may leave the task in executing state; reset so a later inspection is consistent.
+    const current = getTask(ctx.state, taskId);
+    if (current.status === "executing") current.status = "pending";
+    persist(ctx);
+    return;
+  }
+
+  if (workerResult.status !== "done") {
+    transition(ctx, {
+      type: "task_worker_failed",
+      taskId,
+      error: workerResult.error ?? workerResult.summary ?? `worker returned ${workerResult.status}`,
+    });
+    task = getTask(ctx.state, taskId);
+    recordEvent(ctx, {
+      type: "task_worker_failed",
+      message: `task ${task.id} worker failed: ${task.error ?? workerResult.status}`,
+      taskId: task.id,
+      details: { status: workerResult.status, timedOut: workerResult.timedOut },
+    });
+    persist(ctx);
+    if (task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
+      if (ctx.config.routing.escalateOnFailure) applyEscalation(ctx, taskId, "worker failure");
+      transition(ctx, { type: "escalate_task", taskId });
+      transition(ctx, { type: "rework_started", taskId });
+      recordEvent(ctx, {
+        type: "task_retry_scheduled",
+        message: `task ${taskId} retry scheduled after failure ${task.failureCount}/${ctx.state.limits.maxAttemptsPerTask}`,
+        taskId,
+      });
+      persist(ctx);
+      return;
+    }
+    transition(ctx, { type: "task_blocked", taskId, reason: `worker failed after ${task.failureCount} attempt(s)` });
+    recordEvent(ctx, {
+      type: "task_blocked",
+      message: `task ${taskId} blocked after worker failures`,
+      taskId,
+    });
+    persist(ctx);
+    return;
+  }
+
+  transition(ctx, {
+    type: "task_worker_done",
+    taskId,
+    summary: workerResult.summary,
+    status: workerResult.status,
+  });
+  task = getTask(ctx.state, taskId);
+  recordEvent(ctx, {
+    type: "task_worker_done",
+    message: `task ${task.id} worker finished: ${workerResult.summary || "(no summary)"}`,
+    taskId: task.id,
+    details: { artifact: workerArtifact, model: workerResult.model, thinkingLevel: workerResult.thinkingLevel },
+  });
+  persist(ctx);
+
+  if (checkAbort(ctx, "before review")) {
+    const current = getTask(ctx.state, taskId);
+    if (current.status === "reviewing") current.status = "pending";
+    persist(ctx);
+    return;
+  }
+
+  const reviewerBase = baseRequest(ctx, "reviewer");
+  const reviewerRequest: ReviewerRequest = {
+    ...reviewerBase,
+    role: "reviewer",
+    task: stripTaskState(task),
+    workerSummary: workerResult.summary,
+    workerStatus: workerResult.status,
+    workerArtifactPaths: [workerArtifact],
+    freshContext: true,
+    readOnly: true,
+    allowedChecks: [...task.checks],
+    prompt: "",
+  };
+  let review: ReviewResult;
+  try {
+    review = await withTimeout(
+      runIndependentReview(reviewerRequest, ctx.options.runners.reviewer),
+      ctx.state.limits.taskTimeoutMs,
+      "reviewer",
+    );
+  } catch (error) {
+    if (error instanceof RunnerTimeoutError) {
+      review = {
+        decision: "failed",
+        summary: `reviewer timed out after ${ctx.state.limits.taskTimeoutMs}ms`,
+        criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
+        requiredChanges: [],
+        error: error.message,
+        reviewedAt: nowIso(ctx),
+      };
+    } else if (error instanceof GoalRunnerError) {
+      review = {
+        decision: "failed",
+        summary: error.message,
+        criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
+        requiredChanges: [],
+        error: error.message,
+        reviewedAt: nowIso(ctx),
+      };
+    } else {
+      throw error;
+    }
+  }
+  task = getTask(ctx.state, taskId);
+  addTurns(ctx, task, review.turns);
+  const reviewArtifact = ctx.store.writeTaskArtifact(taskId, `review-${task.workerAttempts}.json`, {
+    taskId,
+    attempt: task.workerAttempts,
+    review,
+    recordedAt: nowIso(ctx),
+  });
+  if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
+  if (checkAbort(ctx, "after review")) {
+    const current = getTask(ctx.state, taskId);
+    if (current.status === "reviewing") current.status = "pending";
+    persist(ctx);
+    return;
+  }
+
+  if (review.decision === "pass") {
+    transition(ctx, { type: "task_review_passed", taskId, review });
+    recordEvent(ctx, {
+      type: "task_review_passed",
+      message: `task ${taskId} passed independent review`,
+      taskId,
+      details: { artifact: reviewArtifact, model: review.model, thinkingLevel: review.thinkingLevel },
+    });
+    persist(ctx);
+    await commitTaskIfEnabled(ctx, taskId);
+    return;
+  }
+
+  if (review.decision === "blocked" || review.decision === "failed") {
+    transition(ctx, { type: "task_blocked", taskId, reason: `reviewer ${review.decision}: ${review.summary}` });
+    task = getTask(ctx.state, taskId);
+    task.lastReview = review;
+    recordEvent(ctx, {
+      type: "task_blocked",
+      message: `task ${taskId} blocked by reviewer (${review.decision}): ${review.summary}`,
+      taskId,
+      details: { artifact: reviewArtifact },
+    });
+    persist(ctx);
+    return;
+  }
+
+  transition(ctx, { type: "task_review_rejected", taskId, review });
+  task = getTask(ctx.state, taskId);
+  recordEvent(ctx, {
+    type: "task_review_rejected",
+    message: `task ${task.id} rejected by reviewer (rework ${task.reworkCount}/${ctx.state.limits.maxReworks})`,
+    taskId: task.id,
+    details: {
+      artifact: reviewArtifact,
+      requiredChanges: review.requiredChanges,
+      reworkCount: task.reworkCount,
+    },
+  });
+  persist(ctx);
+
+  if (task.reworkCount <= ctx.state.limits.maxReworks) {
+    if (ctx.config.routing.escalateOnReviewReject) applyEscalation(ctx, taskId, "reviewer rejection");
+    transition(ctx, { type: "escalate_task", taskId });
+    transition(ctx, { type: "rework_started", taskId });
+    recordEvent(ctx, {
+      type: "task_rework_scheduled",
+      message: `task ${taskId} rework ${task.reworkCount}/${ctx.state.limits.maxReworks} scheduled at tier ${getTask(ctx.state, taskId).tier}`,
+      taskId,
+    });
+    persist(ctx);
+    return;
+  }
+
+  if (ctx.config.routing.escalateOnReviewReject) applyEscalation(ctx, taskId, "rework bound exceeded");
+  transition(ctx, { type: "task_blocked", taskId, reason: `reviewer rejected after ${ctx.state.limits.maxReworks} rework(s)` });
+  recordEvent(ctx, {
+    type: "task_blocked",
+    message: `task ${taskId} blocked: rework bound exceeded`,
+    taskId,
+  });
+  persist(ctx);
+}
+
+async function handleGoalReview(ctx: EngineContext): Promise<void> {
+  const base = baseRequest(ctx, "goal-reviewer");
+  const request: GoalReviewerRequest = {
+    ...base,
+    role: "goal-reviewer",
+    tasks: ctx.state.tasks,
+    iterations: ctx.state.iterations,
+    freshContext: true,
+    readOnly: true,
+    prompt: "",
+  };
+  recordEvent(ctx, { type: "goal_review_started", message: "goal review started" });
+  persist(ctx);
+  let review;
+  try {
+    review = await withTimeout(runGoalReview(request, ctx.options.runners.goalReviewer), ctx.state.limits.taskTimeoutMs, "goal reviewer");
+  } catch (error) {
+    if (error instanceof RunnerTimeoutError) {
+      stopWith(ctx, "timeout", `goal reviewer timed out after ${ctx.state.limits.taskTimeoutMs}ms`);
+      return;
+    }
+    throw error;
+  }
+  addTurns(ctx, undefined, review.turns);
+  ctx.store.writeTaskArtifact("_goal-review", `review-iter-${ctx.state.iterations}.json`, {
+    iteration: ctx.state.iterations,
+    review,
+    recordedAt: nowIso(ctx),
+  });
+  if (checkControl(ctx, "after goal review")) return;
+
+  if (review.decision === "complete") {
+    transition(ctx, { type: "goal_review_complete", review });
+    recordEvent(ctx, { type: "goal_complete", message: review.summary || "goal complete" });
+    persist(ctx);
+    return;
+  }
+  if (review.decision === "incomplete") {
+    if (ctx.state.iterations >= ctx.state.limits.maxIterations) {
+      transition(ctx, { type: "goal_review_incomplete", review });
+      transition(ctx, {
+        type: "unmet",
+        reason: `goal incomplete after ${ctx.state.iterations} iteration(s): ${review.summary}`,
+      });
+      recordEvent(ctx, { type: "goal_unmet", message: review.summary || "goal unmet" });
+      persist(ctx);
+      return;
+    }
+    transition(ctx, { type: "goal_review_incomplete", review });
+    recordEvent(ctx, {
+      type: "goal_review_incomplete",
+      message: `goal review incomplete; replan scope=${review.replanScope}`,
+      details: { remainingWork: review.remainingWork, replanScope: review.replanScope },
+    });
+    persist(ctx);
+    return;
+  }
+  if (review.decision === "blocked") {
+    transition(ctx, { type: "goal_review_blocked", review });
+    recordEvent(ctx, { type: "goal_blocked", message: review.summary || "goal blocked" });
+    persist(ctx);
+    return;
+  }
+  transition(ctx, { type: "goal_review_failed", review });
+  recordEvent(ctx, { type: "goal_failed", message: review.summary || "goal review failed" });
+  persist(ctx);
+}
+
+async function runLoop(ctx: EngineContext): Promise<void> {
+  if (ctx.state.phase === "init") {
+    transition(ctx, { type: "plan_started" });
+    recordEvent(ctx, { type: "goal_started", message: `goal started: ${ctx.state.goal}` });
+    persist(ctx);
+  }
+  if (ctx.state.phase === "paused") {
+    // ResumeGoal already transitions this; keep guard for direct internal calls.
+    transition(ctx, { type: "resumed" });
+    persist(ctx);
+  }
+
+  let guard = 0;
+  while (!isTerminalGoalStatus(ctx.state.status)) {
+    guard += 1;
+    if (guard > 10_000) {
+      stopWith(ctx, "failed", "goal engine iteration guard exceeded");
+      return;
+    }
+    if (checkControl(ctx, "loop")) return;
+
+    if (ctx.state.phase === "plan") {
+      await handlePlanning(ctx, false);
+      continue;
+    }
+    if (ctx.state.phase === "replan") {
+      await handlePlanning(ctx, true);
+      continue;
+    }
+    if (
+      ctx.state.phase === "execute" ||
+      ctx.state.phase === "review" ||
+      ctx.state.phase === "rework" ||
+      ctx.state.phase === "escalate"
+    ) {
+      for (const task of ctx.state.tasks) {
+        if (task.status === "executing" || task.status === "reviewing") task.status = "pending";
+      }
+      if (ctx.state.phase !== "execute") ctx.state.phase = "execute";
+      const newlyBlocked = markBlockedDependents(ctx.state.tasks);
+      if (newlyBlocked.length > 0) {
+        for (const task of newlyBlocked) {
+          recordEvent(ctx, {
+            type: "task_blocked",
+            message: `task ${task.id} blocked: ${task.blockedReason}`,
+            taskId: task.id,
+          });
+        }
+        persist(ctx);
+      }
+      const eligible = eligibleTasks(ctx.state.tasks);
+      if (eligible.length === 0) {
+        if (allTasksSettled(ctx.state.tasks)) {
+          transition(ctx, { type: "all_tasks_settled" });
+          recordEvent(ctx, { type: "all_tasks_settled", message: "all tasks settled; starting goal review" });
+          persist(ctx);
+          continue;
+        }
+        // Pending tasks remain but none are runnable (unsatisfied dependencies); treat as blocked.
+        for (const task of ctx.state.tasks) {
+          if (task.status === "pending" || task.status === "rework") {
+            task.status = "blocked";
+            task.blockedReason = "no runnable dependencies";
+          }
+        }
+        transition(ctx, { type: "all_tasks_settled" });
+        recordEvent(ctx, { type: "all_tasks_settled", message: "no runnable tasks remain; starting goal review" });
+        persist(ctx);
+        continue;
+      }
+      const next = eligible.find((task) => task.status === "rework") ?? eligible[0];
+      await executeOneTask(ctx, next.id);
+      continue;
+    }
+    if (ctx.state.phase === "goal_review") {
+      await handleGoalReview(ctx);
+      continue;
+    }
+    // Unexpected phase for a running goal.
+    stopWith(ctx, "failed", `unexpected running phase: ${ctx.state.phase}`);
+  }
+}
+
+function resultFor(store: GoalStore, state: GoalState): GoalRunResult {
+  return {
+    state,
+    runDir: store.paths.runDir,
+    statePath: store.paths.statePath,
+    tasksPath: store.paths.tasksPath,
+    todoPath: store.paths.todoPath,
+    eventsPath: store.paths.eventsPath,
+    reportPath: store.paths.reportPath,
+  };
+}
+
+async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
+  try {
+    await runLoop(ctx);
+  } catch (error) {
+    if (!isTerminalGoalStatus(ctx.state.status)) {
+      const reason = error instanceof Error ? error.message : String(error);
+      try {
+        stopWith(ctx, "failed", reason);
+      } catch {
+        // Last resort: persist failed status directly if the state machine rejected a transition.
+        ctx.state.status = "failed";
+        ctx.state.phase = "failed";
+        ctx.state.error = reason;
+        persist(ctx);
+      }
+    }
+  }
+  persist(ctx);
+  return resultFor(ctx.store, ctx.state);
+}
+
+export async function runGoal(options: GoalRunOptions): Promise<GoalRunResult> {
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const now = options.now ?? (() => new Date());
+  const runId = options.runId ?? createGoalRunId(now);
+  const store = new GoalStore({
+    cwd,
+    runId,
+    config: options.config,
+    runDir: options.runDir,
+    artifactRoot: options.artifactRoot,
+  });
+  if (store.existsState()) {
+    throw new GoalStateError(`goal state already exists at ${store.paths.statePath}; use resumeGoal()`);
+  }
+  const state = createGoalState({
+    config: options.config,
+    goal: options.goal,
+    acceptanceCriteria: options.acceptanceCriteria,
+    cwd,
+    runId,
+    runDir: options.runDir,
+    artifactRoot: options.artifactRoot,
+    now,
+    maxDurationMs: options.maxDurationMs,
+    taskTimeoutMs: options.taskTimeoutMs,
+  });
+  store.init();
+  store.saveAll(state);
+  const ctx: EngineContext = {
+    options,
+    config: options.config,
+    store,
+    state,
+    now,
+    controller: options.controller,
+    executionGateApproved: false,
+  };
+  store.appendEvent(state, { type: "goal_created", phase: state.phase, message: `created goal run ${state.runId}` }, now);
+  persist(ctx);
+  return executeGoal(ctx);
+}
+
+export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
+  const now = options.now ?? (() => new Date());
+  const store = new GoalStore({
+    cwd: options.cwd ?? process.cwd(),
+    runId: options.runId ?? "resumed",
+    config: options.config,
+    runDir: options.runDir,
+  });
+  let state = store.loadState();
+  if (isTerminalGoalStatus(state.status)) {
+    throw new GoalStateError(`cannot resume terminal goal with status ${state.status}`);
+  }
+  if (state.status === "paused" || state.phase === "paused") {
+    state = applyTransition(state, { type: "resumed", at: now().toISOString() });
+    store.appendEvent(state, { type: "goal_resumed", phase: state.phase, message: "goal resumed from paused checkpoint" }, now);
+  } else {
+    store.appendEvent(state, { type: "goal_resumed", phase: state.phase, message: `goal resumed from ${state.phase} checkpoint` }, now);
+  }
+  for (const task of state.tasks) {
+    if (task.status === "executing" || task.status === "reviewing") task.status = "pending";
+  }
+  const ctx: EngineContext = {
+    options,
+    config: options.config,
+    store,
+    state,
+    now,
+    controller: options.controller,
+    executionGateApproved: false,
+  };
+  persist(ctx);
+  return executeGoal(ctx);
+}
+
+export function goalArtifactPaths(options: {
+  cwd?: string;
+  runId: string;
+  config?: ConductorConfig;
+  runDir?: string;
+  artifactRoot?: string;
+}): GoalStorePaths {
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  return new GoalStore({
+    cwd,
+    runId: options.runId,
+    config: options.config,
+    runDir: options.runDir,
+    artifactRoot: options.artifactRoot,
+  }).paths;
+}
+
+export type { GoalTransition };

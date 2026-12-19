@@ -1,0 +1,228 @@
+import type {
+  GoalReviewerRequest,
+  GoalTaskState,
+  PlannerRequest,
+  ReviewerRequest,
+  WorkerRequest,
+} from "./types.ts";
+
+export class GoalOutputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GoalOutputError";
+  }
+}
+
+export function buildPlannerPrompt(request: PlannerRequest): string {
+  const lines = [
+    "You are the pi-conductor planner. Produce a dependency-aware task graph for the goal.",
+    "Do not implement anything; only plan.",
+    "",
+    `Goal:\n${request.goal}`,
+    "",
+  ];
+  if (request.acceptanceCriteria.length > 0) {
+    lines.push("Goal acceptance criteria:", ...request.acceptanceCriteria.map((item) => `- ${item}`), "");
+  }
+  if (request.replanScope) {
+    lines.push(`Replan scope: ${request.replanScope}`);
+    if (request.remainingWork.length > 0) {
+      lines.push("Remaining work reported by goal review:", ...request.remainingWork.map((item) => `- ${item}`));
+    }
+    if (request.feedback.length > 0) {
+      lines.push("Planner feedback:", ...request.feedback.map((item) => `- ${item}`));
+    }
+    if (request.previousTasks.length > 0) {
+      lines.push(
+        "Existing tasks:",
+        ...request.previousTasks.map((task) => `- ${task.id}: ${task.title} (suggested tier ${task.suggestedTier})`),
+        "",
+      );
+    }
+  }
+  if (request.steering.length > 0) {
+    lines.push("Steering messages:", ...request.steering.map((item) => `- ${item}`), "");
+  }
+  lines.push(
+    "Return ONLY JSON with this shape:",
+    '{"tasks":[{"id":"T1","title":"...","scope":"...","acceptanceCriteria":["..."],"dependencies":[],"risk":"low|medium|high","suggestedTier":"fast|standard|strong|auto","predictedFiles":["..."],"blastRadius":"small|medium|large","checks":["..."]}],"notes":["..."]}',
+  );
+  return lines.join("\n");
+}
+
+export function buildWorkerPrompt(request: WorkerRequest): string {
+  const { task } = request;
+  const lines = [
+    `You are the pi-conductor worker implementing task ${task.id}: ${task.title}.`,
+    "",
+    `Goal:\n${request.goal}`,
+    "",
+    `Task scope:\n${task.scope}`,
+    "",
+    "Acceptance criteria:",
+    ...task.acceptanceCriteria.map((item) => `- ${item}`),
+    "",
+  ];
+  if (task.predictedFiles.length > 0) lines.push(`Predicted files: ${task.predictedFiles.join(", ")}`);
+  if (task.checks.length > 0) lines.push(`Allowed verification checks: ${task.checks.join("; ")}`);
+  lines.push(`Risk: ${task.risk}; blast radius: ${task.blastRadius}; tier: ${request.tier ?? task.suggestedTier}`);
+  lines.push(`Worker attempt: ${request.workerAttempt}; rework attempt: ${request.reworkAttempt}`);
+  if (request.feedback.length > 0) {
+    lines.push("", "Reviewer feedback to address:", ...request.feedback.map((item) => `- ${item}`));
+  }
+  if (request.previousSummary) lines.push("", `Previous attempt summary:\n${request.previousSummary}`);
+  if (request.steering.length > 0) {
+    lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));
+  }
+  lines.push(
+    "",
+    "Complete the task in the working directory and verify your changes. Do not claim reviewer verification yourself.",
+    "End with:",
+    "TASK_RESULT:",
+    "status: done|partial|blocked|failed",
+    "summary: <short summary>",
+    "changes:",
+    "- <changed item or none>",
+    "verification:",
+    "- <command/result or not run>",
+    "remaining:",
+    "- <remaining item or none>",
+  );
+  return lines.join("\n");
+}
+
+export function buildReviewerPrompt(request: ReviewerRequest): string {
+  const { task } = request;
+  const lines = [
+    "You are an independent pi-conductor reviewer with fresh context and read-only tools.",
+    "Do not trust the worker's claims. Inspect files and, where allowed, run permitted checks to verify every acceptance criterion.",
+    "",
+    `Goal:\n${request.goal}`,
+    "",
+    `Task ${task.id}: ${task.title}`,
+    `Scope: ${task.scope}`,
+    "",
+    "Acceptance criteria to verify independently:",
+    ...task.acceptanceCriteria.map((item) => `- ${item}`),
+    "",
+  ];
+  if (task.predictedFiles.length > 0) lines.push(`Predicted files: ${task.predictedFiles.join(", ")}`);
+  if (request.allowedChecks.length > 0) lines.push(`Allowed checks: ${request.allowedChecks.join("; ")}`);
+  if (request.workerSummary) lines.push("", `Worker's unverified claim (${request.workerStatus ?? "unknown"}):\n${request.workerSummary}`);
+  if (request.steering.length > 0) lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));
+  lines.push(
+    "",
+    "Return ONLY JSON:",
+    '{"decision":"pass|reject|blocked|failed","summary":"...","rationale":"...","criteria":[{"criterion":"...","passed":true,"evidence":"..."}],"requiredChanges":["..."]}',
+  );
+  return lines.join("\n");
+}
+
+export function buildGoalReviewerPrompt(request: GoalReviewerRequest): string {
+  const lines = [
+    "You are the independent pi-conductor goal reviewer with fresh context and read-only tools.",
+    "Judge the integrated workspace against the original goal and acceptance criteria. Do not trust task summaries without checking the result.",
+    "",
+    `Goal:\n${request.goal}`,
+    "",
+  ];
+  if (request.acceptanceCriteria.length > 0) {
+    lines.push("Goal acceptance criteria:", ...request.acceptanceCriteria.map((item) => `- ${item}`), "");
+  }
+  lines.push("Task results:");
+  for (const task of request.tasks) {
+    lines.push(`- ${task.id} [${task.status}] ${task.title} — worker: ${task.lastWorkerSummary ?? "none"}; review: ${task.lastReview?.decision ?? "none"}`);
+    if (task.blockedReason) lines.push(`  blocked: ${task.blockedReason}`);
+  }
+  if (request.steering.length > 0) lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));
+  lines.push(
+    "",
+    `Iteration: ${request.iterations}`,
+    "Return ONLY JSON:",
+    '{"decision":"complete|incomplete|blocked|failed","summary":"...","rationale":"...","remainingWork":["..."],"replanScope":"targeted|full"}',
+  );
+  return lines.join("\n");
+}
+
+/** Extract a JSON value from raw text, including fenced code blocks or prose. */
+export function extractStructuredOutput(text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) throw new GoalOutputError("empty structured output");
+  const direct = tryParse(trimmed);
+  if (direct.ok) return direct.value;
+
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  for (const match of trimmed.matchAll(fenceRe)) {
+    const parsed = tryParse((match[1] ?? "").trim());
+    if (parsed.ok) return parsed.value;
+  }
+
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const char = trimmed[index];
+    if (char !== "{" && char !== "[") continue;
+    const end = findBalancedEnd(trimmed, index);
+    if (end < 0) continue;
+    const parsed = tryParse(trimmed.slice(index, end + 1));
+    if (parsed.ok) return parsed.value;
+  }
+  throw new GoalOutputError("could not find a valid JSON object or array in output");
+}
+
+function tryParse(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function findBalancedEnd(text: string, start: number): number {
+  const open = text[start];
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === open) depth += 1;
+    else if (char === close) {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+export interface ParsedTaskResultBlock {
+  status: "done" | "partial" | "blocked" | "failed";
+  summary: string;
+}
+
+export function parseTaskResultBlock(text: string): ParsedTaskResultBlock | undefined {
+  const marker = text.lastIndexOf("TASK_RESULT:");
+  if (marker < 0) return undefined;
+  const block = text.slice(marker + "TASK_RESULT:".length);
+  const statusMatch = /\bstatus\s*:\s*(done|partial|blocked|failed)\b/i.exec(block);
+  if (!statusMatch) return undefined;
+  const summaryMatch = /\bsummary\s*:\s*(.+)/i.exec(block);
+  return {
+    status: statusMatch[1].toLowerCase() as ParsedTaskResultBlock["status"],
+    summary: summaryMatch?.[1]?.trim() ?? "",
+  };
+}
+
+export function taskStateSummary(tasks: readonly GoalTaskState[]): string {
+  return tasks
+    .map((task) => `${task.id} [${task.status}] ${task.title} (tier=${task.tier}, reworks=${task.reworkCount})`)
+    .join("\n");
+}

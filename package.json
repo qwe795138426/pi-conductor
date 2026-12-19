@@ -1,0 +1,51 @@
+{
+  "name": "pi-conductor",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Unified orchestration extension for Pi: adaptive cost-free model routing, isolated worker sessions, goal loops, team waves, and orchestrator controls.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orchestration",
+    "goal-loop",
+    "subagent",
+    "model-router",
+    "team",
+    "worktree"
+  ],
+  "files": [
+    "README.md",
+    "SPEC.md",
+    "src",
+    "examples"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.0"
+  }
+}

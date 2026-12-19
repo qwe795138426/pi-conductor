@@ -1,0 +1,532 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
+import { modelRef, resolveThinkingForModel } from "./model-router.ts";
+import {
+  type ConductorConfig,
+  type CreatedWorkerSession,
+  type EffectiveCapabilities,
+  type ModelDescriptor,
+  type PiSdkLike,
+  type ResourceLoaderLike,
+  type RoleConfig,
+  type RoleGrants,
+  type TierName,
+  type WorkerSessionLike,
+  type WorkerSessionOptions,
+} from "./types.ts";
+
+const DEFAULT_WRITER_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+
+const MUTATING_TOOLS = new Set([
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "multi_edit",
+  "apply_patch",
+  "delete",
+  "remove",
+  "move",
+  "notebook_edit",
+  "str_replace_editor",
+]);
+
+const NETWORK_TOOL_PATTERN = /^(?:web|browser|fetch|http|curl|wget|playwright|puppeteer)(?:[_:-]|$)/i;
+
+const RECURSIVE_TOOL_PATTERNS = [
+  /^pi_long_task$/i,
+  /^pi_goal_task$/i,
+  /^pi_subagent/i,
+  /^subagent/i,
+  /^conductor/i,
+  /^pi_conductor/i,
+  /^goal(?:$|[_-])/i,
+  /^spawn_(?:agent|subagent|worker)/i,
+  /^delegate/i,
+];
+
+export const KNOWN_RECURSIVE_TOOLS = [
+  "pi_long_task",
+  "pi_goal_task",
+  "pi_subagent",
+  "subagent",
+  "subagent_run",
+  "conductor_goal",
+  "conductor_team",
+  "conductor_run",
+  "conductor_plan",
+  "goal",
+  "goal_loop",
+  "spawn_agent",
+  "spawn_subagent",
+  "spawn_worker",
+] as const;
+
+export class SessionFactoryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionFactoryError";
+  }
+}
+
+export function isRecursiveToolName(name: string): boolean {
+  return RECURSIVE_TOOL_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+export function isMutatingToolName(name: string): boolean {
+  return MUTATING_TOOLS.has(name.toLowerCase());
+}
+
+export function isNetworkToolName(name: string): boolean {
+  return NETWORK_TOOL_PATTERN.test(name);
+}
+
+function dedupe(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function normalizeMcpGrants(grants: readonly string[]): { servers: string[]; patterns: string[] } {
+  const servers: string[] = [];
+  const patterns: string[] = [];
+  for (const raw of grants) {
+    const grant = raw.trim();
+    if (!grant) continue;
+    if (grant === "*") {
+      patterns.push("mcp__*");
+      servers.push("*");
+      continue;
+    }
+    if (grant.startsWith("mcp__")) {
+      patterns.push(grant);
+      const parts = grant.split("__");
+      if (parts.length >= 2 && parts[1] && !parts[1].includes("*")) servers.push(parts[1]);
+      continue;
+    }
+    if (/[*?]/.test(grant)) {
+      patterns.push(`mcp__${grant.replace(/[^A-Za-z0-9_*?]/g, "_")}__*`);
+      continue;
+    }
+    servers.push(grant);
+    patterns.push(`mcp__${grant.replace(/[^A-Za-z0-9_]/g, "_")}__*`);
+  }
+  return { servers: dedupe(servers), patterns: dedupe(patterns) };
+}
+
+/**
+ * Resolve the effective capability grants for a role. Safe defaults:
+ * - planner/reviewer/goal-reviewer are read-only;
+ * - network and MCP are opt-in;
+ * - recursive orchestration/subagent/goal tools are excluded unless explicitly named.
+ */
+export function resolveCapabilityGrants(
+  config: ConductorConfig,
+  role: string,
+  options: {
+    overrides?: Partial<RoleConfig>;
+    explicitTools?: string[];
+    availableTools?: string[];
+  } = {},
+): RoleGrants {
+  const base = resolveRoleConfig(config, role);
+  const merged: RoleConfig = { ...base, ...(options.overrides ?? {}) };
+  const writerRole = ["worker", "merger", "refactor", "arbiter"].includes(role);
+  const readOnly =
+    merged.readOnly ??
+    (!writerRole || READ_ONLY_ROLES.includes(role as (typeof READ_ONLY_ROLES)[number]) || /review/i.test(role));
+  const availableTools = options.availableTools ?? [];
+
+  const configuredTools = merged.tools ?? (readOnly ? readOnlyToolNames() : [...DEFAULT_WRITER_TOOLS]);
+  const explicitTools = options.explicitTools ?? [];
+  const requestedTools = [...configuredTools, ...explicitTools];
+
+  const explicitRecursiveGrants = new Set<string>();
+  for (const tool of requestedTools) {
+    if (tool !== "*" && isRecursiveToolName(tool)) explicitRecursiveGrants.add(tool);
+  }
+
+  const expanded: string[] = [];
+  const recursiveToolsExcluded: string[] = [];
+  for (const tool of requestedTools) {
+    if (tool === "*") {
+      const wildcardTools = availableTools.length > 0 ? availableTools : [...DEFAULT_WRITER_TOOLS];
+      for (const item of wildcardTools) {
+        if (isRecursiveToolName(item)) {
+          if (!explicitRecursiveGrants.has(item)) recursiveToolsExcluded.push(item);
+        } else {
+          expanded.push(item);
+        }
+      }
+    } else {
+      expanded.push(tool);
+    }
+  }
+
+  let directTools = dedupe(expanded).filter((tool) => {
+    if (isRecursiveToolName(tool) && !explicitRecursiveGrants.has(tool)) {
+      recursiveToolsExcluded.push(tool);
+      return false;
+    }
+    return true;
+  });
+
+  if (readOnly) {
+    directTools = directTools.filter((tool) => !isMutatingToolName(tool));
+  }
+  const network = merged.network === true;
+  if (!network) {
+    directTools = directTools.filter((tool) => !isNetworkToolName(tool));
+  }
+
+  const mcp = normalizeMcpGrants(merged.mcp ?? []);
+  const mcpToolPatterns = mcp.patterns;
+  const tools = dedupe([...directTools, ...mcpToolPatterns]);
+  const extensions = dedupe(merged.extensions ?? []);
+
+  return {
+    requestedTools: dedupe(requestedTools),
+    tools,
+    directTools,
+    mcpServers: mcp.servers,
+    mcpToolPatterns,
+    network,
+    extensions,
+    readOnly,
+    recursiveToolsExcluded: dedupe(recursiveToolsExcluded),
+  };
+}
+
+export function buildRecursiveExcludeTools(grants: Pick<RoleGrants, "tools">): string[] {
+  const granted = new Set(grants.tools);
+  return KNOWN_RECURSIVE_TOOLS.filter((name) => !granted.has(name));
+}
+
+export function buildWorkerSystemPrompt(role: string, capabilities: EffectiveCapabilities): string {
+  const lines = [
+    `You are a pi-conductor ${role} worker session.`,
+    "Work only within your assigned task and working directory.",
+    `Working directory: ${capabilities.cwd}`,
+    `Direct tools: ${capabilities.directTools.length > 0 ? capabilities.directTools.join(", ") : "none"}`,
+    `MCP grants: ${capabilities.mcpServers.length > 0 ? capabilities.mcpServers.join(", ") : "none"}`,
+    `Network capability: ${capabilities.network ? "granted" : "not granted"}`,
+    `Workspace access: ${capabilities.readOnly ? "read-only" : "read/write"}`,
+  ];
+  if (capabilities.recursiveToolsExcluded.length > 0) {
+    lines.push(
+      `Recursive orchestration tools excluded: ${capabilities.recursiveToolsExcluded.join(", ")}. Do not delegate to other agents.`,
+    );
+  } else {
+    lines.push("Do not recursively delegate to other orchestration agents.");
+  }
+  return lines.join("\n");
+}
+
+interface RuntimeResolution {
+  sessionOptions: Record<string, unknown>;
+  source: string;
+  resolver: unknown;
+}
+
+async function resolveRuntime(
+  sdk: PiSdkLike,
+  options: WorkerSessionOptions,
+  agentDir: string,
+): Promise<RuntimeResolution> {
+  if (options.modelRuntime) {
+    return {
+      sessionOptions: { modelRuntime: options.modelRuntime },
+      source: "host",
+      resolver: options.modelRuntime,
+    };
+  }
+  if (options.modelRegistry) {
+    const registryRecord = options.modelRegistry as Record<string, unknown>;
+    if (registryRecord.runtime) {
+      return {
+        sessionOptions: { modelRuntime: registryRecord.runtime },
+        source: "host",
+        resolver: registryRecord.runtime,
+      };
+    }
+    return {
+      sessionOptions: { modelRegistry: options.modelRegistry },
+      source: "host",
+      resolver: options.modelRegistry,
+    };
+  }
+  if (options.authStorage) {
+    return {
+      sessionOptions: {
+        authStorage: options.authStorage,
+        ...(options.modelRegistry ? { modelRegistry: options.modelRegistry } : {}),
+      },
+      source: "host",
+      resolver: options.modelRegistry ?? options.authStorage,
+    };
+  }
+  if (sdk.ModelRuntime?.create) {
+    const modelRuntime = await sdk.ModelRuntime.create({
+      authPath: path.join(agentDir, "auth.json"),
+      modelsPath: path.join(agentDir, "models.json"),
+    });
+    return { sessionOptions: { modelRuntime }, source: "fallback", resolver: modelRuntime };
+  }
+  const authStorage = options.authStorage ?? sdk.AuthStorage?.create?.(path.join(agentDir, "auth.json"));
+  const modelRegistry =
+    options.modelRegistry ?? sdk.ModelRegistry?.create?.(authStorage, path.join(agentDir, "models.json"));
+  if (authStorage && modelRegistry) {
+    return {
+      sessionOptions: { authStorage, modelRegistry },
+      source: "fallback",
+      resolver: modelRegistry,
+    };
+  }
+  throw new SessionFactoryError(
+    "pi-conductor cannot initialize worker model services: host exposed no ModelRuntime/model registry, and this Pi SDK exposes neither ModelRuntime.create() nor AuthStorage.create()/ModelRegistry.create().",
+  );
+}
+
+async function resolveModelFromRuntime(resolver: unknown, provider: string, id: string): Promise<unknown> {
+  if (!resolver || typeof resolver !== "object") return undefined;
+  const record = resolver as Record<string, unknown>;
+  for (const name of ["find", "getModel"] as const) {
+    const fn = record[name];
+    if (typeof fn === "function") {
+      try {
+        const found = await (fn as (p: string, i: string) => unknown).call(resolver, provider, id);
+        if (found) return found;
+      } catch {
+        // try next lookup
+      }
+    }
+  }
+  const runtime = record.runtime;
+  if (runtime && runtime !== resolver) return resolveModelFromRuntime(runtime, provider, id);
+  return undefined;
+}
+
+function createFallbackResourceLoader(systemPrompt: string): ResourceLoaderLike {
+  return {
+    getExtensions: () => ({ extensions: [], errors: [], runtime: undefined }),
+    getSkills: () => ({ skills: [], diagnostics: [] }),
+    getPrompts: () => ({ prompts: [], diagnostics: [] }),
+    getThemes: () => ({ themes: [], diagnostics: [] }),
+    getAgentsFiles: () => ({ agentsFiles: [] }),
+    getSystemPrompt: () => systemPrompt,
+    getAppendSystemPrompt: () => [],
+    extendResources: () => {},
+    reload: async () => {},
+  };
+}
+
+function isolateResourceLoader(loader: ResourceLoaderLike, sdk: PiSdkLike): ResourceLoaderLike {
+  return {
+    getExtensions: () => ({
+      extensions: [],
+      errors: [],
+      runtime: typeof sdk.createExtensionRuntime === "function" ? sdk.createExtensionRuntime() : undefined,
+    }),
+    getSkills: () => callLoader(loader, "getSkills", { skills: [], diagnostics: [] }),
+    getPrompts: () => callLoader(loader, "getPrompts", { prompts: [], diagnostics: [] }),
+    getThemes: () => callLoader(loader, "getThemes", { themes: [], diagnostics: [] }),
+    getAgentsFiles: () => callLoader(loader, "getAgentsFiles", { agentsFiles: [] }),
+    getSystemPrompt: () => callLoader(loader, "getSystemPrompt", undefined),
+    getAppendSystemPrompt: () => callLoader(loader, "getAppendSystemPrompt", []),
+    extendResources: (paths: unknown) => {
+      loader.extendResources?.(paths);
+    },
+    reload: async () => {
+      await loader.reload?.();
+    },
+  };
+}
+
+function callLoader(loader: ResourceLoaderLike, name: keyof ResourceLoaderLike, fallback: unknown): unknown {
+  const fn = loader[name];
+  return typeof fn === "function" ? (fn as () => unknown).call(loader) : fallback;
+}
+
+function extractDiagnostics(extensionsResult: unknown): string[] {
+  if (!extensionsResult || typeof extensionsResult !== "object") return [];
+  const errors = (extensionsResult as Record<string, unknown>).errors;
+  if (!Array.isArray(errors)) return [];
+  return errors.map((item) => {
+    if (!item || typeof item !== "object") return `extension diagnostic: ${String(item)}`;
+    const record = item as Record<string, unknown>;
+    return `extension diagnostic: ${String(record.path ?? "unknown")}: ${String(record.error ?? "unknown error")}`;
+  });
+}
+
+function sanitizeFilePart(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "session";
+}
+
+export async function createIsolatedWorkerSession(options: WorkerSessionOptions): Promise<CreatedWorkerSession> {
+  const sdk = options.sdk ?? ((await import("@earendil-works/pi-coding-agent")) as unknown as PiSdkLike);
+  if (typeof sdk.createAgentSession !== "function") {
+    throw new SessionFactoryError("Pi SDK does not expose createAgentSession()");
+  }
+  const { config, role, cwd } = options;
+  const agentDir = options.agentDir ?? sdk.getAgentDir?.() ?? path.join(os.homedir(), ".pi", "agent");
+  const grants = resolveCapabilityGrants(config, role, {
+    overrides: options.capabilityOverrides,
+    explicitTools: options.explicitTools,
+    availableTools: options.availableTools,
+  });
+
+  const runtime = await resolveRuntime(sdk, options, agentDir);
+
+  let model = options.model as ModelDescriptor | undefined;
+  if (!model && options.modelProvider && options.modelId) {
+    const found = await resolveModelFromRuntime(runtime.resolver, options.modelProvider, options.modelId);
+    if (found) model = found as ModelDescriptor;
+  }
+
+  const persistence =
+    options.sessionPersistence ?? (config.artifacts.persistSessions ? "persisted" : "memory");
+  const sessionDir = options.sessionDir ?? (options.artifactDir ? path.join(options.artifactDir, "sessions") : undefined);
+  let sessionManager = options.sessionManager;
+  if (!sessionManager) {
+    if (persistence === "persisted" && sdk.SessionManager?.create) {
+      sessionManager = sdk.SessionManager.create(cwd, sessionDir);
+    } else if (sdk.SessionManager?.inMemory) {
+      sessionManager = sdk.SessionManager.inMemory(cwd);
+    } else if (sdk.SessionManager?.create) {
+      sessionManager = sdk.SessionManager.create(cwd, sessionDir);
+    } else {
+      throw new SessionFactoryError("Pi SDK does not expose SessionManager.inMemory() or SessionManager.create()");
+    }
+  }
+
+  const settingsManager =
+    options.settingsManager ??
+    (sdk.SettingsManager?.inMemory
+      ? sdk.SettingsManager.inMemory({ retry: { enabled: true, maxRetries: 2 }, compaction: { enabled: true } })
+      : sdk.SettingsManager?.create?.(cwd, agentDir));
+
+  let thinkingLevel = options.thinkingLevel;
+  if (!thinkingLevel && model && typeof model === "object" && "provider" in model && "id" in model) {
+    const roleTier = resolveRoleConfig(config, role).tier;
+    const tier: TierName = roleTier && roleTier !== "auto" ? roleTier : "standard";
+    thinkingLevel = resolveThinkingForModel(model, tier, config, role).effective;
+  }
+
+  const modelCapabilities: EffectiveCapabilities = {
+    ...grants,
+    role,
+    model: model ? { provider: model.provider, id: model.id, ref: modelRef(model) } : undefined,
+    thinkingLevel: thinkingLevel ? String(thinkingLevel) : undefined,
+    runtimeSource: runtime.source,
+    sessionPersistence: persistence,
+    cwd,
+    systemPromptSource: options.systemPrompt ? "provided" : "generated",
+  };
+  const systemPrompt = options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities);
+
+  let resourceLoader = options.resourceLoader as ResourceLoaderLike | undefined;
+  if (!resourceLoader) {
+    if (sdk.DefaultResourceLoader) {
+      const extensionFactories: unknown[] = [];
+      if (grants.mcpToolPatterns.length > 0 && typeof sdk.createMcpExtension === "function") {
+        extensionFactories.push(sdk.createMcpExtension());
+      }
+      const hasGrantedExtensions = grants.extensions.length > 0 || extensionFactories.length > 0;
+      const loaderOptions: Record<string, unknown> = {
+        cwd,
+        agentDir,
+        settingsManager,
+        noExtensions: true,
+        systemPromptOverride: () => systemPrompt,
+        appendSystemPromptOverride: () => [],
+      };
+      if (extensionFactories.length > 0) loaderOptions.extensionFactories = extensionFactories;
+      if (grants.extensions.length > 0) loaderOptions.additionalExtensionPaths = grants.extensions;
+      const loader = new sdk.DefaultResourceLoader(loaderOptions);
+      await loader.reload?.();
+      resourceLoader = hasGrantedExtensions ? loader : isolateResourceLoader(loader, sdk);
+    } else {
+      resourceLoader = createFallbackResourceLoader(systemPrompt);
+    }
+  }
+
+  const excludeTools = buildRecursiveExcludeTools(grants);
+  const createOptions: Record<string, unknown> = {
+    cwd,
+    agentDir,
+    ...runtime.sessionOptions,
+    settingsManager,
+    resourceLoader,
+    sessionManager,
+    tools: grants.tools,
+    excludeTools,
+  };
+  if (model) createOptions.model = model;
+  if (thinkingLevel) createOptions.thinkingLevel = thinkingLevel;
+
+  const result = await sdk.createAgentSession(createOptions);
+  const diagnostics = extractDiagnostics(result.extensionsResult);
+  if ((grants.mcpToolPatterns.length > 0 || grants.extensions.length > 0) && typeof result.session.bindExtensions === "function") {
+    try {
+      await result.session.bindExtensions({});
+    } catch (error) {
+      diagnostics.push(`bindExtensions: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  let capabilitiesPath: string | undefined;
+  if (options.artifactDir) {
+    const dir = path.join(options.artifactDir, "sessions");
+    mkdirSync(dir, { recursive: true });
+    const file = `${sanitizeFilePart(role)}-${sanitizeFilePart(options.taskId ?? "session")}.json`;
+    capabilitiesPath = path.join(dir, file);
+    writeFileSync(
+      capabilitiesPath,
+      `${JSON.stringify({ ...modelCapabilities, sessionId: result.session.sessionId, sessionFile: result.session.sessionFile }, null, 2)}\n`,
+      "utf8",
+    );
+  }
+  options.onCapabilities?.(modelCapabilities);
+
+  let disposed = false;
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    await Promise.resolve(result.session.dispose?.());
+  };
+
+  return {
+    session: result.session,
+    capabilities: modelCapabilities,
+    capabilitiesPath,
+    modelFallbackMessage: result.modelFallbackMessage,
+    diagnostics,
+    runtimeSource: runtime.source,
+    dispose,
+  };
+}
+
+export async function disposeWorkerSession(session: CreatedWorkerSession | WorkerSessionLike): Promise<void> {
+  if ("dispose" in session && typeof session.dispose === "function" && "capabilities" in session) {
+    await session.dispose();
+    return;
+  }
+  const maybe = session as WorkerSessionLike;
+  await Promise.resolve(maybe.dispose?.());
+}
+
+export function describeCapabilities(capabilities: EffectiveCapabilities): string {
+  const model = capabilities.model ? capabilities.model.ref : "unresolved";
+  const tools = capabilities.directTools.join(", ") || "none";
+  const mcp = capabilities.mcpServers.join(", ") || "none";
+  return `${capabilities.role}: model=${model} thinking=${capabilities.thinkingLevel ?? "default"} runtime=${capabilities.runtimeSource} tools=[${tools}] mcp=[${mcp}] network=${capabilities.network} readOnly=${capabilities.readOnly}`;
+}

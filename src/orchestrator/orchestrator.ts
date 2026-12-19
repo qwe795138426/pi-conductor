@@ -1,0 +1,626 @@
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+
+import { AdaptiveModelRouter } from "../model-router.ts";
+import { GoalController, type GoalRunResult } from "../goal/types.ts";
+import { runGoal } from "../goal/engine.ts";
+import { createSessionGoalRunners } from "../goal/session-runners.ts";
+import { createGoalRunId } from "../goal/store.ts";
+import { runTeam } from "../team/engine.ts";
+import { createSessionTeamRunners } from "../team/session-runners.ts";
+import { createTeamRunId } from "../team/store.ts";
+import type { TeamRunResult } from "../team/types.ts";
+import type {
+  ConductorConfig,
+  ModelRegistryLike,
+  RoutingDecision,
+  TaskRoutingInput,
+} from "../types.ts";
+import { ApprovalGateManager, createGateManagerFromConfig, type GateApprover } from "./gates.ts";
+import { HandoffStore } from "./handoffs.ts";
+import {
+  formatRoutingEntries,
+  formatRunList,
+  listRuns,
+  readRoutingLog,
+  resolveAgentDir,
+  resolveRoutingLogPath,
+  writeOrchestratorMetadata,
+  writeRunRoutingLog,
+  type ListRunsOptions,
+  type RunSummary,
+} from "./observability.ts";
+import { resolveAllRolePolicies, resolveRolePolicy } from "./roles.ts";
+import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
+import { UsageLedger } from "./usage.ts";
+
+const PHASE_BY_ROLE: Record<string, string> = {
+  planner: "plan",
+  worker: "execute",
+  reviewer: "review",
+  "goal-reviewer": "goal-review",
+  merger: "merge",
+  refactor: "refactor",
+  arbiter: "arbiter",
+};
+
+export class Orchestrator {
+  private config: ConductorConfig;
+  readonly cwd: string;
+  readonly agentDir: string;
+  readonly artifactRoot?: string;
+  private registry?: ModelRegistryLike;
+  private readonly modelRuntime?: unknown;
+  private readonly modelRegistry?: unknown;
+  private readonly sdk?: OrchestratorOptions["sdk"];
+  private readonly router: AdaptiveModelRouter;
+  private readonly gates: ApprovalGateManager;
+  private readonly usage: UsageLedger;
+  private readonly overrides: OrchestratorPolicyOverrides;
+  private readonly now: () => Date;
+  private readonly activeRuns = new Map<string, ActiveRunInfo>();
+  private readonly listeners = new Set<(event: OrchestratorEvent) => void>();
+  private routingLogPath: string;
+
+  constructor(options: OrchestratorOptions) {
+    this.config = options.config;
+    this.cwd = path.resolve(options.cwd ?? process.cwd());
+    this.agentDir = resolveAgentDir({ agentDir: options.agentDir });
+    this.artifactRoot = options.artifactRoot;
+    this.registry = options.registry;
+    this.modelRuntime = options.modelRuntime;
+    this.modelRegistry = options.modelRegistry ?? options.registry;
+    this.sdk = options.sdk;
+    this.overrides = options.overrides ?? {};
+    this.now = options.now ?? (() => new Date());
+    this.routingLogPath = options.routingLogPath ?? resolveRoutingLogPath({ config: this.config, cwd: this.cwd, agentDir: this.agentDir });
+    this.router =
+      options.router ??
+      new AdaptiveModelRouter({
+        config: this.config,
+        registry: this.registry,
+        routingLogPath: this.routingLogPath,
+        now: this.now,
+      });
+    if (options.router) {
+      this.router.setConfig(this.config);
+      if (this.registry) this.router.setRegistry(this.registry);
+      this.router.setRoutingLogPath(this.routingLogPath);
+    }
+    this.gates =
+      options.gates ??
+      createGateManagerFromConfig(this.config, {
+        now: this.now,
+        onDecision: (decision) => this.emit({ type: "gate_decision", message: `gate ${decision.kind} ${decision.approved ? "approved" : "denied"}`, details: { ...decision } }),
+      });
+    this.usage = new UsageLedger({ now: this.now });
+  }
+
+  getConfig(): ConductorConfig {
+    return this.config;
+  }
+
+  setConfig(config: ConductorConfig): void {
+    this.config = config;
+    this.router.setConfig(config);
+    this.gates.applyConfig(config.orchestrator.gates);
+    this.setRoutingLogPath(undefined);
+  }
+
+  setRegistry(registry: ModelRegistryLike | undefined): void {
+    this.registry = registry;
+    this.router.setRegistry(registry);
+  }
+
+  setRoutingLogPath(logPath: string | undefined): void {
+    this.routingLogPath =
+      logPath ?? resolveRoutingLogPath({ config: this.config, cwd: this.cwd, agentDir: this.agentDir });
+    this.router.setRoutingLogPath(this.routingLogPath);
+  }
+
+  getRoutingLogPath(): string {
+    return this.routingLogPath;
+  }
+
+  getRouter(): AdaptiveModelRouter {
+    return this.router;
+  }
+
+  getGates(): ApprovalGateManager {
+    return this.gates;
+  }
+
+  setGateApprover(approver: GateApprover | undefined): void {
+    this.gates.setApprover(approver);
+  }
+
+  getUsage(): UsageLedger {
+    return this.usage;
+  }
+
+  onEvent(listener: (event: OrchestratorEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: OrchestratorEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // observability listeners must not break orchestration
+      }
+    }
+  }
+
+  resolvePolicy(role: string, context: RoleResolutionContext = {}): ResolvedRolePolicy {
+    return resolveRolePolicy(this.config, role, context, this.overrides);
+  }
+
+  resolvePolicies(context: RoleResolutionContext = {}, roles: readonly string[] = ORCHESTRATOR_ROLES): Record<string, ResolvedRolePolicy> {
+    return resolveAllRolePolicies(this.config, context, this.overrides, roles);
+  }
+
+  private rolePoliciesForMode(mode: OrchestrationMode): Record<string, ResolvedRolePolicy> {
+    const result: Record<string, ResolvedRolePolicy> = {};
+    for (const role of ORCHESTRATOR_ROLES) {
+      result[role] = resolveRolePolicy(
+        this.config,
+        role,
+        { mode, phase: PHASE_BY_ROLE[role] ?? "handoff" },
+        this.overrides,
+      );
+    }
+    return result;
+  }
+
+  async routeRole(
+    role: string,
+    input: TaskRoutingInput = {},
+    context: RoleResolutionContext = {},
+  ): Promise<{ decision: RoutingDecision; policy: ResolvedRolePolicy }> {
+    const registry = input.registry ?? this.registry;
+    if (!registry) throw new Error("No live model registry is available for role routing");
+    const decision = await this.router.route({ ...input, role, registry });
+    const model = await this.router.resolveModelForTier(decision.tier, { registry });
+    const policy = resolveRolePolicy(
+      this.config,
+      role,
+      { ...context, tier: decision.tier, model },
+      this.overrides,
+    );
+    return { decision, policy };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Active run registry + controls
+  // ---------------------------------------------------------------------------
+
+  trackRun(info: Omit<ActiveRunInfo, "startedAt"> & { startedAt?: string }): ActiveRunInfo {
+    const entry: ActiveRunInfo = { ...info, startedAt: info.startedAt ?? this.now().toISOString() };
+    this.activeRuns.set(entry.runId, entry);
+    this.emit({ type: "run_started", runId: entry.runId, mode: entry.mode, message: `${entry.mode} run ${entry.runId} started` });
+    return entry;
+  }
+
+  untrackRun(runId: string): void {
+    const entry = this.activeRuns.get(runId);
+    if (!entry) return;
+    this.activeRuns.delete(runId);
+    this.emit({ type: "run_finished", runId, mode: entry.mode, message: `${entry.mode} run ${runId} finished` });
+  }
+
+  listActiveRuns(): ActiveRunInfo[] {
+    return [...this.activeRuns.values()];
+  }
+
+  getActiveRun(runId?: string): ActiveRunInfo | undefined {
+    if (runId) return this.activeRuns.get(runId);
+    const all = [...this.activeRuns.values()];
+    return all.length > 0 ? all[all.length - 1] : undefined;
+  }
+
+  pauseRun(runId?: string): ActiveRunInfo | undefined {
+    const run = this.getActiveRun(runId);
+    if (!run) return undefined;
+    run.controller.pause();
+    this.emit({ type: "run_paused", runId: run.runId, mode: run.mode, message: `paused ${run.runId}` });
+    return run;
+  }
+
+  resumeRun(runId?: string): ActiveRunInfo | undefined {
+    const run = this.getActiveRun(runId);
+    if (!run) return undefined;
+    run.controller.resume();
+    this.emit({ type: "run_resumed", runId: run.runId, mode: run.mode, message: `resumed ${run.runId}` });
+    return run;
+  }
+
+  cancelRun(runId?: string, reason?: string): ActiveRunInfo | undefined {
+    const run = this.getActiveRun(runId);
+    if (!run) return undefined;
+    run.controller.cancel(reason);
+    this.emit({ type: "run_cancelled", runId: run.runId, mode: run.mode, message: reason ?? `cancelled ${run.runId}` });
+    return run;
+  }
+
+  steerRun(message: string, runId?: string): ActiveRunInfo | undefined {
+    const run = this.getActiveRun(runId);
+    if (!run) return undefined;
+    const trimmed = message.trim();
+    if (!trimmed) return undefined;
+    run.controller.steer(trimmed);
+    this.emit({ type: "steered", runId: run.runId, mode: run.mode, message: trimmed });
+    return run;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Goal mode
+  // ---------------------------------------------------------------------------
+
+  async runGoal(options: OrchestratorGoalOptions): Promise<GoalRunResult> {
+    const runId = options.runId ?? createGoalRunId(this.now);
+    const cwd = path.resolve(options.cwd ?? this.cwd);
+    const controller = options.controller ?? new GoalController();
+    const runners =
+      options.runners ??
+      createSessionGoalRunners({
+        config: this.config,
+        router: this.router,
+        registry: this.registry,
+        modelRuntime: this.modelRuntime,
+        modelRegistry: this.modelRegistry,
+        sdk: this.sdk,
+        roleOverrides: (role) => {
+          const policy = this.resolvePolicy(role, { mode: "goal", phase: PHASE_BY_ROLE[role] ?? "handoff" });
+          return {
+            tier: policy.tier,
+            thinking: policy.thinking,
+            tools: [...policy.grants.directTools],
+            mcp: [...policy.grants.mcpToolPatterns],
+            network: policy.network,
+            readOnly: policy.readOnly,
+            extensions: [...policy.extensions],
+          };
+        },
+      });
+    const routingStart = this.router.getDecisions().length;
+    const startedAt = this.now().toISOString();
+    this.trackRun({ runId, mode: "goal", controller, cwd });
+    try {
+      const result = await runGoal({
+        config: this.config,
+        goal: options.goal,
+        acceptanceCriteria: options.acceptanceCriteria,
+        cwd,
+        runId,
+        runDir: options.runDir,
+        artifactRoot: options.artifactRoot ?? this.artifactRoot,
+        runners,
+        controller,
+        approvalGate: this.gates.hook(),
+        commit: options.commit,
+        maxDurationMs: options.maxDurationMs,
+        taskTimeoutMs: options.taskTimeoutMs,
+        now: this.now,
+        signal: options.signal,
+      });
+      const usageRecord = this.usage.record({
+        runId,
+        role: "orchestrator",
+        turns: result.state.totalTurns,
+        requests: result.state.totalTurns,
+        note: `goal ${result.state.status}`,
+      });
+      this.emit({ type: "usage_recorded", runId, mode: "goal", message: `recorded ${usageRecord.turns} turn(s)` });
+      const handoffs = this.writeGoalHandoffs(result, runId);
+      const routingDecisions = this.router.getDecisions().slice(routingStart);
+      const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
+      const usagePath = path.join(result.runDir, "usage.json");
+      const usageSummary = this.usage.summary({ runId });
+      writeFileSync(usagePath, `${JSON.stringify(usageSummary, null, 2)}\n`, "utf8");
+      const metadata: OrchestratorMetadata = {
+        schemaVersion: 1,
+        runId,
+        mode: "goal",
+        status: result.state.status,
+        cwd,
+        startedAt,
+        endedAt: this.now().toISOString(),
+        rolePolicies: this.rolePoliciesForMode("goal"),
+        gates: this.gates.history(),
+        usage: usageSummary,
+        handoffs,
+        routingDecisions,
+        artifacts: {
+          state: result.statePath,
+          events: result.eventsPath,
+          report: result.reportPath,
+          usage: usagePath,
+          ...(routingPath ? { routing: routingPath } : {}),
+          orchestrator: path.join(result.runDir, "orchestrator.json"),
+        },
+        error: result.state.error ?? result.state.completion?.reason,
+      };
+      writeOrchestratorMetadata(result.runDir, metadata);
+      return result;
+    } finally {
+      this.untrackRun(runId);
+    }
+  }
+
+  private writeGoalHandoffs(result: GoalRunResult, runId: string): HandoffArtifact[] {
+    const store = new HandoffStore(result.runDir, { now: this.now });
+    const tasks = result.state.tasks;
+    const completed = tasks.filter((task) => task.status === "completed");
+    const handoffs: HandoffArtifact[] = [];
+    handoffs.push(
+      store.write({
+        fromRole: "planner",
+        toRole: "worker",
+        runId,
+        phase: "plan",
+        summary: `Planned ${tasks.length} task(s) for goal: ${result.state.goal}`,
+        artifacts: [result.tasksPath, result.statePath],
+        decisions: tasks.map((task) => `${task.id}: ${task.title} (deps: ${task.dependencies.join(",") || "none"}, tier: ${task.tier})`),
+        data: {
+          goal: result.state.goal,
+          acceptanceCriteria: result.state.acceptanceCriteria,
+          tasks: tasks.map((task) => ({
+            id: task.id,
+            title: task.title,
+            dependencies: task.dependencies,
+            acceptanceCriteria: task.acceptanceCriteria,
+            suggestedTier: task.suggestedTier,
+          })),
+        },
+      }),
+    );
+    handoffs.push(
+      store.write({
+        fromRole: "worker",
+        toRole: "reviewer",
+        runId,
+        phase: "execute",
+        summary: `Completed ${completed.length}/${tasks.length} task(s)`,
+        artifacts: [result.statePath, result.reportPath],
+        decisions: tasks.map(
+          (task) =>
+            `${task.id}: ${task.status} (worker attempts: ${task.workerAttempts}, rework: ${task.reworkCount}, review: ${task.lastReview?.decision ?? "none"})`,
+        ),
+        data: {
+          completed: completed.map((task) => task.id),
+          tasks: tasks.map((task) => ({ id: task.id, status: task.status, summary: task.lastWorkerSummary, review: task.lastReview?.decision })),
+        },
+      }),
+    );
+    handoffs.push(
+      store.write({
+        fromRole: "reviewer",
+        toRole: "goal-reviewer",
+        runId,
+        phase: "review",
+        summary: result.state.goalReview?.summary ?? `Goal finished with status ${result.state.status}`,
+        artifacts: [result.reportPath, result.eventsPath],
+        decisions: result.state.goalReview
+          ? [`decision: ${result.state.goalReview.decision}`, `replanScope: ${result.state.goalReview.replanScope}`]
+          : [`goal status: ${result.state.status}`],
+        data: result.state.goalReview,
+      }),
+    );
+    return handoffs;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Team mode
+  // ---------------------------------------------------------------------------
+
+  async runTeam(options: OrchestratorTeamOptions): Promise<TeamRunResult> {
+    const runId = options.runId ?? createTeamRunId(this.now);
+    const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
+    const controller = options.controller ?? new GoalController();
+    let worker = options.worker;
+    let arbiter = options.arbiter;
+    if (!worker || !arbiter) {
+      const runners = createSessionTeamRunners({
+        config: this.config,
+        router: this.router,
+        registry: this.registry,
+        modelRuntime: this.modelRuntime,
+        modelRegistry: this.modelRegistry,
+        sdk: this.sdk,
+        roleOverrides: (role) => {
+          const policy = this.resolvePolicy(role, { mode: "team", phase: PHASE_BY_ROLE[role] ?? "handoff" });
+          return {
+            tier: policy.tier,
+            thinking: policy.thinking,
+            tools: [...policy.grants.directTools],
+            mcp: [...policy.grants.mcpToolPatterns],
+            network: policy.network,
+            readOnly: policy.readOnly,
+            extensions: [...policy.extensions],
+          };
+        },
+      });
+      worker ??= runners.worker;
+      arbiter ??= runners.arbiter;
+    }
+    const routingStart = this.router.getDecisions().length;
+    const startedAt = this.now().toISOString();
+    this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
+    try {
+      const result = await runTeam({
+        config: this.config,
+        tasks: options.tasks,
+        repoRoot,
+        cwd: options.cwd ?? repoRoot,
+        runId,
+        runDir: options.runDir,
+        artifactRoot: options.artifactRoot ?? this.artifactRoot,
+        worker,
+        arbiter,
+        escalate: options.escalate,
+        regenerateGeneratedFiles: options.regenerateGeneratedFiles,
+        generatedFilePatterns: options.generatedFilePatterns,
+        controller,
+        approvalGate: this.gates.hook(),
+        baseRef: options.baseRef,
+        maxConcurrency: options.maxConcurrency,
+        maxWaves: options.maxWaves,
+        worktrees: options.worktrees,
+        taskTimeoutMs: options.taskTimeoutMs,
+        autoCommit: options.autoCommit,
+        signal: options.signal,
+        now: this.now,
+      });
+      let totalTurns = 0;
+      for (const task of result.state.tasks) {
+        if (task.turns > 0) {
+          totalTurns += task.turns;
+          this.usage.record({
+            runId,
+            role: "worker",
+            turns: task.turns,
+            requests: task.turns,
+            note: `team task ${task.id} ${task.status}`,
+          });
+        }
+      }
+      this.usage.record({
+        runId,
+        role: "orchestrator",
+        turns: 0,
+        requests: 0,
+        note: `team ${result.state.status} (${totalTurns} task turns)`,
+      });
+      this.emit({ type: "usage_recorded", runId, mode: "team", message: `recorded ${totalTurns} task turn(s)` });
+      const handoffs = this.writeTeamHandoffs(result, runId);
+      const routingDecisions = this.router.getDecisions().slice(routingStart);
+      const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
+      const usagePath = path.join(result.runDir, "usage.json");
+      const usageSummary = this.usage.summary({ runId });
+      writeFileSync(usagePath, `${JSON.stringify(usageSummary, null, 2)}\n`, "utf8");
+      const metadata: OrchestratorMetadata = {
+        schemaVersion: 1,
+        runId,
+        mode: "team",
+        status: result.state.status,
+        cwd: repoRoot,
+        repoRoot,
+        startedAt,
+        endedAt: this.now().toISOString(),
+        rolePolicies: this.rolePoliciesForMode("team"),
+        gates: this.gates.history(),
+        usage: usageSummary,
+        handoffs,
+        routingDecisions,
+        artifacts: {
+          state: result.statePath,
+          events: result.eventsPath,
+          report: result.reportPath,
+          usage: usagePath,
+          ...(routingPath ? { routing: routingPath } : {}),
+          orchestrator: path.join(result.runDir, "orchestrator.json"),
+        },
+        error: result.state.error,
+      };
+      writeOrchestratorMetadata(result.runDir, metadata);
+      return result;
+    } finally {
+      this.untrackRun(runId);
+    }
+  }
+
+  private writeTeamHandoffs(result: TeamRunResult, runId: string): HandoffArtifact[] {
+    const store = new HandoffStore(result.runDir, { now: this.now });
+    const tasks = result.state.tasks;
+    const handoffs: HandoffArtifact[] = [];
+    handoffs.push(
+      store.write({
+        fromRole: "planner",
+        toRole: "worker",
+        runId,
+        phase: "plan",
+        summary: `Assigned ${tasks.length} task(s) across ${result.state.waves.length} wave(s)`,
+        artifacts: [result.statePath],
+        decisions: result.state.waves.map((wave) => `wave ${wave.index}: ${wave.taskIds.join(", ")}`),
+        data: { tasks: tasks.map((task) => ({ id: task.id, title: task.title, dependencies: task.dependencies, waveIndex: task.waveIndex })) },
+      }),
+    );
+    handoffs.push(
+      store.write({
+        fromRole: "worker",
+        toRole: "merger",
+        runId,
+        phase: "merge",
+        summary: `Prepared ${tasks.filter((task) => task.branch).length} task branch(es) for merge`,
+        artifacts: [result.statePath, result.eventsPath],
+        decisions: tasks.map((task) => `${task.id}: ${task.status}${task.merge ? ` via ${task.merge.method}` : ""}${task.branch ? ` (${task.branch})` : ""}`),
+        data: {
+          tasks: tasks.map((task) => ({
+            id: task.id,
+            status: task.status,
+            branch: task.branch,
+            worktreePath: task.worktreePath,
+            commit: task.commit,
+            merge: task.merge,
+          })),
+        },
+      }),
+    );
+    handoffs.push(
+      store.write({
+        fromRole: "merger",
+        toRole: "orchestrator",
+        runId,
+        phase: "handoff",
+        summary: `Team run finished with status ${result.state.status}`,
+        artifacts: [result.reportPath],
+        decisions: result.state.waves.map((wave) => `wave ${wave.index}: ${wave.status}`),
+        data: { waves: result.state.waves, status: result.state.status },
+      }),
+    );
+    return handoffs;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Observability helpers
+  // ---------------------------------------------------------------------------
+
+  listRuns(limit = 20, options: Omit<ListRunsOptions, "cwd" | "artifactRoot" | "limit"> = {}): RunSummary[] {
+    return listRuns({ ...options, cwd: this.cwd, artifactRoot: this.artifactRoot ?? this.config.artifacts.root, limit });
+  }
+
+  getRecentRoutingDecisions(limit = 20): RoutingDecision[] {
+    return this.router.getDecisions().slice(-Math.max(1, limit));
+  }
+
+  getRoutingLogEntries(limit = 50): ReturnType<typeof readRoutingLog> {
+    return readRoutingLog(this.routingLogPath, limit);
+  }
+
+  formatStatusLines(options: { runLimit?: number; routingLimit?: number } = {}): string[] {
+    const runs = this.listRuns(options.runLimit ?? 5);
+    const decisions = this.getRecentRoutingDecisions(options.routingLimit ?? 5);
+    const usage = this.usage.summary();
+    const active = this.listActiveRuns();
+    const lines = [
+      `pi-conductor status`,
+      `cwd: ${this.cwd}`,
+      `roles: ${Object.keys(this.config.roles).join(", ")}`,
+      `gates: required=[${this.gates.requiredKindsList().join(", ") || "none"}] autoApprove=${this.config.orchestrator.gates.autoApprove}`,
+      `active runs: ${active.length}`,
+      ...active.map((run) => `- ${run.runId} [${run.mode}] paused=${run.controller.isPaused()} cancelled=${run.controller.isCancelled()}`),
+      `usage: turns=${usage.turns} requests=${usage.requests} tokens=${usage.totalTokens}`,
+      `routing log: ${this.routingLogPath}`,
+      ...formatRoutingEntries(decisions, options.routingLimit ?? 5).map((line) => `routing: ${line}`),
+      `recent runs:`,
+      ...formatRunList(runs).map((line) => `- ${line}`),
+    ];
+    return lines;
+  }
+}
+
+export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
+  return new Orchestrator(options);
+}

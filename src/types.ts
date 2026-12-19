@@ -1,0 +1,430 @@
+/**
+ * Shared public types for pi-conductor.
+ *
+ * Keep this module free of runtime imports so unit tests can exercise the
+ * router and session factory without the Pi host packages installed.
+ */
+
+/** Thinking levels accepted by Pi, in increasing reasoning-budget order. */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+/** Ordered escalation ladder used by the adaptive router. */
+export const TIER_NAMES = ["fast", "standard", "strong"] as const;
+export type TierName = (typeof TIER_NAMES)[number];
+
+/** A role either pins a tier or asks the router to choose one. */
+export type RoleTier = TierName | "auto";
+
+export type RoleName = string;
+export type TaskKind =
+  | "planning"
+  | "implementation"
+  | "review"
+  | "goal-review"
+  | "merge"
+  | "arbiter"
+  | "refactor"
+  | "general";
+
+export interface TierConfig {
+  /** Preferred thinking level for this tier. */
+  thinking?: ThinkingLevel;
+  /** Optional ordered model hints/patterns. Exact IDs, globs, and substrings match. */
+  prefer?: string[];
+  /** Optional ordered explicit priority patterns, applied after `prefer`. */
+  priority?: string[];
+  /** Minimum context window in tokens. */
+  minContextWindow?: number;
+  /** Require a reasoning-capable model. */
+  requireReasoning?: boolean;
+  /** Required capability tags (for example `vision`, `reasoning`, `long-context`). */
+  capabilities?: string[];
+  /** Optional patterns of models to exclude from this tier. */
+  exclude?: string[];
+}
+
+export interface RoleConfig {
+  /** Tier pin or `auto` to let the router classify per task. */
+  tier?: RoleTier;
+  /** Thinking level override, or `auto` to use the tier default. */
+  thinking?: ThinkingLevel | "auto";
+  /** Direct tool allowlist. `*` expands to available non-recursive tools. */
+  tools?: string[];
+  /** MCP server grants: server names, exact `mcp__server__tool` names, or globs. */
+  mcp?: string[];
+  /** Whether network-capable direct tools and network access are granted. */
+  network?: boolean;
+  /** Force read-only behavior. Defaults to true for planner/reviewer roles. */
+  readOnly?: boolean;
+  /** Selected extension paths or builtin names to load for the role. */
+  extensions?: string[];
+}
+
+export interface BudgetsConfig {
+  maxIterations: number;
+  maxWaves: number;
+  maxTurnsPerTask: number;
+  maxAttemptsPerTask: number;
+}
+
+export interface ReviewConfig {
+  maxReworks: number;
+  requireIndependentReview: boolean;
+}
+
+export interface TeamConfig {
+  maxConcurrency: number;
+  worktrees: boolean;
+  worktreeRoot: string;
+  mergeStrategy: "auto" | "ff" | "merge" | "arbiter";
+}
+
+export interface RoutingConfig {
+  stickyPerSession: boolean;
+  escalateOnFailure: boolean;
+  escalateOnReviewReject: boolean;
+  maxEscalations: number;
+  contextRotationThresholdPercent: number;
+  recordDecisions: boolean;
+  routingLogPath?: string;
+  /** Global explicit priority patterns applied after per-tier priority. */
+  priority: string[];
+}
+
+export interface ArtifactsConfig {
+  root: string;
+  persistSessions: boolean;
+}
+
+export interface GatesConfig {
+  beforeExecution: boolean;
+  beforeMerge: boolean;
+  requiredKinds: string[];
+  autoApprove: boolean;
+}
+
+export interface OrchestratorConfig {
+  gates: GatesConfig;
+  /** Per-role overrides applied to every orchestration mode/phase. */
+  roleOverrides: Record<string, Partial<RoleConfig>>;
+  /** mode -> role -> override (for example goal/team/direct). */
+  modeOverrides: Record<string, Record<string, Partial<RoleConfig>>>;
+  /** phase -> role -> override (for example plan/execute/review/merge). */
+  phaseOverrides: Record<string, Record<string, Partial<RoleConfig>>>;
+}
+
+export interface ConductorConfig {
+  tiers: Record<TierName, TierConfig>;
+  roles: Record<string, RoleConfig>;
+  budgets: BudgetsConfig;
+  review: ReviewConfig;
+  team: TeamConfig;
+  routing: RoutingConfig;
+  artifacts: ArtifactsConfig;
+  orchestrator: OrchestratorConfig;
+}
+
+export interface ConfigSources {
+  defaults: string;
+  user?: string;
+  project?: string;
+}
+
+export interface LoadedConfig {
+  config: ConductorConfig;
+  sources: ConfigSources;
+  userConfigPath: string;
+  projectConfigPath: string;
+}
+
+/** Structural description of a model in Pi's live catalog. */
+export interface ModelDescriptor {
+  provider: string;
+  id: string;
+  name?: string;
+  api?: string;
+  reasoning?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
+  input?: string[];
+  thinkingLevelMap?: Record<string, string | null>;
+  /** Optional convenience fields used by fake registries and some providers. */
+  thinkingLevels?: string[];
+  supportedThinkingLevels?: string[];
+  capabilities?: string[];
+  tags?: string[];
+  available?: boolean;
+  healthy?: boolean;
+  disabled?: boolean;
+  status?: string;
+  health?: string | number;
+  supportsTools?: boolean;
+  tools?: boolean;
+  [key: string]: unknown;
+}
+
+export type MaybePromise<T> = T | Promise<T>;
+
+/** Structural adapter over `ctx.modelRegistry`, `ctx.modelRegistry.runtime`, or a fake. */
+export interface ModelRegistryLike {
+  getAvailable?(): MaybePromise<ModelDescriptor[]>;
+  getAll?(): MaybePromise<ModelDescriptor[]>;
+  getModels?(): MaybePromise<ModelDescriptor[]>;
+  getAllModels?(): MaybePromise<ModelDescriptor[]>;
+  listModels?(): MaybePromise<ModelDescriptor[]>;
+  find?(provider: string, id: string): ModelDescriptor | undefined;
+  getModel?(provider: string, id: string): ModelDescriptor | undefined;
+  refresh?(): MaybePromise<unknown>;
+}
+
+export interface TierDecision {
+  tier: TierName;
+  baseTier: TierName;
+  escalated: boolean;
+  escalationSteps: number;
+  score: number;
+  signals: string[];
+  reasons: string[];
+}
+
+export interface ThinkingResolution {
+  desired: ThinkingLevel;
+  effective: ThinkingLevel;
+  supported: string[];
+  clamped: boolean;
+  /** True when the model is not known to support any non-off level. */
+  reasoningCapable: boolean;
+}
+
+export interface RoutingDecision {
+  id: string;
+  timestamp: string;
+  sessionId?: string;
+  role?: string;
+  taskKind?: string;
+  tier: TierName;
+  baseTier?: TierName;
+  model: {
+    provider: string;
+    id: string;
+    ref: string;
+    contextWindow?: number;
+    reasoning?: boolean;
+  };
+  thinkingLevel: ThinkingLevel;
+  desiredThinkingLevel: ThinkingLevel;
+  thinkingClamped: boolean;
+  supportedThinkingLevels: string[];
+  sticky: boolean;
+  escalated: boolean;
+  rotated: boolean;
+  escalationSteps: number;
+  reasons: string[];
+  signals: string[];
+  contextUsagePercent?: number;
+}
+
+export interface RouterSessionState {
+  sessionId: string;
+  role?: string;
+  tier: TierName;
+  model: ModelDescriptor;
+  modelRef: string;
+  thinkingLevel: ThinkingLevel;
+  desiredThinkingLevel: ThinkingLevel;
+  escalations: number;
+  failures: number;
+  rotations: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoutingOutcome {
+  sessionId?: string;
+  modelRef?: string;
+  provider?: string;
+  id?: string;
+  success?: boolean;
+  failure?: boolean;
+  reviewPass?: boolean;
+  reviewFail?: boolean;
+  thinkingLevel?: string;
+  error?: string;
+  taskId?: string;
+}
+
+export interface ModelReliabilityStats {
+  successes: number;
+  failures: number;
+  reviewPasses: number;
+  reviewFailures: number;
+  lastOutcome?: string;
+  lastUpdatedAt?: string;
+}
+
+export interface TaskRoutingInput {
+  taskKind?: TaskKind;
+  role?: RoleName;
+  sessionId?: string;
+  title?: string;
+  description?: string;
+  keywords?: string[];
+  estimatedSize?: "small" | "medium" | "large";
+  risk?: "low" | "medium" | "high";
+  dependencies?: number | string[];
+  retryAttempt?: number;
+  previousFailure?: boolean;
+  failureCount?: number;
+  reviewerRejected?: boolean;
+  reviewRejectCount?: number;
+  suggestedTier?: TierName;
+  contextUsagePercent?: number;
+  contextThresholdPercent?: number;
+  forceEscalation?: boolean;
+  forceRotation?: boolean;
+  rotationReason?: "failure" | "context_threshold" | "explicit";
+  allowUnavailable?: boolean;
+  registry?: ModelRegistryLike;
+}
+
+export interface RoleGrants {
+  requestedTools: string[];
+  tools: string[];
+  directTools: string[];
+  mcpServers: string[];
+  mcpToolPatterns: string[];
+  network: boolean;
+  extensions: string[];
+  readOnly: boolean;
+  recursiveToolsExcluded: string[];
+}
+
+export interface EffectiveCapabilities extends RoleGrants {
+  role: string;
+  model?: { provider: string; id: string; ref: string };
+  thinkingLevel?: string;
+  runtimeSource: string;
+  sessionPersistence: "memory" | "persisted";
+  cwd: string;
+  systemPromptSource: "generated" | "provided";
+}
+
+/** Minimal structural session surface used by workers. */
+export interface WorkerSessionLike {
+  dispose?(): unknown;
+  bindExtensions?(options?: unknown): Promise<unknown> | unknown;
+  setActiveTools?(names: string[]): void;
+  getActiveToolNames?(): string[];
+  subscribe?(listener: (event: unknown) => void): () => void;
+  prompt?(...args: unknown[]): unknown;
+  sessionId?: string;
+  sessionFile?: string;
+}
+
+export interface ResourceLoaderLike {
+  getExtensions?(): unknown;
+  getSkills?(): unknown;
+  getPrompts?(): unknown;
+  getThemes?(): unknown;
+  getAgentsFiles?(): unknown;
+  getSystemPrompt?(): unknown;
+  getAppendSystemPrompt?(): unknown;
+  extendResources?(paths: unknown): void;
+  reload?(): Promise<void> | void;
+}
+
+/** Structural view of the Pi SDK used by the isolated session factory. */
+export interface PiSdkLike {
+  createAgentSession?(options: Record<string, unknown>): Promise<{
+    session: WorkerSessionLike;
+    modelFallbackMessage?: string;
+    extensionsResult?: unknown;
+  }>;
+  ModelRuntime?: { create?(options?: Record<string, unknown>): Promise<unknown> };
+  AuthStorage?: { create?(path?: string): unknown };
+  ModelRegistry?: { create?(authStorage: unknown, modelsPath?: string): unknown };
+  SessionManager?: {
+    inMemory?(cwd?: string): unknown;
+    create?(cwd: string, sessionDir?: string): unknown;
+  };
+  SettingsManager?: {
+    inMemory?(overrides?: Record<string, unknown>): unknown;
+    create?(cwd?: string, agentDir?: string): unknown;
+  };
+  DefaultResourceLoader?: new (options: Record<string, unknown>) => ResourceLoaderLike;
+  getAgentDir?(): string;
+  createExtensionRuntime?(): unknown;
+  createMcpExtension?(options?: Record<string, unknown>): unknown;
+  createCodemodeExtension?(options?: Record<string, unknown>): unknown;
+  createToolSearchExtension?(): unknown;
+}
+
+export interface WorkerSessionOptions {
+  config: ConductorConfig;
+  role: RoleName;
+  cwd: string;
+  taskId?: string;
+  runId?: string;
+  artifactDir?: string;
+  agentDir?: string;
+  model?: ModelDescriptor | unknown;
+  modelProvider?: string;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel | string;
+  modelRuntime?: unknown;
+  modelRegistry?: unknown;
+  authStorage?: unknown;
+  settingsManager?: unknown;
+  resourceLoader?: unknown;
+  sessionManager?: unknown;
+  sessionPersistence?: "memory" | "persisted";
+  sessionDir?: string;
+  systemPrompt?: string;
+  /** Mode-specific capability overrides merged over the role config. */
+  capabilityOverrides?: Partial<RoleConfig>;
+  /** Additional direct tools treated as explicitly granted by the caller. */
+  explicitTools?: string[];
+  availableTools?: string[];
+  /** Inject a fake SDK in tests. */
+  sdk?: PiSdkLike;
+  /** Hook used by tests to observe normalized capabilities. */
+  onCapabilities?: (capabilities: EffectiveCapabilities) => void;
+}
+
+export interface VirtualModelRequestLike {
+  reason?: string;
+  thinkingLevel?: string;
+  previous?: { provider?: string; id?: string; thinkingLevel?: string } | null;
+  failed?: {
+    provider?: string;
+    id?: string;
+    thinkingLevel?: string;
+    message?: { errorMessage?: string; stopReason?: string };
+  } | null;
+  state?: unknown;
+  messages?: unknown[];
+  signal?: unknown;
+}
+
+export interface VirtualModelContextLike {
+  modelRegistry?: ModelRegistryLike;
+}
+
+export interface VirtualRouterState {
+  tier: TierName;
+  modelRef: string;
+  thinkingLevel: ThinkingLevel;
+  escalations: number;
+  role?: string;
+}
+
+export interface CreatedWorkerSession {
+  session: WorkerSessionLike;
+  capabilities: EffectiveCapabilities;
+  capabilitiesPath?: string;
+  modelFallbackMessage?: string;
+  diagnostics: string[];
+  runtimeSource: string;
+  dispose(): Promise<void>;
+}

@@ -1,0 +1,620 @@
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  type ArtifactsConfig,
+  type BudgetsConfig,
+  type ConductorConfig,
+  type ConfigSources,
+  type GatesConfig,
+  type LoadedConfig,
+  type OrchestratorConfig,
+  type ReviewConfig,
+  type RoleConfig,
+  type RoutingConfig,
+  type TeamConfig,
+  type TierConfig,
+  type TierName,
+  TIER_NAMES,
+  THINKING_LEVELS,
+  type ThinkingLevel,
+} from "./types.ts";
+
+export type EnvRecord = Record<string, string | undefined>;
+
+export interface LoadConfigOptions {
+  cwd?: string;
+  homeDir?: string;
+  agentDir?: string;
+  env?: EnvRecord;
+  userConfigPath?: string;
+  projectConfigPath?: string;
+  /** When false, project-local config is not read. Defaults to reading it. */
+  projectTrusted?: boolean;
+}
+
+export class ConfigValidationError extends Error {
+  readonly issues: readonly string[];
+
+  constructor(issues: readonly string[]) {
+    super(`Invalid pi-conductor config:\n- ${issues.join("\n- ")}`);
+    this.name = "ConfigValidationError";
+    this.issues = [...issues];
+  }
+}
+
+const TIER_CONFIG_KEYS = [
+  "thinking",
+  "prefer",
+  "priority",
+  "minContextWindow",
+  "requireReasoning",
+  "capabilities",
+  "exclude",
+] as const;
+const ROLE_CONFIG_KEYS = ["tier", "thinking", "tools", "mcp", "network", "readOnly", "extensions"] as const;
+const BUDGET_KEYS = ["maxIterations", "maxWaves", "maxTurnsPerTask", "maxAttemptsPerTask"] as const;
+const REVIEW_KEYS = ["maxReworks", "requireIndependentReview"] as const;
+const TEAM_KEYS = ["maxConcurrency", "worktrees", "worktreeRoot", "mergeStrategy"] as const;
+const ROUTING_KEYS = [
+  "stickyPerSession",
+  "escalateOnFailure",
+  "escalateOnReviewReject",
+  "maxEscalations",
+  "contextRotationThresholdPercent",
+  "recordDecisions",
+  "routingLogPath",
+  "priority",
+] as const;
+const ARTIFACT_KEYS = ["root", "persistSessions"] as const;
+const ORCHESTRATOR_KEYS = ["gates", "roleOverrides", "modeOverrides", "phaseOverrides"] as const;
+const GATE_KEYS = ["beforeExecution", "beforeMerge", "requiredKinds", "autoApprove"] as const;
+
+const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
+const WRITER_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+
+export const DEFAULT_ROLE_NAMES = [
+  "planner",
+  "worker",
+  "reviewer",
+  "merger",
+  "goal-reviewer",
+  "refactor",
+  "arbiter",
+] as const;
+
+/** Roles that are safe-by-default and cannot mutate the workspace. */
+export const READ_ONLY_ROLES = ["planner", "reviewer", "goal-reviewer"] as const;
+
+export const DEFAULT_TIER_CONFIGS: Record<TierName, TierConfig> = {
+  fast: {
+    thinking: "max",
+    prefer: [],
+  },
+  standard: {
+    thinking: "max",
+    prefer: [],
+  },
+  strong: {
+    thinking: "medium",
+    prefer: [],
+  },
+};
+
+export const DEFAULT_ROLE_CONFIGS: Record<string, RoleConfig> = {
+  planner: {
+    tier: "strong",
+    tools: [...READ_ONLY_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: true,
+  },
+  worker: {
+    tier: "auto",
+    tools: [...WRITER_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: false,
+  },
+  reviewer: {
+    tier: "strong",
+    tools: [...READ_ONLY_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: true,
+  },
+  merger: {
+    tier: "strong",
+    tools: [...WRITER_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: false,
+  },
+  "goal-reviewer": {
+    tier: "strong",
+    tools: [...READ_ONLY_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: true,
+  },
+  refactor: {
+    tier: "standard",
+    tools: [...WRITER_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: false,
+  },
+  arbiter: {
+    tier: "strong",
+    tools: [...WRITER_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: false,
+  },
+};
+
+export const DEFAULT_BUDGETS: BudgetsConfig = {
+  maxIterations: 12,
+  maxWaves: 8,
+  maxTurnsPerTask: 40,
+  maxAttemptsPerTask: 3,
+};
+
+export const DEFAULT_REVIEW: ReviewConfig = {
+  maxReworks: 3,
+  requireIndependentReview: true,
+};
+
+export const DEFAULT_TEAM: TeamConfig = {
+  maxConcurrency: 4,
+  worktrees: true,
+  worktreeRoot: "tmp/pi-conductor/worktrees",
+  mergeStrategy: "auto",
+};
+
+export const DEFAULT_ROUTING: RoutingConfig = {
+  stickyPerSession: true,
+  escalateOnFailure: true,
+  escalateOnReviewReject: true,
+  maxEscalations: 2,
+  contextRotationThresholdPercent: 85,
+  recordDecisions: true,
+  priority: [],
+};
+
+export const DEFAULT_ARTIFACTS: ArtifactsConfig = {
+  root: "tmp/pi-conductor",
+  persistSessions: false,
+};
+
+export const DEFAULT_GATES: GatesConfig = {
+  beforeExecution: false,
+  beforeMerge: false,
+  requiredKinds: [],
+  autoApprove: false,
+};
+
+export const DEFAULT_ORCHESTRATOR: OrchestratorConfig = {
+  gates: { ...DEFAULT_GATES, requiredKinds: [] },
+  roleOverrides: {},
+  modeOverrides: {},
+  phaseOverrides: {},
+};
+
+export const DEFAULT_CONFIG: ConductorConfig = {
+  tiers: cloneValue(DEFAULT_TIER_CONFIGS),
+  roles: cloneValue(DEFAULT_ROLE_CONFIGS),
+  budgets: { ...DEFAULT_BUDGETS },
+  review: { ...DEFAULT_REVIEW },
+  team: { ...DEFAULT_TEAM },
+  routing: { ...DEFAULT_ROUTING },
+  artifacts: { ...DEFAULT_ARTIFACTS },
+  orchestrator: cloneValue(DEFAULT_ORCHESTRATOR),
+};
+
+export function defaultConfig(): ConductorConfig {
+  return cloneValue(DEFAULT_CONFIG);
+}
+
+function cloneValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim().length > 0);
+}
+
+function checkKnownKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+  pathPrefix: string,
+  issues: string[],
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) {
+      issues.push(`${pathPrefix}: unknown key "${key}" (expected one of ${allowed.join(", ")})`);
+    }
+  }
+}
+
+function checkLevel(value: unknown, pathPrefix: string, issues: string[], allowAuto = false): void {
+  const allowed = allowAuto ? [...THINKING_LEVELS, "auto"] : [...THINKING_LEVELS];
+  if (typeof value !== "string" || !allowed.includes(value)) {
+    issues.push(`${pathPrefix}: expected one of ${allowed.join(", ")}; got ${JSON.stringify(value)}`);
+  }
+}
+
+function checkPositiveInteger(value: unknown, pathPrefix: string, issues: string[], allowZero = false): void {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < (allowZero ? 0 : 1)) {
+    issues.push(`${pathPrefix}: expected ${allowZero ? "a non-negative" : "a positive"} integer; got ${JSON.stringify(value)}`);
+  }
+}
+
+function checkBoolean(value: unknown, pathPrefix: string, issues: string[]): void {
+  if (typeof value !== "boolean") {
+    issues.push(`${pathPrefix}: expected a boolean; got ${JSON.stringify(value)}`);
+  }
+}
+
+function checkStringArray(value: unknown, pathPrefix: string, issues: string[]): void {
+  if (!isStringArray(value)) {
+    issues.push(`${pathPrefix}: expected an array of non-empty strings`);
+  }
+}
+
+function checkTierConfig(value: unknown, pathPrefix: string, issues: string[]): void {
+  if (!isPlainObject(value)) {
+    issues.push(`${pathPrefix}: expected an object`);
+    return;
+  }
+  checkKnownKeys(value, TIER_CONFIG_KEYS, pathPrefix, issues);
+  if ("thinking" in value) checkLevel(value.thinking, `${pathPrefix}.thinking`, issues);
+  if ("prefer" in value) checkStringArray(value.prefer, `${pathPrefix}.prefer`, issues);
+  if ("priority" in value) checkStringArray(value.priority, `${pathPrefix}.priority`, issues);
+  if ("minContextWindow" in value) {
+    checkPositiveInteger(value.minContextWindow, `${pathPrefix}.minContextWindow`, issues, true);
+  }
+  if ("requireReasoning" in value) checkBoolean(value.requireReasoning, `${pathPrefix}.requireReasoning`, issues);
+  if ("capabilities" in value) checkStringArray(value.capabilities, `${pathPrefix}.capabilities`, issues);
+  if ("exclude" in value) checkStringArray(value.exclude, `${pathPrefix}.exclude`, issues);
+}
+
+function checkRoleConfig(value: unknown, pathPrefix: string, issues: string[]): void {
+  if (!isPlainObject(value)) {
+    issues.push(`${pathPrefix}: expected an object`);
+    return;
+  }
+  checkKnownKeys(value, ROLE_CONFIG_KEYS, pathPrefix, issues);
+  if ("tier" in value && ![...TIER_NAMES, "auto"].includes(value.tier as string)) {
+    issues.push(`${pathPrefix}.tier: expected one of ${[...TIER_NAMES, "auto"].join(", ")}; got ${JSON.stringify(value.tier)}`);
+  }
+  if ("thinking" in value) checkLevel(value.thinking, `${pathPrefix}.thinking`, issues, true);
+  if ("tools" in value) checkStringArray(value.tools, `${pathPrefix}.tools`, issues);
+  if ("mcp" in value) checkStringArray(value.mcp, `${pathPrefix}.mcp`, issues);
+  if ("network" in value) checkBoolean(value.network, `${pathPrefix}.network`, issues);
+  if ("readOnly" in value) checkBoolean(value.readOnly, `${pathPrefix}.readOnly`, issues);
+  if ("extensions" in value) checkStringArray(value.extensions, `${pathPrefix}.extensions`, issues);
+}
+
+/**
+ * Validate a raw config object. `partial` permits missing top-level sections
+ * while still rejecting typos, wrong types, and out-of-range values.
+ */
+export function validateConfigObject(
+  value: unknown,
+  options: { source?: string; partial?: boolean } = {},
+): Record<string, unknown> {
+  const issues: string[] = [];
+  if (!isPlainObject(value)) {
+    throw new ConfigValidationError([`${options.source ?? "config"}: expected a JSON object`]);
+  }
+
+  const allowedTop = ["tiers", "roles", "budgets", "review", "team", "routing", "artifacts", "orchestrator"];
+  checkKnownKeys(value, allowedTop, options.source ?? "config", issues);
+
+  if ("tiers" in value) {
+    if (!isPlainObject(value.tiers)) {
+      issues.push("tiers: expected an object");
+    } else {
+      checkKnownKeys(value.tiers, TIER_NAMES, "tiers", issues);
+      for (const tier of TIER_NAMES) {
+        if (tier in value.tiers) checkTierConfig(value.tiers[tier], `tiers.${tier}`, issues);
+      }
+    }
+  }
+
+  if ("roles" in value) {
+    if (!isPlainObject(value.roles)) {
+      issues.push("roles: expected an object");
+    } else {
+      for (const [role, roleValue] of Object.entries(value.roles)) {
+        if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(role)) {
+          issues.push(`roles: invalid role name "${role}"`);
+          continue;
+        }
+        checkRoleConfig(roleValue, `roles.${role}`, issues);
+      }
+    }
+  }
+
+  if ("budgets" in value) {
+    if (!isPlainObject(value.budgets)) {
+      issues.push("budgets: expected an object");
+    } else {
+      checkKnownKeys(value.budgets, BUDGET_KEYS, "budgets", issues);
+      for (const key of BUDGET_KEYS) {
+        if (key in value.budgets) checkPositiveInteger(value.budgets[key], `budgets.${key}`, issues);
+      }
+    }
+  }
+
+  if ("review" in value) {
+    if (!isPlainObject(value.review)) {
+      issues.push("review: expected an object");
+    } else {
+      checkKnownKeys(value.review, REVIEW_KEYS, "review", issues);
+      if ("maxReworks" in value.review) {
+        checkPositiveInteger(value.review.maxReworks, "review.maxReworks", issues, true);
+      }
+      if ("requireIndependentReview" in value.review) {
+        checkBoolean(value.review.requireIndependentReview, "review.requireIndependentReview", issues);
+      }
+    }
+  }
+
+  if ("team" in value) {
+    if (!isPlainObject(value.team)) {
+      issues.push("team: expected an object");
+    } else {
+      checkKnownKeys(value.team, TEAM_KEYS, "team", issues);
+      if ("maxConcurrency" in value.team) {
+        checkPositiveInteger(value.team.maxConcurrency, "team.maxConcurrency", issues);
+      }
+      if ("worktrees" in value.team) checkBoolean(value.team.worktrees, "team.worktrees", issues);
+      if ("worktreeRoot" in value.team) {
+        if (typeof value.team.worktreeRoot !== "string" || value.team.worktreeRoot.trim() === "") {
+          issues.push("team.worktreeRoot: expected a non-empty string");
+        }
+      }
+      if ("mergeStrategy" in value.team && !["auto", "ff", "merge", "arbiter"].includes(value.team.mergeStrategy as string)) {
+        issues.push(`team.mergeStrategy: expected one of auto, ff, merge, arbiter; got ${JSON.stringify(value.team.mergeStrategy)}`);
+      }
+    }
+  }
+
+  if ("routing" in value) {
+    if (!isPlainObject(value.routing)) {
+      issues.push("routing: expected an object");
+    } else {
+      checkKnownKeys(value.routing, ROUTING_KEYS, "routing", issues);
+      for (const key of ["stickyPerSession", "escalateOnFailure", "escalateOnReviewReject", "recordDecisions"] as const) {
+        if (key in value.routing) checkBoolean(value.routing[key], `routing.${key}`, issues);
+      }
+      if ("maxEscalations" in value.routing) {
+        checkPositiveInteger(value.routing.maxEscalations, "routing.maxEscalations", issues, true);
+      }
+      if ("contextRotationThresholdPercent" in value.routing) {
+        const percent = value.routing.contextRotationThresholdPercent;
+        if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 1 || percent > 100) {
+          issues.push(`routing.contextRotationThresholdPercent: expected a number from 1 to 100; got ${JSON.stringify(percent)}`);
+        }
+      }
+      if ("routingLogPath" in value.routing) {
+        if (typeof value.routing.routingLogPath !== "string" || value.routing.routingLogPath.trim() === "") {
+          issues.push("routing.routingLogPath: expected a non-empty string");
+        }
+      }
+      if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
+    }
+  }
+
+  if ("orchestrator" in value) {
+    if (!isPlainObject(value.orchestrator)) {
+      issues.push("orchestrator: expected an object");
+    } else {
+      checkKnownKeys(value.orchestrator, ORCHESTRATOR_KEYS, "orchestrator", issues);
+      if ("gates" in value.orchestrator) {
+        const gates = value.orchestrator.gates;
+        if (!isPlainObject(gates)) {
+          issues.push("orchestrator.gates: expected an object");
+        } else {
+          checkKnownKeys(gates, GATE_KEYS, "orchestrator.gates", issues);
+          for (const key of ["beforeExecution", "beforeMerge", "autoApprove"] as const) {
+            if (key in gates) checkBoolean(gates[key], `orchestrator.gates.${key}`, issues);
+          }
+          if ("requiredKinds" in gates) {
+            checkStringArray(gates.requiredKinds, "orchestrator.gates.requiredKinds", issues);
+          }
+        }
+      }
+      if ("roleOverrides" in value.orchestrator) {
+        const overrides = value.orchestrator.roleOverrides;
+        if (!isPlainObject(overrides)) {
+          issues.push("orchestrator.roleOverrides: expected an object");
+        } else {
+          for (const [role, override] of Object.entries(overrides)) {
+            if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(role)) {
+              issues.push(`orchestrator.roleOverrides: invalid role name "${role}"`);
+              continue;
+            }
+            checkRoleConfig(override, `orchestrator.roleOverrides.${role}`, issues);
+          }
+        }
+      }
+      for (const section of ["modeOverrides", "phaseOverrides"] as const) {
+        if (!(section in value.orchestrator)) continue;
+        const sectionValue = value.orchestrator[section];
+        if (!isPlainObject(sectionValue)) {
+          issues.push(`orchestrator.${section}: expected an object`);
+          continue;
+        }
+        for (const [modeOrPhase, roleMap] of Object.entries(sectionValue)) {
+          if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(modeOrPhase)) {
+            issues.push(`orchestrator.${section}: invalid key "${modeOrPhase}"`);
+            continue;
+          }
+          if (!isPlainObject(roleMap)) {
+            issues.push(`orchestrator.${section}.${modeOrPhase}: expected an object of role overrides`);
+            continue;
+          }
+          for (const [role, override] of Object.entries(roleMap)) {
+            if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(role)) {
+              issues.push(`orchestrator.${section}.${modeOrPhase}: invalid role name "${role}"`);
+              continue;
+            }
+            checkRoleConfig(override, `orchestrator.${section}.${modeOrPhase}.${role}`, issues);
+          }
+        }
+      }
+    }
+  }
+
+  if ("artifacts" in value) {
+    if (!isPlainObject(value.artifacts)) {
+      issues.push("artifacts: expected an object");
+    } else {
+      checkKnownKeys(value.artifacts, ARTIFACT_KEYS, "artifacts", issues);
+      if ("root" in value.artifacts) {
+        if (typeof value.artifacts.root !== "string" || value.artifacts.root.trim() === "") {
+          issues.push("artifacts.root: expected a non-empty string");
+        }
+      }
+      if ("persistSessions" in value.artifacts) {
+        checkBoolean(value.artifacts.persistSessions, "artifacts.persistSessions", issues);
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    throw new ConfigValidationError(issues);
+  }
+  return value;
+}
+
+function mergeConfig(base: unknown, override: unknown): unknown {
+  if (override === undefined) return cloneValue(base);
+  if (!isPlainObject(base) || !isPlainObject(override)) {
+    return cloneValue(override);
+  }
+  const result: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) continue;
+    const baseValue = result[key];
+    result[key] = isPlainObject(baseValue) && isPlainObject(value) ? mergeConfig(baseValue, value) : cloneValue(value);
+  }
+  return result;
+}
+
+function readConfigFile(filePath: string, issues: string[]): unknown | undefined {
+  if (!existsSync(filePath)) {
+    return undefined;
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (error) {
+    issues.push(`${filePath}: could not read file: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    issues.push(`${filePath}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+function resolveAgentDir(options: LoadConfigOptions): string {
+  if (options.agentDir) return options.agentDir;
+  const env = options.env ?? process.env;
+  if (env.PI_CODING_AGENT_DIR) return env.PI_CODING_AGENT_DIR;
+  return path.join(options.homeDir ?? os.homedir(), ".pi", "agent");
+}
+
+export function resolveUserConfigPath(options: LoadConfigOptions = {}): string {
+  if (options.userConfigPath) return options.userConfigPath;
+  return path.join(resolveAgentDir(options), "pi-conductor.json");
+}
+
+export function resolveProjectConfigPath(options: LoadConfigOptions = {}): string {
+  if (options.projectConfigPath) return options.projectConfigPath;
+  const env = options.env ?? process.env;
+  const configDir = env.PI_CONFIG_DIR_NAME || ".pi";
+  return path.join(options.cwd ?? process.cwd(), configDir, "pi-conductor.json");
+}
+
+/**
+ * Load project -> user -> built-in defaults. Project config wins over user
+ * config; both are validated before merging so error messages point at the
+ * file that caused the problem.
+ */
+export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
+  const userConfigPath = resolveUserConfigPath(options);
+  const projectTrusted = options.projectTrusted !== false;
+  const projectConfigPath = resolveProjectConfigPath(options);
+  const issues: string[] = [];
+
+  const rawUser = readConfigFile(userConfigPath, issues);
+  if (rawUser !== undefined) validateConfigObject(rawUser, { source: userConfigPath, partial: true });
+
+  const rawProject = projectTrusted ? readConfigFile(projectConfigPath, issues) : undefined;
+  if (rawProject !== undefined) validateConfigObject(rawProject, { source: projectConfigPath, partial: true });
+
+  if (issues.length > 0) {
+    throw new ConfigValidationError(issues);
+  }
+
+  let merged: unknown = mergeConfig(DEFAULT_CONFIG, rawUser);
+  merged = mergeConfig(merged, rawProject);
+  const config = validateConfigObject(merged, { source: "merged config" }) as unknown as ConductorConfig;
+
+  const sources: ConfigSources = {
+    defaults: "built-in defaults",
+    user: rawUser === undefined ? "not found" : userConfigPath,
+    project: !projectTrusted ? "skipped (untrusted project)" : rawProject === undefined ? "not found" : projectConfigPath,
+  };
+
+  return { config, sources, userConfigPath, projectConfigPath };
+}
+
+/** Validate a fully merged config object. Exported for tests and tools. */
+export function validateConfig(value: unknown): ConductorConfig {
+  return validateConfigObject(value, { source: "config" }) as unknown as ConductorConfig;
+}
+
+/** Return the role config or a safe read-only fallback for unknown roles. */
+export function resolveRoleConfig(config: ConductorConfig, role: string): RoleConfig {
+  const configured = config.roles[role];
+  if (configured) return configured;
+  return {
+    tier: "auto",
+    tools: [...READ_ONLY_TOOLS],
+    mcp: [],
+    network: false,
+    readOnly: true,
+  };
+}
+
+/** Read-only tool set shared by planner/reviewer defaults. */
+export function readOnlyToolNames(): string[] {
+  return [...READ_ONLY_TOOLS];
+}
+
+/** Resolve a requested thinking level for a tier, before model clamping. */
+export function tierThinkingDefault(config: ConductorConfig, tier: TierName): ThinkingLevel {
+  const configured = config.tiers[tier]?.thinking;
+  if (configured) return configured;
+  if (tier === "strong") return "medium";
+  return "max";
+}
+
+/** Resolve a role's requested thinking level, if it pins one. */
+export function roleThinkingOverride(config: ConductorConfig, role: string): ThinkingLevel | "auto" | undefined {
+  const roleConfig = resolveRoleConfig(config, role);
+  return roleConfig.thinking;
+}

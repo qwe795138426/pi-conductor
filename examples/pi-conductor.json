@@ -1,0 +1,177 @@
+{
+  "tiers": {
+    "fast": {
+      "thinking": "max",
+      "prefer": [
+        "gpt-6-luna",
+        "glm-5.3-flash",
+        "deepseek-v4.1-flash"
+      ],
+      "minContextWindow": 128000
+    },
+    "standard": {
+      "thinking": "max",
+      "prefer": [
+        "gpt-6.2-sol",
+        "glm-5.4",
+        "gpt-6-luna"
+      ]
+    },
+    "strong": {
+      "thinking": "medium",
+      "prefer": [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "glm-5.4"
+      ],
+      "requireReasoning": true
+    }
+  },
+  "roles": {
+    "planner": {
+      "tier": "strong",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": false,
+      "readOnly": true
+    },
+    "worker": {
+      "tier": "auto",
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": true,
+      "readOnly": false
+    },
+    "reviewer": {
+      "tier": "strong",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": true,
+      "readOnly": true
+    },
+    "merger": {
+      "tier": "strong",
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": false
+    },
+    "goal-reviewer": {
+      "tier": "strong",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": false,
+      "readOnly": true
+    },
+    "refactor": {
+      "tier": "standard",
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": false
+    },
+    "arbiter": {
+      "tier": "strong",
+      "tools": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "mcp": [],
+      "network": false
+    }
+  },
+  "budgets": {
+    "maxIterations": 12,
+    "maxWaves": 8,
+    "maxTurnsPerTask": 40,
+    "maxAttemptsPerTask": 3
+  },
+  "review": {
+    "maxReworks": 3,
+    "requireIndependentReview": true
+  },
+  "team": {
+    "maxConcurrency": 4,
+    "worktrees": true,
+    "worktreeRoot": "tmp/pi-conductor/worktrees",
+    "mergeStrategy": "auto"
+  },
+  "routing": {
+    "stickyPerSession": true,
+    "escalateOnFailure": true,
+    "escalateOnReviewReject": true,
+    "maxEscalations": 2,
+    "contextRotationThresholdPercent": 85,
+    "recordDecisions": true,
+    "priority": []
+  },
+  "artifacts": {
+    "root": "tmp/pi-conductor",
+    "persistSessions": false
+  },
+  "orchestrator": {
+    "gates": {
+      "beforeExecution": false,
+      "beforeMerge": false,
+      "requiredKinds": [],
+      "autoApprove": false
+    },
+    "roleOverrides": {},
+    "modeOverrides": {
+      "team": {
+        "worker": {
+          "network": true
+        }
+      }
+    },
+    "phaseOverrides": {
+      "review": {
+        "reviewer": {
+          "network": true
+        }
+      }
+    }
+  }
+}

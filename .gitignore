@@ -1,0 +1,5 @@
+node_modules/
+tmp/
+.pi/pi-conductor/
+*.log
+.DS_Store

@@ -1,0 +1,761 @@
+import path from "node:path";
+
+import { resolveCapabilityGrants } from "../session.ts";
+import type { RoleGrants } from "../types.ts";
+import { mergeTaskBranches } from "./merge.ts";
+import { SteeringMailbox } from "./steering.ts";
+import { TeamStore, createTeamRunId } from "./store.ts";
+import {
+  TEAM_STATE_SCHEMA_VERSION,
+  DEFAULT_TEAM_TASK_TIMEOUT_MS,
+  type TeamEvent,
+  type TeamRunOptions,
+  type TeamRunResult,
+  type TeamState,
+  type TeamTask,
+  type TeamTaskState,
+  type TeamWaveState,
+  type TeamWorkerRequest,
+  type TeamWorkerResult,
+} from "./types.ts";
+import { mapWithConcurrency, normalizeTeamTasks, planTeamWaves } from "./waves.ts";
+import {
+  WorktreeManager,
+  commitWorktreeChanges,
+  gitStdout,
+  runGit,
+  type WorktreeInfo,
+} from "./worktree.ts";
+
+class TeamTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TeamTimeoutError";
+  }
+}
+
+class TeamEngineError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TeamEngineError";
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new TeamTimeoutError(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function tryResolveHead(repoRoot: string, ref = "HEAD"): string | undefined {
+  const result = runGit(["rev-parse", "--verify", `${ref}^{commit}`], { cwd: repoRoot, allowFailure: true });
+  if (result.status !== 0) return undefined;
+  return result.stdout.trim() || undefined;
+}
+
+function buildWorkerPrompt(task: TeamTask, cwd: string, steering: readonly string[]): string {
+  const lines = [
+    `You are a pi-conductor team worker assigned task ${task.id}: ${task.title}.`,
+    `Scope: ${task.scope}`,
+    "Acceptance criteria:",
+    ...task.acceptanceCriteria.map((criterion) => `- ${criterion}`),
+    `Work only inside your working directory: ${cwd}`,
+    "Implement the task completely, run any checks that are safe and relevant, and report a concise summary.",
+  ];
+  if (steering.length > 0) {
+    lines.push("Steering messages from the orchestrator:", ...steering.map((message) => `- ${message}`));
+  }
+  return lines.join("\n");
+}
+
+function taskCapabilities(options: TeamRunOptions): RoleGrants {
+  return resolveCapabilityGrants(options.config, "worker");
+}
+
+export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
+  const now = options.now ?? (() => new Date());
+  const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? process.cwd());
+  const tasks = normalizeTeamTasks(options.tasks);
+  const wavePlans = planTeamWaves(tasks);
+  const config = options.config;
+  const worktreesEnabled = options.worktrees ?? config.team.worktrees;
+  const configuredConcurrency = Math.max(1, Math.floor(options.maxConcurrency ?? config.team.maxConcurrency));
+  // Without isolated worktrees all tasks share the repo root (one writer per worktree).
+  const effectiveConcurrency = worktreesEnabled ? configuredConcurrency : 1;
+  const maxWaves = options.maxWaves ?? config.budgets.maxWaves;
+  const taskTimeoutMs = options.taskTimeoutMs ?? DEFAULT_TEAM_TASK_TIMEOUT_MS;
+  const runId = options.runId ?? createTeamRunId(now);
+  const store = new TeamStore({
+    repoRoot,
+    runId,
+    config,
+    runDir: options.runDir,
+    artifactRoot: options.artifactRoot,
+  });
+
+  const taskStateById = new Map<string, TeamTaskState>();
+  const taskStateList: TeamTaskState[] = tasks.map((task) => {
+    const waveIndex = wavePlans.findIndex((wave) => wave.tasks.some((item) => item.id === task.id));
+    const state: TeamTaskState = {
+      ...task,
+      status: "pending",
+      waveIndex,
+      attempts: 0,
+      turns: 0,
+    };
+    taskStateById.set(task.id, state);
+    return state;
+  });
+  const waveStates: TeamWaveState[] = wavePlans.map((wave, index) => ({
+    index,
+    taskIds: wave.tasks.map((task) => task.id),
+    status: "pending",
+  }));
+
+  const state: TeamState = {
+    schemaVersion: TEAM_STATE_SCHEMA_VERSION,
+    runId,
+    repoRoot,
+    runDir: store.runDir,
+    status: "running",
+    phase: "init",
+    startedAt: now().toISOString(),
+    updatedAt: now().toISOString(),
+    maxConcurrency: effectiveConcurrency,
+    worktrees: worktreesEnabled,
+    limits: {
+      maxWaves,
+      maxConcurrency: effectiveConcurrency,
+      taskTimeoutMs,
+      maxTurnsPerTask: config.budgets.maxTurnsPerTask,
+    },
+    waves: waveStates,
+    tasks: taskStateList,
+    events: [],
+    steering: [],
+  };
+
+  const recordEvent = (input: {
+    type: string;
+    message: string;
+    waveIndex?: number;
+    taskId?: string;
+    details?: Record<string, unknown>;
+  }): TeamEvent => store.appendEvent(state, input, now);
+
+  const persist = (): void => {
+    state.updatedAt = now().toISOString();
+    store.saveAll(state);
+  };
+
+  const mailbox = options.mailbox ?? new SteeringMailbox({ now });
+  const unsubscribeMailbox = mailbox.onEvent((event) => {
+    if (event.type === "steering_queued") {
+      state.steering.push(event.steering.content);
+      recordEvent({
+        type: "steering_queued",
+        taskId: event.steering.taskId,
+        waveIndex: event.steering.waveIndex,
+        message: event.message,
+        details: event.details,
+      });
+    } else {
+      recordEvent({
+        type: "steering_delivered",
+        taskId: event.steering.deliveredTo?.[event.steering.deliveredTo.length - 1],
+        waveIndex: event.steering.waveIndex,
+        message: event.message,
+        details: event.details,
+      });
+    }
+  });
+
+  // Record any steering queued before this run attached its mailbox listener.
+  for (const entry of mailbox.pending()) {
+    state.steering.push(entry.content);
+    recordEvent({
+      type: "steering_queued",
+      taskId: entry.taskId,
+      waveIndex: entry.waveIndex,
+      message: `steering queued${entry.taskId ? ` for task ${entry.taskId}` : entry.waveIndex !== undefined ? ` for wave ${entry.waveIndex}` : ""}`,
+      details: {
+        steeringId: entry.id,
+        content: entry.content,
+        sender: entry.sender,
+        taskId: entry.taskId,
+        waveIndex: entry.waveIndex,
+        prequeued: true,
+      },
+    });
+  }
+
+  let unsubscribeController: (() => void) | undefined;
+  const controller = options.controller;
+  if (controller && typeof controller.onEvent === "function") {
+    unsubscribeController = controller.onEvent((event) => {
+      if (event.type === "steer" && event.message) {
+        try {
+          mailbox.send(event.message, "all", "orchestrator");
+        } catch {
+          // mailbox limits are recorded by the engine when a send is rejected explicitly
+        }
+      }
+    });
+  }
+
+  let manager: WorktreeManager | undefined = options.worktreeManager;
+  if (worktreesEnabled && !manager) {
+    manager = new WorktreeManager({
+      repoRoot,
+      worktreeRoot: config.team.worktreeRoot,
+      runId,
+    });
+  }
+
+  const isCancelled = (): boolean =>
+    options.signal?.aborted === true || controller?.isCancelled?.() === true;
+
+  const markRemainingBlocked = (reason: string, fromWaveIndex: number): void => {
+    for (const wave of waveStates) {
+      if (wave.index > fromWaveIndex && wave.status === "pending") wave.status = "skipped";
+    }
+    for (const task of state.tasks) {
+      if (task.status === "pending") {
+        task.status = "blocked";
+        task.error = reason;
+        task.completedAt = now().toISOString();
+      }
+    }
+  };
+
+  const executeTask = async (
+    task: TeamTask,
+    waveIndex: number,
+    waveBaseRef: string | undefined,
+  ): Promise<void> => {
+    const taskState = taskStateById.get(task.id);
+    if (!taskState) return;
+    if (isCancelled()) {
+      taskState.status = "blocked";
+      taskState.error = controller?.getCancelReason?.() ?? "team run cancelled";
+      taskState.completedAt = now().toISOString();
+      recordEvent({ type: "task_blocked", waveIndex, taskId: task.id, message: taskState.error });
+      return;
+    }
+    taskState.status = "running";
+    taskState.attempts += 1;
+    taskState.startedAt = now().toISOString();
+    recordEvent({
+      type: "task_started",
+      waveIndex,
+      taskId: task.id,
+      message: `task ${task.id} started in wave ${waveIndex}`,
+    });
+    persist();
+
+    let worktree: WorktreeInfo | undefined;
+    let releaseLease: (() => void) | undefined;
+    let cwd = repoRoot;
+    try {
+      if (worktreesEnabled) {
+        if (!manager) throw new TeamEngineError("worktree manager is not configured");
+        if (!waveBaseRef) throw new TeamEngineError("wave base ref is missing");
+        worktree = manager.createWorktree({
+          waveIndex,
+          taskId: task.id,
+          baseRef: waveBaseRef,
+        });
+        taskState.worktreePath = worktree.path;
+        taskState.branch = worktree.branch;
+        taskState.baseRef = worktree.baseRef;
+        cwd = worktree.path;
+        releaseLease = manager.acquireLease(worktree.path);
+      } else {
+        releaseLease = manager?.acquireLease(repoRoot);
+      }
+    } catch (error) {
+      taskState.status = "failed";
+      taskState.error = error instanceof Error ? error.message : String(error);
+      taskState.completedAt = now().toISOString();
+      recordEvent({
+        type: "task_worktree_failed",
+        waveIndex,
+        taskId: task.id,
+        message: taskState.error,
+      });
+      persist();
+      return;
+    }
+
+    const initialSteering = mailbox.drainForTask(task.id, waveIndex);
+    const capabilities = taskCapabilities(options);
+    const request: TeamWorkerRequest = {
+      role: "worker",
+      task,
+      taskId: task.id,
+      waveIndex,
+      cwd,
+      repoRoot,
+      worktreePath: taskState.worktreePath,
+      branch: taskState.branch,
+      baseRef: taskState.baseRef,
+      runId,
+      artifactDir: store.runDir,
+      attempt: taskState.attempts,
+      timeoutMs: taskTimeoutMs,
+      steering: initialSteering,
+      drainSteering: () => mailbox.drainForTask(task.id, waveIndex),
+      capabilities,
+      signal: options.signal,
+      prompt: buildWorkerPrompt(task, cwd, initialSteering),
+    };
+
+    let result: TeamWorkerResult;
+    let timedOut = false;
+    try {
+      result = await withTimeout(Promise.resolve(options.worker(request)), taskTimeoutMs, `task ${task.id}`);
+    } catch (error) {
+      timedOut = error instanceof TeamTimeoutError;
+      result = {
+        status: "failed",
+        summary: timedOut ? `task ${task.id} timed out` : `task ${task.id} failed`,
+        error: error instanceof Error ? error.message : String(error),
+        timedOut,
+      };
+    } finally {
+      releaseLease?.();
+    }
+
+    const turns = typeof result.turns === "number" && Number.isFinite(result.turns) && result.turns > 0 ? Math.floor(result.turns) : 1;
+    taskState.turns += turns;
+    taskState.summary = result.summary ?? result.text?.trim().slice(0, 500);
+    if (timedOut || result.timedOut) {
+      taskState.status = "failed";
+      taskState.error = result.error ?? `task ${task.id} timed out after ${taskTimeoutMs}ms`;
+      taskState.completedAt = now().toISOString();
+      recordEvent({
+        type: "task_timeout",
+        waveIndex,
+        taskId: task.id,
+        message: taskState.error,
+        details: { timeoutMs: taskTimeoutMs },
+      });
+      persist();
+      return;
+    }
+    if (result.status === "failed" || result.status === "blocked") {
+      taskState.status = result.status === "blocked" ? "blocked" : "failed";
+      taskState.error = result.error ?? result.summary ?? `worker reported ${result.status}`;
+      taskState.completedAt = now().toISOString();
+      recordEvent({
+        type: taskState.status === "blocked" ? "task_blocked" : "task_failed",
+        waveIndex,
+        taskId: task.id,
+        message: taskState.error,
+        details: { turns, model: result.model, thinkingLevel: result.thinkingLevel },
+      });
+      persist();
+      return;
+    }
+    if (taskState.turns > state.limits.maxTurnsPerTask) {
+      taskState.status = "failed";
+      taskState.error = `turn budget exceeded for task ${task.id}: ${taskState.turns} > ${state.limits.maxTurnsPerTask}`;
+      taskState.completedAt = now().toISOString();
+      recordEvent({
+        type: "task_budget_exceeded",
+        waveIndex,
+        taskId: task.id,
+        message: taskState.error,
+        details: { turns: taskState.turns, maxTurnsPerTask: state.limits.maxTurnsPerTask },
+      });
+      persist();
+      return;
+    }
+
+    if (worktreesEnabled && worktree) {
+      if (options.autoCommit !== false) {
+        try {
+          const committed = commitWorktreeChanges(worktree.path, `conductor: ${task.id} ${task.title}`);
+          taskState.commit = committed.commit;
+        } catch (error) {
+          taskState.status = "failed";
+          taskState.error = `failed to commit worker changes: ${error instanceof Error ? error.message : String(error)}`;
+          taskState.completedAt = now().toISOString();
+          recordEvent({ type: "task_commit_failed", waveIndex, taskId: task.id, message: taskState.error });
+          persist();
+          return;
+        }
+      } else {
+        taskState.commit = tryResolveHead(worktree.path);
+      }
+    }
+    taskState.status = "completed";
+    taskState.completedAt = now().toISOString();
+    recordEvent({
+      type: "task_completed",
+      waveIndex,
+      taskId: task.id,
+      message: `task ${task.id} completed`,
+      details: {
+        turns,
+        branch: taskState.branch,
+        worktree: taskState.worktreePath,
+        commit: taskState.commit,
+        model: result.model,
+        thinkingLevel: result.thinkingLevel,
+      },
+    });
+    store.writeTaskArtifact(task.id, "worker.json", {
+      taskId: task.id,
+      waveIndex,
+      cwd,
+      branch: taskState.branch,
+      worktreePath: taskState.worktreePath,
+      baseRef: taskState.baseRef,
+      attempt: taskState.attempts,
+      steering: initialSteering,
+      result,
+      capabilities,
+    });
+    persist();
+  };
+
+  try {
+    if (wavePlans.length > maxWaves) {
+      state.status = "budget_exhausted";
+      state.phase = "stopped";
+      state.error = `wave budget exceeded: ${wavePlans.length} waves > maxWaves ${maxWaves}`;
+      recordEvent({
+        type: "team_budget_exhausted",
+        message: state.error,
+        details: { waves: wavePlans.length, maxWaves },
+      });
+      persist();
+      return { state, runDir: store.runDir, statePath: store.statePath, eventsPath: store.eventsPath, reportPath: store.reportPath };
+    }
+
+    let currentBaseRef: string | undefined;
+    if (worktreesEnabled) {
+      const requestedBase = options.baseRef ?? "HEAD";
+      currentBaseRef = tryResolveHead(repoRoot, requestedBase);
+      if (!currentBaseRef) {
+        throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}`);
+      }
+    } else {
+      currentBaseRef = tryResolveHead(repoRoot, options.baseRef ?? "HEAD");
+    }
+    state.baseRef = currentBaseRef;
+    state.currentBaseRef = currentBaseRef;
+    state.phase = "waves";
+    recordEvent({
+      type: "team_started",
+      message: `team run started with ${tasks.length} task(s) across ${wavePlans.length} wave(s)`,
+      details: {
+        runId,
+        repoRoot,
+        worktrees: worktreesEnabled,
+        maxConcurrency: effectiveConcurrency,
+        baseRef: currentBaseRef,
+      },
+    });
+    persist();
+
+    let stopReason: string | undefined;
+    let stoppedAtWave = -1;
+    let executionGateApproved = false;
+
+    for (const wave of wavePlans) {
+      if (isCancelled()) {
+        state.status = "cancelled";
+        state.phase = "stopped";
+        state.error = controller?.getCancelReason?.() ?? "team run cancelled";
+        recordEvent({ type: "team_cancelled", waveIndex: wave.index, message: state.error });
+        markRemainingBlocked(state.error, wave.index - 1);
+        stoppedAtWave = wave.index - 1;
+        stopReason = state.error;
+        break;
+      }
+      if (options.approvalGate && !executionGateApproved) {
+        const decision = await options.approvalGate({
+          kind: "before_execution",
+          runId,
+          mode: "team",
+          phase: "waves",
+          waveIndex: wave.index,
+          title: `Approve team execution (wave ${wave.index})`,
+          description: `Execute ${wave.tasks.length} task(s) in wave ${wave.index}`,
+          details: {
+            waveIndex: wave.index,
+            taskIds: wave.taskIds,
+            repoRoot,
+            worktrees: worktreesEnabled,
+          },
+        });
+        const approved = decision?.approved === true;
+        recordEvent({
+          type: approved ? "approval_gate_approved" : "approval_gate_denied",
+          waveIndex: wave.index,
+          message: approved
+            ? `approval gate before_execution approved${decision.approver ? ` by ${decision.approver}` : ""}`
+            : `approval gate before_execution denied${decision.reason ? `: ${decision.reason}` : ""}`,
+          details: { kind: "before_execution", approver: decision?.approver, reason: decision?.reason },
+        });
+        if (!approved) {
+          const reason = `approval gate before_execution denied${decision?.reason ? `: ${decision.reason}` : ""}`;
+          state.status = "blocked";
+          state.phase = "stopped";
+          state.error = reason;
+          recordEvent({ type: "team_blocked", waveIndex: wave.index, message: reason });
+          markRemainingBlocked(reason, wave.index - 1);
+          stoppedAtWave = wave.index - 1;
+          stopReason = reason;
+          persist();
+          break;
+        }
+        executionGateApproved = true;
+      }
+      const waveState = waveStates[wave.index];
+      const waveBaseRef = worktreesEnabled ? currentBaseRef : state.baseRef;
+      waveState.status = "running";
+      waveState.baseRef = waveBaseRef;
+      waveState.startedAt = now().toISOString();
+      state.phase = "waves";
+      recordEvent({
+        type: "wave_started",
+        waveIndex: wave.index,
+        message: `wave ${wave.index} started with ${wave.tasks.length} task(s)`,
+        details: { taskIds: wave.taskIds, baseRef: waveBaseRef },
+      });
+      persist();
+
+      await mapWithConcurrency(wave.tasks, effectiveConcurrency, async (task) => {
+        await executeTask(task, wave.index, waveBaseRef);
+      });
+
+      let mergeGateDenial: string | undefined;
+      if (worktreesEnabled && manager) {
+        state.phase = "merging";
+        const mergeInputs = wave.tasks
+          .map((task) => taskStateById.get(task.id))
+          .filter((task): task is TeamTaskState => Boolean(task && task.status === "completed" && task.branch))
+          .map((task) => ({
+            taskId: task.id,
+            branch: task.branch as string,
+            baseRef: task.baseRef ?? waveBaseRef ?? "",
+            generatedFiles: task.generatedFiles,
+            worktreePath: task.worktreePath,
+          }));
+        if (mergeInputs.length > 0 && options.approvalGate) {
+          const decision = await options.approvalGate({
+            kind: "before_merge",
+            runId,
+            mode: "team",
+            phase: "merging",
+            waveIndex: wave.index,
+            title: `Approve merge for wave ${wave.index}`,
+            description: `Merge ${mergeInputs.length} task branch(es) into ${waveBaseRef}`,
+            details: {
+              waveIndex: wave.index,
+              taskIds: mergeInputs.map((input) => input.taskId),
+              branches: mergeInputs.map((input) => ({ taskId: input.taskId, branch: input.branch })),
+              baseRef: waveBaseRef,
+              repoRoot,
+            },
+          });
+          const approved = decision?.approved === true;
+          recordEvent({
+            type: approved ? "approval_gate_approved" : "approval_gate_denied",
+            waveIndex: wave.index,
+            message: approved
+              ? `approval gate before_merge approved${decision.approver ? ` by ${decision.approver}` : ""}`
+              : `approval gate before_merge denied${decision.reason ? `: ${decision.reason}` : ""}`,
+            details: { kind: "before_merge", approver: decision?.approver, reason: decision?.reason },
+          });
+          if (!approved) {
+            mergeGateDenial = `approval gate before_merge denied${decision?.reason ? `: ${decision.reason}` : ""}`;
+          }
+        }
+        if (mergeInputs.length > 0 && !mergeGateDenial) {
+          recordEvent({
+            type: "wave_merge_started",
+            waveIndex: wave.index,
+            message: `merging ${mergeInputs.length} task branch(es) for wave ${wave.index}`,
+            details: { taskIds: mergeInputs.map((input) => input.taskId), baseRef: waveBaseRef },
+          });
+          const report = await mergeTaskBranches({
+            repoRoot,
+            baseRef: waveBaseRef as string,
+            tasks: mergeInputs,
+            strategy: config.team.mergeStrategy,
+            arbiter: options.arbiter,
+            escalate: options.escalate,
+            regenerate: options.regenerateGeneratedFiles,
+            generatedFilePatterns: options.generatedFilePatterns,
+            autoCommit: options.autoCommit,
+            signal: options.signal,
+            timeoutMs: taskTimeoutMs,
+            onEvent: (event) =>
+              recordEvent({
+                type: event.type,
+                waveIndex: wave.index,
+                taskId: event.taskId,
+                message: event.message,
+                details: event.details,
+              }),
+          });
+          for (const mergeResult of report.results) {
+            const task = taskStateById.get(mergeResult.taskId);
+            if (!task) continue;
+            task.merge = mergeResult;
+            if (mergeResult.status === "merged") {
+              task.status = "completed";
+              task.commit = mergeResult.commit ?? task.commit;
+            } else if (mergeResult.status === "escalated") {
+              task.status = "escalated";
+              task.error = mergeResult.reason;
+            } else if (mergeResult.status === "failed") {
+              task.status = "failed";
+              task.error = mergeResult.reason;
+            }
+          }
+          recordEvent({
+            type: "wave_merge_completed",
+            waveIndex: wave.index,
+            message: `wave ${wave.index} merge finished with status ${report.status}`,
+            details: { status: report.status, results: report.results.map((result) => ({ taskId: result.taskId, status: result.status, method: result.method })) },
+          });
+        }
+        // Cleanup all worktrees created for this wave.
+        for (const task of wave.tasks) {
+          const taskState = taskStateById.get(task.id);
+          if (!taskState?.worktreePath) continue;
+          try {
+            manager.cleanupWorktree(taskState.worktreePath, {
+              branch: taskState.branch,
+              deleteBranch: taskState.status !== "escalated",
+            });
+          } catch (error) {
+            recordEvent({
+              type: "worktree_cleanup_failed",
+              waveIndex: wave.index,
+              taskId: task.id,
+              message: error instanceof Error ? error.message : String(error),
+              details: { worktreePath: taskState.worktreePath },
+            });
+          }
+        }
+        currentBaseRef = tryResolveHead(repoRoot, "HEAD") ?? currentBaseRef;
+        state.currentBaseRef = currentBaseRef;
+      }
+
+      if (mergeGateDenial) {
+        const deniedWave = waveStates[wave.index];
+        deniedWave.status = "failed";
+        deniedWave.error = mergeGateDenial;
+        deniedWave.completedAt = now().toISOString();
+        recordEvent({
+          type: "wave_completed",
+          waveIndex: wave.index,
+          message: `wave ${wave.index} failed: ${mergeGateDenial}`,
+          details: { status: "failed", taskIds: wave.taskIds, error: mergeGateDenial },
+        });
+        persist();
+        stopReason = mergeGateDenial;
+        stoppedAtWave = wave.index;
+        markRemainingBlocked(mergeGateDenial, wave.index);
+        state.status = "blocked";
+        state.error = mergeGateDenial;
+        break;
+      }
+
+      const waveTasks = wave.tasks.map((task) => taskStateById.get(task.id)).filter((task): task is TeamTaskState => Boolean(task));
+      if (waveTasks.some((task) => task.status === "failed" || task.status === "blocked")) {
+        waveState.status = "failed";
+        waveState.error = waveTasks.find((task) => task.status === "failed" || task.status === "blocked")?.error;
+      } else if (waveTasks.some((task) => task.status === "escalated")) {
+        waveState.status = "escalated";
+        waveState.error = waveTasks.find((task) => task.status === "escalated")?.error;
+      } else if (waveTasks.every((task) => task.status === "completed")) {
+        waveState.status = "completed";
+      } else {
+        waveState.status = "failed";
+        waveState.error = "one or more tasks did not complete";
+      }
+      waveState.completedAt = now().toISOString();
+      recordEvent({
+        type: "wave_completed",
+        waveIndex: wave.index,
+        message: `wave ${wave.index} ${waveState.status}`,
+        details: { status: waveState.status, taskIds: wave.taskIds, error: waveState.error },
+      });
+      persist();
+
+      if (waveState.status === "failed" || waveState.status === "escalated") {
+        stopReason = waveState.error ?? `wave ${wave.index} ${waveState.status}`;
+        stoppedAtWave = wave.index;
+        markRemainingBlocked(stopReason, wave.index);
+        state.status = waveState.status === "escalated" ? "escalated" : "failed";
+        state.error = stopReason;
+        break;
+      }
+    }
+
+    if (state.status === "running") {
+      const allCompleted = state.tasks.length > 0 && state.tasks.every((task) => task.status === "completed");
+      if (allCompleted) {
+        state.status = "complete";
+        state.phase = "complete";
+      } else if (state.tasks.some((task) => task.status === "escalated")) {
+        state.status = "escalated";
+        state.phase = "stopped";
+      } else if (state.tasks.some((task) => task.status === "failed")) {
+        state.status = "failed";
+        state.phase = "stopped";
+      } else {
+        state.status = "blocked";
+        state.phase = "stopped";
+      }
+      recordEvent({
+        type: "team_completed",
+        message: `team run finished with status ${state.status}`,
+        details: { status: state.status, stoppedAtWave, stopReason },
+      });
+    }
+  } catch (error) {
+    state.status = "failed";
+    state.phase = "stopped";
+    state.error = error instanceof Error ? error.message : String(error);
+    recordEvent({ type: "team_failed", message: state.error });
+  } finally {
+    unsubscribeMailbox();
+    unsubscribeController?.();
+    state.updatedAt = now().toISOString();
+    store.saveAll(state);
+  }
+
+  return {
+    state,
+    runDir: store.runDir,
+    statePath: store.statePath,
+    eventsPath: store.eventsPath,
+    reportPath: store.reportPath,
+  };
+}
+
+export { WorktreeManager } from "./worktree.ts";
+export type { WorktreeInfo } from "./worktree.ts";
+export function teamHead(repoRoot: string): string | undefined {
+  return tryResolveHead(repoRoot);
+}
+export function teamGitStdout(repoRoot: string, args: string[]): string {
+  return gitStdout(args, { cwd: repoRoot });
+}
