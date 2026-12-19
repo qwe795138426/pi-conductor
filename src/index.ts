@@ -278,6 +278,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     "team",
     "pause",
     "resume",
+    "continue",
     "cancel",
     "steer",
     "gates",
@@ -309,6 +310,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             "  team <tasks-json|path>             run team mode from a task graph JSON array or file",
             "  pause [runId]                      pause active run",
             "  resume [runId]                     resume paused run",
+            "  continue [runId]                   continue latest failed/blocked/timeout/unmet/paused goal",
             "  cancel [runId] [reason]            cancel active run",
             "  steer [runId] <message>            send steering message to active run",
             "  gates                              show approval gate policy and decision history",
@@ -399,6 +401,17 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         }
         refreshWidget();
         notify(run ? `resumed ${run.runId}` : "no active run to resume", run ? "info" : "warning");
+        return;
+      }
+
+      if (subcommand === "continue") {
+        try {
+          const result = await orchestrator.continueGoal(rest || undefined, { cwd: resolveContextCwd(ctx), signal: ctx.signal });
+          refreshWidget();
+          notify(`continued goal ${result.state.runId}: ${result.state.status} — ${result.reportPath}`);
+        } catch (error) {
+          notify(error instanceof Error ? error.message : String(error), "error");
+        }
         return;
       }
 
@@ -805,14 +818,14 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     pi.registerTool({
       name: "conductor_control",
       label: "Conductor Control",
-      description: "Control an active goal/team, or resume a saved paused goal by explicit runId in its original workspace.",
-      promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer).",
+      description: "Control an active goal/team, resume a saved paused goal, or continue the latest failed/blocked/timeout/unmet goal in its original workspace.",
+      promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer), or continue a saved unfinished goal.",
       promptGuidelines: [
         "Use conductor_control with action=steer to send guidance to a running worker or goal loop.",
       ],
       parameters: Type.Object({
-        action: Type.String({ description: "pause | resume | cancel | steer" }),
-        runId: Type.Optional(Type.String({ description: "Target active run id (default latest), required for a saved paused goal" })),
+        action: Type.String({ description: "pause | resume | continue | cancel | steer" }),
+        runId: Type.Optional(Type.String({ description: "Target active run id (default latest), or saved goal run id for resume/continue" })),
         commit: Type.Optional(Type.Boolean({ description: "Opt in to scoped commits when resuming a saved paused goal" })),
         message: Type.Optional(Type.String({ description: "Steering message or cancel reason" })),
       }),
@@ -840,6 +853,22 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               } finally {
                 progress.dispose();
               }
+            }
+          }
+          else if (action === "continue") {
+            const progress = createToolProgressReporter({ onUpdate: _onUpdate });
+            try {
+              const result = await orchestrator.continueGoal(runId, {
+                cwd: resolveContextCwd(ctx), signal: _signal, onProgress: progress.onProgress, commit: params.commit === true,
+              });
+              refreshWidget();
+              return {
+                content: [{ type: "text", text: `goal ${result.state.status} — ${result.reportPath}` }],
+                details: { ok: result.state.status === "complete", action, runId: result.state.runId, mode: "goal", status: result.state.status, reportPath: result.reportPath, statePath: result.statePath },
+              };
+            } finally {
+              progress.flush();
+              progress.dispose();
             }
           }
           else if (action === "cancel") run = orchestrator.cancelRun(runId, message || undefined);

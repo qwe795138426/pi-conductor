@@ -1096,6 +1096,60 @@ async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
   return executeGoal(ctx);
 }
 
+export async function continueGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => continueGoalLocked(options));
+}
+
+async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResult> {
+  const now = options.now ?? (() => new Date());
+  const store = new GoalStore({
+    cwd: options.cwd ?? process.cwd(),
+    runId: options.runId ?? "continued",
+    config: options.config,
+    runDir: options.runDir,
+  });
+  let state = store.loadState();
+  if (state.status === "complete") {
+    throw new GoalStateError("cannot continue a completed goal");
+  }
+  const nowDate = now();
+  if (isTerminalGoalStatus(state.status) || state.status === "paused") {
+    state.deadlineAt = new Date(nowDate.getTime() + state.limits.maxDurationMs).toISOString();
+    state = applyTransition(state, { type: "continued", at: nowDate.toISOString() });
+    store.appendEvent(state, { type: "goal_continued", phase: state.phase, message: `goal continued from ${state.status} checkpoint` }, now);
+  } else {
+    store.appendEvent(state, { type: "goal_continued", phase: state.phase, message: `goal continued from ${state.phase} checkpoint` }, now);
+  }
+  const recovered: Array<{ taskId: string; message: string }> = [];
+  for (const task of state.tasks) {
+    if (task.status === "completed") continue;
+    const previous = task.status;
+    if (previous === "blocked" || previous === "failed" || previous === "executing" || previous === "reviewing") {
+      task.status = "pending";
+      task.failureCount = 0;
+      task.retryReason = undefined;
+      task.error = undefined;
+      task.blockedReason = undefined;
+      recovered.push({ taskId: task.id, message: `task ${task.id} reset to pending from ${previous} for continue` });
+    }
+  }
+  state.error = undefined;
+  const ctx: EngineContext = {
+    options,
+    config: options.config,
+    store,
+    state,
+    now,
+    controller: options.controller,
+    executionGateApproved: false,
+  };
+  for (const item of recovered) {
+    recordEvent(ctx, { type: "task_recovered", taskId: item.taskId, message: item.message });
+  }
+  persist(ctx);
+  return executeGoal(ctx);
+}
+
 export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
   return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => resumeGoalLocked(options));
 }

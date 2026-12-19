@@ -28,6 +28,7 @@ import {
   parseTaskResultBlock,
   planGoal,
   resumeGoal,
+  continueGoal,
   runGoal,
   runIndependentReview,
   runGoalReview,
@@ -1266,6 +1267,41 @@ test("reviewer pass without passed criteria evidence is downgraded to reject", a
     }),
   );
   assert.equal(parsed.decision, "reject");
+});
+
+test("continueGoal resumes a blocked terminal run, keeps completed tasks, and resets blocked work", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = configWith((draft) => {
+      draft.budgets.maxAttemptsPerTask = 1;
+      draft.routing.escalateOnFailure = false;
+    });
+    const first = fakeRunners({
+      planner: async () => ({ tasks: [task({ id: "T1" })], notes: [] }),
+      worker: async () => ({ status: "failed", summary: "temporary failure", error: "503 provider unavailable", turns: 1 }),
+      goalReviewer: async () => ({ status: "done", data: goalReview("blocked", { summary: "task failed" }) }),
+    });
+    const blocked = await runGoal({ config, goal: "continue test", cwd: temp.dir, runId: "run-continue", runners: first.runners });
+    assert.equal(blocked.state.status, "blocked");
+    assert.equal(blocked.state.tasks[0].status, "blocked");
+    const second = fakeRunners({
+      planner: async () => ({ tasks: [task({ id: "T1" })], notes: [] }),
+      worker: async () => ({ status: "done", summary: "recovered", turns: 1 }),
+    });
+    const continued = await continueGoal({
+      config,
+      goal: blocked.state.goal,
+      cwd: temp.dir,
+      runId: "run-continue",
+      runDir: blocked.runDir,
+      runners: second.runners,
+    });
+    assert.equal(continued.state.status, "complete");
+    assert.equal(continued.state.tasks[0].status, "completed");
+    assert.match(readFileSync(continued.eventsPath, "utf8"), /goal_continued/);
+  } finally {
+    temp.cleanup();
+  }
 });
 
 test("resumeGoal recovers interrupted tasks, retries incomplete failures, and skips completed tasks", async () => {

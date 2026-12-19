@@ -4,7 +4,7 @@ import path from "node:path";
 import { AdaptiveModelRouter } from "../model-router.ts";
 import { AdaptiveRateLimiter } from "../rate-limit.ts";
 import { GoalController, type GoalRunResult } from "../goal/types.ts";
-import { resumeGoal, runGoal } from "../goal/engine.ts";
+import { continueGoal as continueGoalEngine, resumeGoal, runGoal } from "../goal/engine.ts";
 import { createSessionGoalRunners } from "../goal/session-runners.ts";
 import { createGoalRunId, GoalStore } from "../goal/store.ts";
 import { runTeam } from "../team/engine.ts";
@@ -315,11 +315,43 @@ export class Orchestrator {
     }
   }
 
+  async continueGoal(runId?: string, options: Omit<OrchestratorGoalOptions, "goal" | "runDir" | "runId"> = {}): Promise<GoalRunResult> {
+    const cwd = path.resolve(options.cwd ?? this.cwd);
+    const artifactRoot = options.artifactRoot ?? this.artifactRoot;
+    let targetId = runId;
+    if (!targetId) {
+      const latest = listRuns({ cwd, artifactRoot, limit: 100 }).find((run) =>
+        run.mode === "goal" &&
+        !this.activeRuns.has(run.runId) &&
+        ["paused", "failed", "blocked", "timeout", "unmet", "cancelled", "budget_exhausted"].includes(run.status)
+      );
+      targetId = latest?.runId;
+    }
+    if (!targetId) throw new Error("No saved unfinished goal found to continue");
+    if (this.activeRuns.has(targetId)) throw new Error("Goal is already active");
+    const store = new GoalStore({ cwd, runId: targetId, config: this.config, artifactRoot });
+    const { runDir, statePath } = store.paths;
+    if (!store.existsState()) throw new Error("No saved goal for " + targetId);
+    if (realpathSync(statePath) !== path.join(realpathSync(path.dirname(runDir)), targetId, path.basename(statePath))) {
+      throw new Error("Checkpoint path does not match the run directory");
+    }
+    const lock = path.join(runDir, ".continuing");
+    mkdirSync(lock);
+    try {
+      const saved = store.loadState();
+      if (saved.runId !== targetId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
+      if (saved.status === "complete") throw new Error("Goal is already complete");
+      return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId: targetId }, undefined, runDir);
+    } finally {
+      rmdirSync(lock);
+    }
+  }
+
   async runGoal(options: OrchestratorGoalOptions): Promise<GoalRunResult> {
     return this.executeGoalRun(options);
   }
 
-  private async executeGoalRun(options: OrchestratorGoalOptions, resumeDir?: string): Promise<GoalRunResult> {
+  private async executeGoalRun(options: OrchestratorGoalOptions, resumeDir?: string, continueDir?: string): Promise<GoalRunResult> {
     const runId = options.runId ?? createGoalRunId(this.now);
     const cwd = path.resolve(options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
@@ -389,7 +421,11 @@ export class Orchestrator {
         onProgress,
         onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
       };
-      const result = resumeDir ? await resumeGoal({ ...runOptions, runDir: resumeDir }) : await runGoal(runOptions);
+      const result = continueDir
+        ? await continueGoalEngine({ ...runOptions, runDir: continueDir })
+        : resumeDir
+          ? await resumeGoal({ ...runOptions, runDir: resumeDir })
+          : await runGoal(runOptions);
       const usageRecord = this.usage.record({
         runId,
         role: "orchestrator",

@@ -42,6 +42,7 @@ export type GoalTransition = { at?: string } & (
   | { type: "replan_completed"; tasks: GoalTaskState[]; scope: ReplanScope; notes?: string[] }
   | { type: "paused"; reason?: string }
   | { type: "resumed" }
+  | { type: "continued"; phase?: GoalPhase }
   | { type: "cancelled"; reason?: string }
   | { type: "budget_exhausted"; reason: string }
   | { type: "timeout"; reason: string }
@@ -122,7 +123,7 @@ export function applyTransition(stateInput: GoalState, transition: GoalTransitio
   const state = cloneState(stateInput);
   const at = transitionAt(transition);
 
-  if (isTerminalGoalStatus(state.status) && transition.type !== "paused") {
+  if (isTerminalGoalStatus(state.status) && transition.type !== "paused" && transition.type !== "continued") {
     // Terminal states reject every transition, including resume/cancel.
     throw new InvalidGoalTransitionError(state, transition.type);
   }
@@ -290,6 +291,20 @@ export function applyTransition(stateInput: GoalState, transition: GoalTransitio
       return state;
     }
 
+    case "continued": {
+      if (state.status === "complete") throw new InvalidGoalTransitionError(state, transition.type);
+      if (state.status !== "paused" && !isTerminalGoalStatus(state.status) && state.status !== "running") {
+        throw new InvalidGoalTransitionError(state, transition.type);
+      }
+      state.status = "running";
+      state.phase = transition.phase ?? (state.tasks.length === 0 ? (state.iterations === 0 ? "plan" : "replan") : state.tasks.some((task) => task.status !== "completed") ? "execute" : "goal_review");
+      delete state.completion;
+      delete state.error;
+      delete state.pausedFromPhase;
+      state.updatedAt = at;
+      return state;
+    }
+
     case "resumed": {
       if (state.status !== "paused" || state.phase !== "paused") {
         throw new InvalidGoalTransitionError(state, transition.type);
@@ -360,9 +375,9 @@ function withActiveStops(types: readonly GoalTransitionType[]): GoalTransitionTy
 }
 
 export function allowedTransitionTypes(state: GoalState): GoalTransitionType[] {
-  if (isTerminalGoalStatus(state.status)) return [];
+  if (isTerminalGoalStatus(state.status)) return state.status === "complete" ? [] : ["continued"];
   if (state.status === "paused") {
-    return ["resumed", ...GLOBAL_STOP_TRANSITIONS];
+    return ["resumed", "continued", ...GLOBAL_STOP_TRANSITIONS];
   }
   switch (state.phase) {
     case "init":
