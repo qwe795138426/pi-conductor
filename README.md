@@ -7,23 +7,26 @@
 
 ## 安装与加载
 
-不修改 `~/.pi/agent/settings.json`，直接从本地路径加载扩展：
+从 GitHub 公开仓库安装（无需 npm 发布，会写入 Pi 的包配置）：
+
+```bash
+pi install git:github.com/qwe795138426/pi-conductor
+```
+
+或单次加载、不修改配置：
+
+```bash
+pi -e git:github.com/qwe795138426/pi-conductor
+```
+
+本地开发时也可直接加载或安装：
 
 ```bash
 pi -e /home/fyn/项目/pi-conductor
-```
-
-发布到 npm 后可通过 Pi 包商店/registry 安装：
-
-```bash
-pi install npm:pi-conductor-orchestrator
-```
-
-或作为本地包安装（写入 Pi 的包配置）：
-
-```bash
 pi install ./pi-conductor
 ```
+
+> Pi 扩展商店依赖 npm 发布；当前尚未发布到 npm，请使用上面的 GitHub 源或本地路径。
 
 包清单在 `package.json` 的 `pi.extensions` 中指向 `./src/index.ts`。已在 Pi 1.10.0 验证可通过 `pi --offline -e /home/fyn/项目/pi-conductor` 无网络、无模型调用加载（虚拟模型、`/conductor` 命令、工具和状态 widget 均注册成功）。
 

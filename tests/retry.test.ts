@@ -28,12 +28,22 @@ test("session output reports provider errors and auto-retry diagnostics", () => 
   output.receive({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429 rate limit" });
   output.receive({ type: "auto_retry_start", attempt: 2, maxAttempts: 3, delayMs: 4000, errorMessage: "429 rate limit" });
   output.receive({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 Too Many Requests", content: [] } });
+  assert.equal(output.answer.length >= 0, true);
   assert.equal(output.retryAttempts, 2);
   assert.match(output.describeFailure(), /429|rate limit/i);
   assert.match(output.describeFailure(), /retries=2/);
   assert.throws(() => output.answer(), /Assistant turn failed.*429/);
+  output.receive({ type: "message_start", message: { role: "assistant" } });
+  output.receive({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "stale" } });
   output.receive({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] } });
   assert.equal(output.answer(), "ok");
+  assert.equal(output.retryAttempts, 0);
+
+  const exhausted = new SessionOutput();
+  exhausted.receive({ type: "auto_retry_start", attempt: 1, delayMs: 10, errorMessage: "429" });
+  exhausted.receive({ type: "auto_retry_end", success: false, finalError: "429 exhausted" });
+  assert.throws(() => exhausted.answer(), /429 exhausted/);
+
 });
 
 test("worker settings receive configured retry and backoff values", async () => {
