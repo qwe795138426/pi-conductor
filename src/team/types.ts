@@ -4,6 +4,7 @@ import type {
   ConductorConfig,
   MaybePromise,
   RoleGrants,
+  RunProgressUpdate,
   TeamConfig,
 } from "../types.ts";
 import type { WorktreeManager } from "./worktree.ts";
@@ -305,6 +306,8 @@ export interface TeamRunOptions {
   taskTimeoutMs?: number;
   autoCommit?: boolean;
   signal?: AbortSignal;
+  /** Optional safe, bounded progress callback invoked on lifecycle events. */
+  onProgress?: (update: RunProgressUpdate) => void;
   now?: () => Date;
 }
 

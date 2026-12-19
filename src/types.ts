@@ -225,6 +225,23 @@ export interface RoutingDecision {
   contextUsagePercent?: number;
 }
 
+/** Bounded, non-sensitive progress update emitted by goal/team engines. */
+export interface RunProgressUpdate {
+  type: string;
+  message: string;
+  runId: string;
+  mode: "goal" | "team";
+  phase?: string;
+  status?: string;
+  taskId?: string;
+  waveIndex?: number;
+  iterations?: number;
+  completedTasks?: number;
+  totalTasks?: number;
+  completedWaves?: number;
+  totalWaves?: number;
+}
+
 export interface RouterSessionState {
   sessionId: string;
   role?: string;
@@ -349,8 +366,8 @@ export interface PiSdkLike {
     create?(cwd: string, sessionDir?: string): unknown;
   };
   SettingsManager?: {
-    inMemory?(overrides?: Record<string, unknown>): unknown;
-    create?(cwd?: string, agentDir?: string): unknown;
+    inMemory?(overrides?: Record<string, unknown>, options?: Record<string, unknown>): unknown;
+    create?(cwd?: string, agentDir?: string, options?: Record<string, unknown>): unknown;
   };
   DefaultResourceLoader?: new (options: Record<string, unknown>) => ResourceLoaderLike;
   getAgentDir?(): string;
@@ -386,22 +403,30 @@ export interface WorkerSessionOptions {
   /** Additional direct tools treated as explicitly granted by the caller. */
   explicitTools?: string[];
   availableTools?: string[];
+  /** Whether the worker should treat the project as trusted for project-local resources (default false). */
+  projectTrusted?: boolean;
   /** Inject a fake SDK in tests. */
   sdk?: PiSdkLike;
   /** Hook used by tests to observe normalized capabilities. */
   onCapabilities?: (capabilities: EffectiveCapabilities) => void;
 }
 
+export interface VirtualModelRefLike {
+  /** Pi 1.10 ModelRouteRequest nests the physical model under `model`. */
+  model?: { provider?: string; id?: string } | null;
+  /** Legacy/flattened form accepted for compatibility with earlier fakes/callers. */
+  provider?: string;
+  id?: string;
+  thinkingLevel?: string;
+  message?: { errorMessage?: string; stopReason?: string };
+}
+
 export interface VirtualModelRequestLike {
+  model?: { provider?: string; id?: string } | null;
   reason?: string;
   thinkingLevel?: string;
-  previous?: { provider?: string; id?: string; thinkingLevel?: string } | null;
-  failed?: {
-    provider?: string;
-    id?: string;
-    thinkingLevel?: string;
-    message?: { errorMessage?: string; stopReason?: string };
-  } | null;
+  previous?: VirtualModelRefLike | null;
+  failed?: VirtualModelRefLike | null;
   state?: unknown;
   messages?: unknown[];
   signal?: unknown;

@@ -267,6 +267,16 @@ function checkStringArray(value: unknown, pathPrefix: string, issues: string[]):
   }
 }
 
+function checkPathString(value: unknown, pathPrefix: string, issues: string[]): void {
+  if (typeof value !== "string" || value.trim() === "") {
+    issues.push(`${pathPrefix}: expected a non-empty string`);
+    return;
+  }
+  if (value.includes("\0")) {
+    issues.push(`${pathPrefix}: path must not contain NUL characters`);
+  }
+}
+
 function checkTierConfig(value: unknown, pathPrefix: string, issues: string[]): void {
   if (!isPlainObject(value)) {
     issues.push(`${pathPrefix}: expected an object`);
@@ -377,9 +387,7 @@ export function validateConfigObject(
       }
       if ("worktrees" in value.team) checkBoolean(value.team.worktrees, "team.worktrees", issues);
       if ("worktreeRoot" in value.team) {
-        if (typeof value.team.worktreeRoot !== "string" || value.team.worktreeRoot.trim() === "") {
-          issues.push("team.worktreeRoot: expected a non-empty string");
-        }
+        checkPathString(value.team.worktreeRoot, "team.worktreeRoot", issues);
       }
       if ("mergeStrategy" in value.team && !["auto", "ff", "merge", "arbiter"].includes(value.team.mergeStrategy as string)) {
         issues.push(`team.mergeStrategy: expected one of auto, ff, merge, arbiter; got ${JSON.stringify(value.team.mergeStrategy)}`);
@@ -405,9 +413,7 @@ export function validateConfigObject(
         }
       }
       if ("routingLogPath" in value.routing) {
-        if (typeof value.routing.routingLogPath !== "string" || value.routing.routingLogPath.trim() === "") {
-          issues.push("routing.routingLogPath: expected a non-empty string");
-        }
+        checkPathString(value.routing.routingLogPath, "routing.routingLogPath", issues);
       }
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
     }
@@ -480,9 +486,7 @@ export function validateConfigObject(
     } else {
       checkKnownKeys(value.artifacts, ARTIFACT_KEYS, "artifacts", issues);
       if ("root" in value.artifacts) {
-        if (typeof value.artifacts.root !== "string" || value.artifacts.root.trim() === "") {
-          issues.push("artifacts.root: expected a non-empty string");
-        }
+        checkPathString(value.artifacts.root, "artifacts.root", issues);
       }
       if ("persistSessions" in value.artifacts) {
         checkBoolean(value.artifacts.persistSessions, "artifacts.persistSessions", issues);
@@ -517,6 +521,7 @@ function readConfigFile(filePath: string, issues: string[]): unknown | undefined
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf8");
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
   } catch (error) {
     issues.push(`${filePath}: could not read file: ${error instanceof Error ? error.message : String(error)}`);
     return undefined;
@@ -545,7 +550,8 @@ export function resolveProjectConfigPath(options: LoadConfigOptions = {}): strin
   if (options.projectConfigPath) return options.projectConfigPath;
   const env = options.env ?? process.env;
   const configDir = env.PI_CONFIG_DIR_NAME || ".pi";
-  return path.join(options.cwd ?? process.cwd(), configDir, "pi-conductor.json");
+  const cwd = options.cwd ?? env.PASEO_AGENT_CWD ?? process.cwd();
+  return path.join(cwd, configDir, "pi-conductor.json");
 }
 
 /**
@@ -555,7 +561,9 @@ export function resolveProjectConfigPath(options: LoadConfigOptions = {}): strin
  */
 export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const userConfigPath = resolveUserConfigPath(options);
-  const projectTrusted = options.projectTrusted !== false;
+  // Fail closed: project-local config is only honored when the caller explicitly
+  // confirms the project is trusted (for example via Pi's ctx.isProjectTrusted()).
+  const projectTrusted = options.projectTrusted === true;
   const projectConfigPath = resolveProjectConfigPath(options);
   const issues: string[] = [];
 

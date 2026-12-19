@@ -1,4 +1,4 @@
-import type { ConductorConfig, TierName } from "../types.ts";
+import type { ConductorConfig, RunProgressUpdate, TierName } from "../types.ts";
 
 export const GOAL_STATE_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_GOAL_MAX_DURATION_MS = 48 * 60 * 60 * 1000;
@@ -372,6 +372,8 @@ export interface GoalRunOptions {
   taskTimeoutMs?: number;
   now?: () => Date;
   signal?: AbortSignal;
+  /** Optional safe, bounded progress callback invoked on lifecycle events. */
+  onProgress?: (update: RunProgressUpdate) => void;
 }
 
 export interface ResumeGoalOptions extends GoalRunOptions {

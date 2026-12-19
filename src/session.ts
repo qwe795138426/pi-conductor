@@ -23,18 +23,36 @@ const DEFAULT_WRITER_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "
 const MUTATING_TOOLS = new Set([
   "bash",
   "powershell",
+  "shell",
+  "exec",
+  "execute",
   "edit",
   "write",
   "multi_edit",
   "apply_patch",
+  "patch",
   "delete",
   "remove",
   "move",
+  "rename",
+  "copy",
+  "mkdir",
+  "touch",
   "notebook_edit",
   "str_replace_editor",
+  "create_file",
+  "write_file",
+  "append_file",
+  "apply_diff",
+  "run_command",
+  "run_shell",
 ]);
 
-const NETWORK_TOOL_PATTERN = /^(?:web|browser|fetch|http|curl|wget|playwright|puppeteer)(?:[_:-]|$)/i;
+const MUTATING_TOOL_PATTERN =
+  /(?:^|[_:-])(?:bash|powershell|shell|exec|execute|edit|write|delete|remove|patch|replace|create|move|rename|mkdir|touch|append|copy)(?:[_:-]|$)/i;
+
+const NETWORK_TOOL_PATTERN =
+  /(?:^|[_:-])(?:web|browser|fetch|http|https|curl|wget|playwright|puppeteer|network|url|download|upload|webhook)(?:[_:-]|$)/i;
 
 const RECURSIVE_TOOL_PATTERNS = [
   /^pi_long_task$/i,
@@ -52,12 +70,16 @@ export const KNOWN_RECURSIVE_TOOLS = [
   "pi_long_task",
   "pi_goal_task",
   "pi_subagent",
+  "pi_conductor",
   "subagent",
   "subagent_run",
   "conductor_goal",
   "conductor_team",
   "conductor_run",
   "conductor_plan",
+  "conductor_status",
+  "conductor_runs",
+  "conductor_control",
   "goal",
   "goal_loop",
   "spawn_agent",
@@ -77,7 +99,7 @@ export function isRecursiveToolName(name: string): boolean {
 }
 
 export function isMutatingToolName(name: string): boolean {
-  return MUTATING_TOOLS.has(name.toLowerCase());
+  return MUTATING_TOOLS.has(name.toLowerCase()) || MUTATING_TOOL_PATTERN.test(name);
 }
 
 export function isNetworkToolName(name: string): boolean {
@@ -96,6 +118,21 @@ function dedupe(items: readonly string[]): string[] {
   return out;
 }
 
+function sanitizeMcpSegment(value: string, allowStar: boolean): string {
+  const pattern = allowStar ? /[^A-Za-z0-9_*]/g : /[^A-Za-z0-9_]/g;
+  return value.replace(pattern, "_");
+}
+
+function isUsableMcpSegment(value: string): boolean {
+  return value.length > 0 && !/^_+$/.test(value);
+}
+
+/**
+ * Normalize MCP grants into Pi's `mcp__<server>__<tool>` namespace. Pi sanitizes
+ * every non `[A-Za-z0-9_]` character to `_`, so grants are sanitized the same way
+ * to keep configured names matching the tools Pi actually registers. Only `*` is
+ * treated as a wildcard because Pi's tool matcher supports `*` (not `?`).
+ */
 function normalizeMcpGrants(grants: readonly string[]): { servers: string[]; patterns: string[] } {
   const servers: string[] = [];
   const patterns: string[] = [];
@@ -108,17 +145,46 @@ function normalizeMcpGrants(grants: readonly string[]): { servers: string[]; pat
       continue;
     }
     if (grant.startsWith("mcp__")) {
-      patterns.push(grant);
-      const parts = grant.split("__");
-      if (parts.length >= 2 && parts[1] && !parts[1].includes("*")) servers.push(parts[1]);
+      const rest = grant.slice("mcp__".length);
+      if (!rest) continue;
+      const parts = rest.split("__");
+      const serverRaw = parts[0] ?? "";
+      if (!serverRaw) continue;
+      if (serverRaw === "*") {
+        const wildcardTool = parts.length > 1 ? sanitizeMcpSegment(parts.slice(1).join("__"), true) : "";
+        servers.push("*");
+        if (parts.length > 1 && isUsableMcpSegment(wildcardTool)) {
+          patterns.push(`mcp__*__${wildcardTool}`);
+        } else {
+          patterns.push("mcp__*");
+        }
+        continue;
+      }
+      const server = sanitizeMcpSegment(serverRaw, true);
+      if (!isUsableMcpSegment(server)) continue;
+      const serverHasWildcard = server.includes("*");
+      if (!serverHasWildcard) servers.push(server);
+      if (parts.length === 1) {
+        patterns.push(`mcp__${server}__*`);
+        continue;
+      }
+      const tool = sanitizeMcpSegment(parts.slice(1).join("__"), true);
+      if (!isUsableMcpSegment(tool)) {
+        patterns.push(`mcp__${server}__*`);
+      } else {
+        patterns.push(`mcp__${server}__${tool}`);
+      }
       continue;
     }
-    if (/[*?]/.test(grant)) {
-      patterns.push(`mcp__${grant.replace(/[^A-Za-z0-9_*?]/g, "_")}__*`);
+    if (grant.includes("*")) {
+      const server = sanitizeMcpSegment(grant, true);
+      if (isUsableMcpSegment(server)) patterns.push(`mcp__${server}__*`);
       continue;
     }
-    servers.push(grant);
-    patterns.push(`mcp__${grant.replace(/[^A-Za-z0-9_]/g, "_")}__*`);
+    const server = sanitizeMcpSegment(grant, false);
+    if (!isUsableMcpSegment(server)) continue;
+    servers.push(server);
+    patterns.push(`mcp__${server}__*`);
   }
   return { servers: dedupe(servers), patterns: dedupe(patterns) };
 }
@@ -141,9 +207,11 @@ export function resolveCapabilityGrants(
   const base = resolveRoleConfig(config, role);
   const merged: RoleConfig = { ...base, ...(options.overrides ?? {}) };
   const writerRole = ["worker", "merger", "refactor", "arbiter"].includes(role);
-  const readOnly =
-    merged.readOnly ??
-    (!writerRole || READ_ONLY_ROLES.includes(role as (typeof READ_ONLY_ROLES)[number]) || /review/i.test(role));
+  const forcedReadOnly = READ_ONLY_ROLES.includes(role as (typeof READ_ONLY_ROLES)[number]) || /review/i.test(role);
+  // Planner/reviewer/goal-reviewer roles are always read-only; explicit config or
+  // runtime overrides cannot make them writable. Unknown roles stay read-only unless
+  // they explicitly opt in with readOnly: false.
+  const readOnly = forcedReadOnly ? true : (merged.readOnly ?? !writerRole);
   const availableTools = options.availableTools ?? [];
 
   const configuredTools = merged.tools ?? (readOnly ? readOnlyToolNames() : [...DEFAULT_WRITER_TOOLS]);
@@ -237,6 +305,12 @@ interface RuntimeResolution {
   resolver: unknown;
 }
 
+function looksLikeModelRuntime(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.getModel === "function" && typeof record.streamSimple === "function";
+}
+
 async function resolveRuntime(
   sdk: PiSdkLike,
   options: WorkerSessionOptions,
@@ -251,27 +325,31 @@ async function resolveRuntime(
   }
   if (options.modelRegistry) {
     const registryRecord = options.modelRegistry as Record<string, unknown>;
-    if (registryRecord.runtime) {
+    const runtime = registryRecord.runtime ?? (looksLikeModelRuntime(options.modelRegistry) ? options.modelRegistry : undefined);
+    if (runtime) {
       return {
-        sessionOptions: { modelRuntime: registryRecord.runtime },
+        sessionOptions: {
+          modelRuntime: runtime,
+          ...(options.authStorage ? { authStorage: options.authStorage } : {}),
+        },
         source: "host",
-        resolver: registryRecord.runtime,
+        resolver: runtime,
       };
     }
     return {
-      sessionOptions: { modelRegistry: options.modelRegistry },
+      sessionOptions: {
+        modelRegistry: options.modelRegistry,
+        ...(options.authStorage ? { authStorage: options.authStorage } : {}),
+      },
       source: "host",
       resolver: options.modelRegistry,
     };
   }
   if (options.authStorage) {
     return {
-      sessionOptions: {
-        authStorage: options.authStorage,
-        ...(options.modelRegistry ? { modelRegistry: options.modelRegistry } : {}),
-      },
+      sessionOptions: { authStorage: options.authStorage },
       source: "host",
-      resolver: options.modelRegistry ?? options.authStorage,
+      resolver: options.authStorage,
     };
   }
   if (sdk.ModelRuntime?.create) {
@@ -330,11 +408,12 @@ function createFallbackResourceLoader(systemPrompt: string): ResourceLoaderLike 
 }
 
 function isolateResourceLoader(loader: ResourceLoaderLike, sdk: PiSdkLike): ResourceLoaderLike {
+  const extensionRuntime = typeof sdk.createExtensionRuntime === "function" ? sdk.createExtensionRuntime() : undefined;
   return {
     getExtensions: () => ({
       extensions: [],
       errors: [],
-      runtime: typeof sdk.createExtensionRuntime === "function" ? sdk.createExtensionRuntime() : undefined,
+      runtime: extensionRuntime,
     }),
     getSkills: () => callLoader(loader, "getSkills", { skills: [], diagnostics: [] }),
     getPrompts: () => callLoader(loader, "getPrompts", { prompts: [], diagnostics: [] }),
@@ -408,11 +487,15 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     }
   }
 
+  const projectTrusted = options.projectTrusted === true;
   const settingsManager =
     options.settingsManager ??
     (sdk.SettingsManager?.inMemory
-      ? sdk.SettingsManager.inMemory({ retry: { enabled: true, maxRetries: 2 }, compaction: { enabled: true } })
-      : sdk.SettingsManager?.create?.(cwd, agentDir));
+      ? sdk.SettingsManager.inMemory(
+          { retry: { enabled: true, maxRetries: 2 }, compaction: { enabled: true } },
+          { projectTrusted },
+        )
+      : sdk.SettingsManager?.create?.(cwd, agentDir, { projectTrusted }));
 
   let thinkingLevel = options.thinkingLevel;
   if (!thinkingLevel && model && typeof model === "object" && "provider" in model && "id" in model) {
@@ -475,27 +558,36 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
 
   const result = await sdk.createAgentSession(createOptions);
   const diagnostics = extractDiagnostics(result.extensionsResult);
-  if ((grants.mcpToolPatterns.length > 0 || grants.extensions.length > 0) && typeof result.session.bindExtensions === "function") {
-    try {
-      await result.session.bindExtensions({});
-    } catch (error) {
-      diagnostics.push(`bindExtensions: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
   let capabilitiesPath: string | undefined;
-  if (options.artifactDir) {
-    const dir = path.join(options.artifactDir, "sessions");
-    mkdirSync(dir, { recursive: true });
-    const file = `${sanitizeFilePart(role)}-${sanitizeFilePart(options.taskId ?? "session")}.json`;
-    capabilitiesPath = path.join(dir, file);
-    writeFileSync(
-      capabilitiesPath,
-      `${JSON.stringify({ ...modelCapabilities, sessionId: result.session.sessionId, sessionFile: result.session.sessionFile }, null, 2)}\n`,
-      "utf8",
-    );
+  try {
+    if ((grants.mcpToolPatterns.length > 0 || grants.extensions.length > 0) && typeof result.session.bindExtensions === "function") {
+      try {
+        await result.session.bindExtensions({});
+      } catch (error) {
+        diagnostics.push(`bindExtensions: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    if (options.artifactDir) {
+      const dir = path.join(options.artifactDir, "sessions");
+      mkdirSync(dir, { recursive: true });
+      const file = `${sanitizeFilePart(role)}-${sanitizeFilePart(options.taskId ?? "session")}.json`;
+      capabilitiesPath = path.join(dir, file);
+      writeFileSync(
+        capabilitiesPath,
+        `${JSON.stringify({ ...modelCapabilities, sessionId: result.session.sessionId, sessionFile: result.session.sessionFile }, null, 2)}\n`,
+        "utf8",
+      );
+    }
+    options.onCapabilities?.(modelCapabilities);
+  } catch (error) {
+    try {
+      await Promise.resolve(result.session.dispose?.());
+    } catch {
+      // preserve the original setup error
+    }
+    throw error;
   }
-  options.onCapabilities?.(modelCapabilities);
 
   let disposed = false;
   const dispose = async (): Promise<void> => {

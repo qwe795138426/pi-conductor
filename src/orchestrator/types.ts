@@ -19,6 +19,7 @@ import type {
   RoleGrants,
   RoleTier,
   RoutingDecision,
+  RunProgressUpdate,
   TierName,
   ThinkingLevel,
 } from "../types.ts";
@@ -172,6 +173,8 @@ export interface OrchestratorGoalOptions {
   maxDurationMs?: number;
   taskTimeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional safe progress callback forwarded to the goal engine. */
+  onProgress?: (update: RunProgressUpdate) => void;
 }
 
 export interface OrchestratorTeamOptions {
@@ -194,6 +197,8 @@ export interface OrchestratorTeamOptions {
   taskTimeoutMs?: number;
   autoCommit?: boolean;
   signal?: AbortSignal;
+  /** Optional safe progress callback forwarded to the team engine. */
+  onProgress?: (update: RunProgressUpdate) => void;
 }
 
 export interface OrchestratorOptions {

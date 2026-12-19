@@ -63,18 +63,37 @@ async function promptSession(
   session: { prompt?: (...args: unknown[]) => unknown },
   prompt: string,
   timeoutMs: number,
-): Promise<{ timedOut: boolean }> {
+  signal?: AbortSignal,
+): Promise<{ timedOut: boolean; aborted: boolean }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  let aborted = false;
   try {
-    const timedOut = await Promise.race([
-      Promise.resolve(session.prompt?.(prompt)).then(() => false),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(true), Math.max(1, timeoutMs));
+    const abortPromise = new Promise<"aborted">((resolve) => {
+      if (signal?.aborted) {
+        aborted = true;
+        resolve("aborted");
+        return;
+      }
+      if (signal) {
+        onAbort = () => {
+          aborted = true;
+          resolve("aborted");
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    const outcome = await Promise.race([
+      Promise.resolve(session.prompt?.(prompt)).then(() => "done" as const),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), Math.max(1, timeoutMs));
       }),
+      abortPromise,
     ]);
-    return { timedOut };
+    return { timedOut: outcome === "timeout", aborted: outcome === "aborted" || aborted };
   } finally {
     if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -119,6 +138,17 @@ function buildTeamPrompt(request: TeamWorkerRequest): string {
 export function createSessionTeamWorker(options: SessionTeamRunnerOptions): TeamWorkerRunner {
   return async (request: TeamWorkerRequest): Promise<TeamWorkerResult> => {
     const startedAt = new Date().toISOString();
+    if (request.signal?.aborted) {
+      return {
+        status: "failed",
+        summary: `task ${request.task.id} cancelled`,
+        text: "",
+        turns: 1,
+        error: "cancelled",
+        startedAt,
+        endedAt: new Date().toISOString(),
+      };
+    }
     const promptText = request.prompt || buildTeamPrompt(request);
     const selected = await selectModel(
       options,
@@ -145,7 +175,20 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
     });
     const collector = collectSessionText(created.session);
     try {
-      const { timedOut } = await promptSession(created.session, promptText, request.timeoutMs);
+      const { timedOut, aborted } = await promptSession(created.session, promptText, request.timeoutMs, request.signal);
+      if (aborted) {
+        return {
+          status: "failed",
+          summary: `task ${request.task.id} cancelled`,
+          text: collector.getText(),
+          turns: collector.getTurns() || 1,
+          error: "cancelled",
+          model: created.capabilities.model?.ref,
+          thinkingLevel: created.capabilities.thinkingLevel,
+          startedAt,
+          endedAt: new Date().toISOString(),
+        };
+      }
       if (timedOut) {
         return {
           status: "failed",
@@ -193,6 +236,14 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
 /** Create a semantic merge arbiter runner backed by an isolated Pi session. */
 export function createSessionArbiter(options: SessionTeamRunnerOptions): ArbiterRunner {
   return async (request: ArbiterRequest): Promise<ArbiterResult> => {
+    if (request.signal?.aborted) {
+      return {
+        status: "failed",
+        resolved: false,
+        error: "cancelled",
+        summary: "arbiter cancelled",
+      };
+    }
     const selected = await selectModel(
       options,
       "arbiter",
@@ -217,7 +268,22 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
     });
     const collector = collectSessionText(created.session);
     try {
-      const { timedOut } = await promptSession(created.session, request.prompt, request.timeoutMs ?? 30 * 60 * 1000);
+      const { timedOut, aborted } = await promptSession(
+        created.session,
+        request.prompt,
+        request.timeoutMs ?? 30 * 60 * 1000,
+        request.signal,
+      );
+      if (aborted) {
+        return {
+          status: "failed",
+          resolved: false,
+          error: "cancelled",
+          summary: "arbiter cancelled",
+          model: created.capabilities.model?.ref,
+          thinkingLevel: created.capabilities.thinkingLevel,
+        };
+      }
       if (timedOut) {
         return {
           status: "failed",

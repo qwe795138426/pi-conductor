@@ -1,0 +1,191 @@
+/**
+ * Safe, bounded progress formatting and throttling for long-running conductor tools.
+ *
+ * Engine events can include goal text, worker summaries, steering messages, and
+ * artifact paths. Progress updates are intentionally built from event type plus
+ * bounded identifiers/counts so secrets never leak into tool partial results.
+ */
+import type { RunProgressUpdate } from "./types.ts";
+
+const MAX_ID_LENGTH = 64;
+const MAX_MESSAGE_LENGTH = 180;
+const MAX_TEXT_LENGTH = 240;
+
+function stripControlCharacters(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function sanitizeProgressText(value: unknown, maxLength = MAX_MESSAGE_LENGTH): string {
+  let text = stripControlCharacters(typeof value === "string" ? value : String(value ?? ""));
+  text = text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\b(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]");
+  if (text.length > maxLength) text = `${text.slice(0, Math.max(0, maxLength - 1))}…`;
+  return text;
+}
+
+function sanitizeProgressToken(value: unknown, fallback = ""): string {
+  const text = stripControlCharacters(typeof value === "string" ? value : "");
+  if (!text) return fallback;
+  return text.length > MAX_ID_LENGTH ? text.slice(0, MAX_ID_LENGTH) : text;
+}
+
+export function formatProgressMessage(
+  type: string,
+  details: {
+    taskId?: string;
+    waveIndex?: number;
+    completedTasks?: number;
+    totalTasks?: number;
+    completedWaves?: number;
+    totalWaves?: number;
+  } = {},
+): string {
+  const parts: string[] = [sanitizeProgressToken(type, "progress").replace(/_/g, " ")];
+  if (details.taskId) parts.push(`task ${sanitizeProgressToken(details.taskId)}`);
+  if (typeof details.waveIndex === "number" && Number.isFinite(details.waveIndex)) {
+    parts.push(`wave ${Math.trunc(details.waveIndex)}`);
+  }
+  if (typeof details.totalTasks === "number" && Number.isFinite(details.totalTasks)) {
+    const completed = Math.max(0, Math.trunc(details.completedTasks ?? 0));
+    const total = Math.max(0, Math.trunc(details.totalTasks));
+    parts.push(`${completed}/${total} tasks`);
+  }
+  if (typeof details.totalWaves === "number" && Number.isFinite(details.totalWaves)) {
+    const completed = Math.max(0, Math.trunc(details.completedWaves ?? 0));
+    const total = Math.max(0, Math.trunc(details.totalWaves));
+    parts.push(`${completed}/${total} waves`);
+  }
+  return sanitizeProgressText(parts.join(" · "));
+}
+
+export function formatProgressUpdate(update: RunProgressUpdate): string {
+  const mode = update.mode === "team" ? "team" : "goal";
+  const runId = sanitizeProgressToken(update.runId);
+  const prefix = runId ? `pi-conductor ${mode} [${runId}]` : `pi-conductor ${mode}`;
+  const message = sanitizeProgressText(update.message);
+  const text = `${prefix}: ${message}`;
+  return text.length > MAX_TEXT_LENGTH ? `${text.slice(0, MAX_TEXT_LENGTH - 1)}…` : text;
+}
+
+function progressDetails(update: RunProgressUpdate): Record<string, unknown> {
+  const progress: Record<string, unknown> = {
+    type: sanitizeProgressToken(update.type, "progress"),
+    mode: update.mode === "team" ? "team" : "goal",
+  };
+  if (update.runId) progress.runId = sanitizeProgressToken(update.runId);
+  if (update.phase) progress.phase = sanitizeProgressToken(update.phase);
+  if (update.status) progress.status = sanitizeProgressToken(update.status);
+  if (update.taskId) progress.taskId = sanitizeProgressToken(update.taskId);
+  if (typeof update.waveIndex === "number" && Number.isFinite(update.waveIndex)) {
+    progress.waveIndex = Math.trunc(update.waveIndex);
+  }
+  if (typeof update.iterations === "number" && Number.isFinite(update.iterations)) {
+    progress.iterations = Math.trunc(update.iterations);
+  }
+  for (const key of ["completedTasks", "totalTasks", "completedWaves", "totalWaves"] as const) {
+    const value = update[key];
+    if (typeof value === "number" && Number.isFinite(value)) progress[key] = Math.max(0, Math.trunc(value));
+  }
+  return { progress };
+}
+
+export interface ToolProgressReporterOptions {
+  onUpdate?: (update: unknown) => void;
+  /** Minimum interval between emitted updates; the first update is always emitted. */
+  minIntervalMs?: number;
+  now?: () => number;
+}
+
+export interface ToolProgressReporter {
+  onProgress(update: RunProgressUpdate): void;
+  flush(): void;
+  dispose(): void;
+}
+
+/**
+ * Create a throttled reporter that emits Pi tool partial results. Leading updates
+ * are emitted immediately; intermediate updates are coalesced into a single
+ * trailing update and flushed when the run ends. Missing or throwing `onUpdate`
+ * callbacks are ignored so headless/Paseo runs never fail because of UI.
+ */
+export function createToolProgressReporter(options: ToolProgressReporterOptions): ToolProgressReporter {
+  const onUpdate = typeof options.onUpdate === "function" ? options.onUpdate : undefined;
+  const interval = Math.max(0, Math.floor(options.minIntervalMs ?? 250));
+  const now = options.now ?? (() => Date.now());
+  let lastEmitAt = -Infinity;
+  let lastKey = "";
+  let pending: RunProgressUpdate | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+
+  const emit = (update: RunProgressUpdate): void => {
+    if (!onUpdate) return;
+    const text = formatProgressUpdate(update);
+    const details = progressDetails(update);
+    const key = `${text}\u0000${JSON.stringify(details)}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    try {
+      onUpdate({ content: [{ type: "text", text }], details });
+    } catch {
+      // Progress updates must never break tool execution.
+    }
+  };
+
+  const clearTimer = (): void => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = undefined;
+  };
+
+  const emitPending = (): void => {
+    const next = pending;
+    pending = undefined;
+    if (!next) return;
+    lastEmitAt = now();
+    emit(next);
+  };
+
+  const scheduleTrailing = (delay: number): void => {
+    if (timer || closed) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (closed) return;
+      emitPending();
+    }, Math.max(0, delay));
+    (timer as unknown as { unref?: () => void }).unref?.();
+  };
+
+  const onProgress = (update: RunProgressUpdate): void => {
+    if (closed || !onUpdate) return;
+    const current = now();
+    if (!pending && current - lastEmitAt >= interval) {
+      lastEmitAt = current;
+      emit(update);
+      return;
+    }
+    pending = update;
+    const elapsed = current - lastEmitAt;
+    if (elapsed >= interval) {
+      clearTimer();
+      emitPending();
+      return;
+    }
+    scheduleTrailing(interval - elapsed);
+  };
+
+  const flush = (): void => {
+    clearTimer();
+    if (pending) emitPending();
+  };
+
+  const dispose = (): void => {
+    clearTimer();
+    pending = undefined;
+    closed = true;
+  };
+
+  return { onProgress, flush, dispose };
+}

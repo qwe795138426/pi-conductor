@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import type { ConductorConfig } from "../types.ts";
@@ -30,16 +30,75 @@ export interface TeamStorePaths {
   tasksDir: string;
 }
 
+export class TeamStoreError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TeamStoreError";
+  }
+}
+
+export function validateTeamRunId(runId: string): string {
+  if (typeof runId !== "string") throw new TeamStoreError("team run id must be a string");
+  const trimmed = runId.trim();
+  if (!trimmed) throw new TeamStoreError("team run id must be non-empty");
+  if (
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    path.isAbsolute(trimmed) ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    throw new TeamStoreError(`invalid team run id: ${JSON.stringify(runId)}`);
+  }
+  return trimmed;
+}
+
 export function createTeamRunId(now: () => Date = () => new Date()): string {
   const stamp = now().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
-  return `team-${stamp}-${randomBytes(3).toString("hex")}`;
+  return `team-${stamp}-${randomBytes(6).toString("hex")}`;
 }
 
 export function resolveTeamRunDir(options: TeamStoreOptions): string {
   const repoRoot = path.resolve(options.repoRoot);
+  const runId = validateTeamRunId(options.runId);
   if (options.runDir) return path.resolve(repoRoot, options.runDir);
   const root = options.artifactRoot ?? options.config?.artifacts.root ?? "tmp/pi-conductor";
-  return path.resolve(repoRoot, root, options.runId);
+  return path.resolve(repoRoot, root, runId);
+}
+
+function atomicWrite(filePath: string, content: string): void {
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmp, content, "utf8");
+    renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // best-effort cleanup of the temporary checkpoint file
+    }
+    throw error;
+  }
+}
+
+function safeArtifactPart(value: string, fallback: string, maxLength: number): string {
+  const original = value.trim();
+  const cleaned = original
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "_")
+    .slice(0, maxLength);
+  const safe =
+    cleaned.length > 0 &&
+    cleaned === original &&
+    cleaned.length <= maxLength &&
+    /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(cleaned) &&
+    !cleaned.includes("..");
+  if (safe) return cleaned;
+  const base = cleaned && !/^_+$/.test(cleaned) ? cleaned : fallback;
+  const hash = createHash("sha256").update(value).digest("hex").slice(0, 6);
+  return `${base.slice(0, Math.max(1, maxLength - 7))}-${hash}`;
 }
 
 export class TeamStore {
@@ -53,8 +112,8 @@ export class TeamStore {
 
   constructor(options: TeamStoreOptions) {
     this.repoRoot = path.resolve(options.repoRoot);
-    this.runId = options.runId;
-    this.runDir = resolveTeamRunDir({ ...options, repoRoot: this.repoRoot });
+    this.runId = validateTeamRunId(options.runId);
+    this.runDir = resolveTeamRunDir({ ...options, repoRoot: this.repoRoot, runId: this.runId });
     this.statePath = path.join(this.runDir, TEAM_ARTIFACT_FILES.state);
     this.eventsPath = path.join(this.runDir, TEAM_ARTIFACT_FILES.events);
     this.reportPath = path.join(this.runDir, TEAM_ARTIFACT_FILES.report);
@@ -88,13 +147,11 @@ export class TeamStore {
   }
 
   saveState(state: TeamState): void {
-    mkdirSync(this.runDir, { recursive: true });
-    writeFileSync(this.statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    atomicWrite(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
   }
 
   saveReport(state: TeamState): void {
-    mkdirSync(this.runDir, { recursive: true });
-    writeFileSync(this.reportPath, renderTeamReport(state), "utf8");
+    atomicWrite(this.reportPath, renderTeamReport(state));
   }
 
   saveAll(state: TeamState): void {
@@ -103,8 +160,8 @@ export class TeamStore {
   }
 
   writeTaskArtifact(taskId: string, fileName: string, data: unknown): string {
-    const safeTask = taskId.replace(/[^A-Za-z0-9._-]+/g, "_") || "task";
-    const safeFile = fileName.replace(/[^A-Za-z0-9._-]+/g, "_") || "artifact";
+    const safeTask = safeArtifactPart(taskId, "task", 80);
+    const safeFile = safeArtifactPart(fileName, "artifact", 120);
     const dir = path.join(this.tasksDir, safeTask);
     mkdirSync(dir, { recursive: true });
     const target = path.join(dir, safeFile);

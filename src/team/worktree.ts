@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -159,14 +160,28 @@ function assertExistingRealPathInside(root: string, target: string): void {
   }
 }
 
+function shortHash(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 6);
+}
+
 function sanitizeRefPart(value: string): string {
-  const cleaned = value
-    .trim()
+  const original = value.trim();
+  const cleaned = original
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/\.{2,}/g, "_")
     .replace(/^[-.]+/, "")
     .replace(/[.]+$/, "");
-  return cleaned.slice(0, 80) || "item";
+  const safe =
+    cleaned.length > 0 &&
+    cleaned === original &&
+    cleaned.length <= 80 &&
+    /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(cleaned) &&
+    !cleaned.includes("..") &&
+    !cleaned.endsWith(".");
+  const base = cleaned.slice(0, 80) || "item";
+  // Preserve readable names for already-safe refs while preventing collisions
+  // between sanitized unicode/space names (for example Chinese task ids).
+  return safe ? base : `${base}-${shortHash(value)}`;
 }
 
 function validateRefArg(value: string, label: string): string {
@@ -199,19 +214,26 @@ export class WorktreeManager {
   readonly repoRoot: string;
   readonly root: string;
   readonly runId: string;
+  private readonly branchRunId: string;
   private readonly leases = new Set<string>();
 
   constructor(options: WorktreeManagerOptions) {
     if (!options.repoRoot || !options.repoRoot.trim()) throw new WorktreeError("repoRoot is required");
     if (!options.worktreeRoot || !options.worktreeRoot.trim()) throw new WorktreeError("worktreeRoot is required");
     this.repoRoot = path.resolve(options.repoRoot);
-    this.root = path.isAbsolute(options.worktreeRoot)
+    const configuredRoot = path.isAbsolute(options.worktreeRoot)
       ? path.resolve(options.worktreeRoot)
       : path.resolve(this.repoRoot, options.worktreeRoot);
-    if (this.root === path.parse(this.root).root) {
+    if (configuredRoot === path.parse(configuredRoot).root) {
       throw new WorktreePathError("worktree root cannot be the filesystem root");
     }
-    this.runId = sanitizeRefPart(options.runId ?? "run");
+    const runSegment = validatePathSegment(options.runId ?? "run", "runId");
+    this.runId = runSegment;
+    this.branchRunId = sanitizeRefPart(runSegment);
+    // Each run gets its own subdirectory so concurrent Paseo agents/runs using
+    // the same configured worktree root never collide on wave/task paths.
+    this.root = path.resolve(configuredRoot, runSegment);
+    assertPathWithinRoot(configuredRoot, this.root);
   }
 
   worktreePathFor(waveIndex: number, taskId: string): string {
@@ -229,7 +251,7 @@ export class WorktreeManager {
       throw new WorktreePathError(`waveIndex must be a non-negative integer; got ${String(waveIndex)}`);
     }
     const safeTask = sanitizeRefPart(validatePathSegment(taskId, "taskId"));
-    return `conductor/${this.runId}/w${waveIndex}/${safeTask}`;
+    return `conductor/${this.branchRunId}/w${waveIndex}/${safeTask}`;
   }
 
   private assertGitRepo(): void {
@@ -317,6 +339,9 @@ export class WorktreeManager {
     const branch = options.branch ?? (typeof worktree === "string" ? undefined : worktree.branch);
     const deleteBranch = options.deleteBranch !== false;
     const key = path.resolve(resolved);
+    if (isBrokenSymlink(resolved)) {
+      throw new WorktreePathError(`refusing to clean up broken symlinked worktree path: ${resolved}`);
+    }
 
     if (existsSync(resolved)) {
       assertExistingRealPathInside(this.root, resolved);
@@ -337,11 +362,18 @@ export class WorktreeManager {
     }
     this.releaseLease(key);
 
-    // Remove the now-empty wave directory if it is safe and empty.
+    // Remove the now-empty wave and run directories if safe and empty.
     const waveDir = path.dirname(resolved);
     if (isPathInside(this.root, waveDir) && existsSync(waveDir)) {
       try {
         if (readdirSync(waveDir).length === 0) rmdirSync(waveDir);
+      } catch {
+        // ignore best-effort empty directory cleanup
+      }
+    }
+    if (existsSync(this.root)) {
+      try {
+        if (readdirSync(this.root).length === 0) rmdirSync(this.root);
       } catch {
         // ignore best-effort empty directory cleanup
       }

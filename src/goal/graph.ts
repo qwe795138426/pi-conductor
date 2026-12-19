@@ -70,16 +70,22 @@ function normalizeOneTask(raw: unknown, index: number): GoalTask {
   };
 }
 
-export function normalizeTaskGraph(input: unknown): GoalTask[] {
-  let rawTasks: unknown = input;
-  if (isRecord(input) && Array.isArray(input.tasks)) rawTasks = input.tasks;
-  if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
-    throw new TaskGraphError("planner must produce a non-empty task graph");
-  }
-  const tasks = rawTasks.map((raw, index) => normalizeOneTask(raw, index));
-  const ids = new Set<string>();
+export interface TaskGraphValidationOptions {
+  /** Existing task ids that a partial (for example targeted replan) graph may depend on. */
+  knownTaskIds?: readonly string[];
+}
+
+type GraphTask = Pick<GoalTask, "id" | "dependencies">;
+
+export function validateTaskGraph(
+  tasks: readonly GraphTask[],
+  options: TaskGraphValidationOptions = {},
+): void {
+  const ids = new Set<string>(options.knownTaskIds ?? []);
+  const localIds = new Set<string>();
   for (const task of tasks) {
-    if (ids.has(task.id)) throw new TaskGraphError(`duplicate task id: ${task.id}`);
+    if (localIds.has(task.id)) throw new TaskGraphError(`duplicate task id: ${task.id}`);
+    localIds.add(task.id);
     ids.add(task.id);
   }
   for (const task of tasks) {
@@ -88,11 +94,6 @@ export function normalizeTaskGraph(input: unknown): GoalTask[] {
       if (!ids.has(dependency)) throw new TaskGraphError(`task ${task.id} depends on unknown task ${dependency}`);
     }
   }
-  detectCycle(tasks);
-  return tasks;
-}
-
-function detectCycle(tasks: readonly GoalTask[]): void {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const visiting = new Set<string>();
   const visited = new Set<string>();
@@ -101,14 +102,30 @@ function detectCycle(tasks: readonly GoalTask[]): void {
     if (visiting.has(id)) {
       throw new TaskGraphError(`task graph cycle detected: ${[...path, id].join(" -> ")}`);
     }
+    const task = byId.get(id);
+    if (!task) {
+      visited.add(id);
+      return;
+    }
     visiting.add(id);
-    for (const dependency of byId.get(id)?.dependencies ?? []) {
+    for (const dependency of task.dependencies) {
       visit(dependency, [...path, id]);
     }
     visiting.delete(id);
     visited.add(id);
   };
   for (const task of tasks) visit(task.id, []);
+}
+
+export function normalizeTaskGraph(input: unknown, options: TaskGraphValidationOptions = {}): GoalTask[] {
+  let rawTasks: unknown = input;
+  if (isRecord(input) && Array.isArray(input.tasks)) rawTasks = input.tasks;
+  if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
+    throw new TaskGraphError("planner must produce a non-empty task graph");
+  }
+  const tasks = rawTasks.map((raw, index) => normalizeOneTask(raw, index));
+  validateTaskGraph(tasks, options);
+  return tasks;
 }
 
 export function taskGraphWaves(tasks: readonly GoalTask[]): GoalTask[][] {
@@ -224,7 +241,6 @@ export function mergeReplannedTasks(
   config: Config,
 ): GoalTaskState[] {
   const existingById = new Map(existing.map((task) => [task.id, task]));
-  const plannedIds = new Set(planned.map((task) => task.id));
   const result: GoalTaskState[] = [];
   const seen = new Set<string>();
   for (const task of planned) {
@@ -239,17 +255,21 @@ export function mergeReplannedTasks(
   if (scope === "targeted") {
     for (const task of existing) {
       if (seen.has(task.id)) continue;
+      // Keep still-relevant tasks from the previous plan, but let a targeted replan
+      // replace or omit blocked/failed tasks that could otherwise prevent completion.
+      if (task.status === "blocked" || task.status === "failed") continue;
       result.push(task);
       seen.add(task.id);
     }
   } else {
     for (const task of existing) {
-      if (!plannedIds.has(task.id) && task.status === "completed") {
+      if (!seen.has(task.id) && task.status === "completed") {
         result.push(task);
         seen.add(task.id);
       }
     }
   }
+  validateTaskGraph(result);
   return result;
 }
 

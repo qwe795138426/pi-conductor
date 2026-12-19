@@ -93,20 +93,30 @@ export class SteeringMailbox {
     }
     let normalized: SteeringTarget;
     if (typeof target === "string") {
-      if (target === "all" || target === "") normalized = { all: true };
-      else if (target.startsWith("task:")) normalized = { taskId: target.slice(5) };
-      else if (target.startsWith("wave:")) {
-        const waveIndex = Number.parseInt(target.slice(5), 10);
-        if (!Number.isInteger(waveIndex) || waveIndex < 0) throw new SteeringError(`invalid steering wave target: ${target}`);
+      const trimmedTarget = target.trim();
+      if (trimmedTarget === "all" || trimmedTarget === "") normalized = { all: true };
+      else if (trimmedTarget.startsWith("task:")) normalized = { taskId: trimmedTarget.slice(5).trim() };
+      else if (trimmedTarget.startsWith("wave:")) {
+        const rawWave = trimmedTarget.slice(5).trim();
+        if (!/^\d+$/.test(rawWave)) throw new SteeringError(`invalid steering wave target: ${target}`);
+        const waveIndex = Number(rawWave);
+        if (!Number.isSafeInteger(waveIndex) || waveIndex < 0) {
+          throw new SteeringError(`invalid steering wave target: ${target}`);
+        }
         normalized = { waveIndex };
       } else {
-        normalized = { taskId: target };
+        normalized = { taskId: trimmedTarget };
       }
-    } else {
+    } else if (target && typeof target === "object") {
       normalized = target;
+    } else {
+      throw new SteeringError("invalid steering target");
     }
-    if (normalized.taskId !== undefined && normalized.taskId.trim() === "") {
-      throw new SteeringError("steering taskId target cannot be empty");
+    if (normalized.taskId !== undefined) {
+      if (typeof normalized.taskId !== "string") throw new SteeringError("steering taskId target must be a string");
+      const taskId = normalized.taskId.trim();
+      if (!taskId) throw new SteeringError("steering taskId target cannot be empty");
+      normalized = { ...normalized, taskId };
     }
     if (normalized.waveIndex !== undefined && (!Number.isInteger(normalized.waveIndex) || normalized.waveIndex < 0)) {
       throw new SteeringError("steering waveIndex must be a non-negative integer");

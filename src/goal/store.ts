@@ -5,11 +5,12 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 
-import type { ConductorConfig } from "../types.ts";
+import { TIER_NAMES, type ConductorConfig } from "../types.ts";
 import {
   DEFAULT_GOAL_MAX_DURATION_MS,
   DEFAULT_GOAL_TASK_TIMEOUT_MS,
@@ -60,14 +61,32 @@ export interface GoalStorePaths {
 
 export function createGoalRunId(now: () => Date = () => new Date()): string {
   const stamp = now().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
-  return `goal-${stamp}-${randomBytes(3).toString("hex")}`;
+  return `goal-${stamp}-${randomBytes(6).toString("hex")}`;
+}
+
+export function validateGoalRunId(runId: string): string {
+  if (typeof runId !== "string") throw new GoalStateError("goal run id must be a string");
+  const trimmed = runId.trim();
+  if (!trimmed) throw new GoalStateError("goal run id must be non-empty");
+  if (
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    path.isAbsolute(trimmed) ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    throw new GoalStateError(`invalid goal run id: ${JSON.stringify(runId)}`);
+  }
+  return trimmed;
 }
 
 export function resolveGoalRunDir(options: GoalStoreOptions): string {
   const cwd = path.resolve(options.cwd);
+  const runId = validateGoalRunId(options.runId);
   if (options.runDir) return path.resolve(cwd, options.runDir);
   const root = options.artifactRoot ?? options.config?.artifacts.root ?? "tmp/pi-conductor";
-  return path.resolve(cwd, root, options.runId);
+  return path.resolve(cwd, root, runId);
 }
 
 export function resolveGoalLimits(
@@ -100,7 +119,7 @@ export function createGoalState(options: {
 }): GoalState {
   const now = options.now ?? (() => new Date());
   const startedAt = now();
-  const runId = options.runId ?? createGoalRunId(now);
+  const runId = validateGoalRunId(options.runId ?? createGoalRunId(now));
   const runDir = resolveGoalRunDir({
     cwd: options.cwd,
     runId,
@@ -188,6 +207,20 @@ export function validateGoalState(value: unknown): GoalState {
   if (!VALID_PHASES.includes(value.phase as GoalPhase)) {
     throw new GoalStateError(`invalid goal phase: ${String(value.phase)}`);
   }
+  const activePhases: readonly GoalPhase[] = ["init", "plan", "execute", "review", "rework", "escalate", "goal_review", "replan"];
+  if (value.status === "running" && !activePhases.includes(value.phase as GoalPhase)) {
+    throw new GoalStateError(`goal state status running is incompatible with phase ${String(value.phase)}`);
+  }
+  if (value.status === "paused" && value.phase !== "paused") {
+    throw new GoalStateError(`goal state status paused requires phase paused; got ${String(value.phase)}`);
+  }
+  if (
+    value.status !== "running" &&
+    value.status !== "paused" &&
+    value.phase !== value.status
+  ) {
+    throw new GoalStateError(`goal state terminal status ${String(value.status)} requires matching phase; got ${String(value.phase)}`);
+  }
   if (!Array.isArray(value.tasks)) throw new GoalStateError("goal state tasks must be an array");
   for (const task of value.tasks) {
     if (!isRecord(task) || typeof task.id !== "string" || typeof task.title !== "string") {
@@ -196,6 +229,31 @@ export function validateGoalState(value: unknown): GoalState {
     if (!VALID_TASK_STATUSES.includes(String(task.status))) {
       throw new GoalStateError(`task ${task.id} has invalid status: ${String(task.status)}`);
     }
+    for (const field of ["acceptanceCriteria", "dependencies", "predictedFiles", "checks", "reviewerFeedback"]) {
+      const raw = task[field];
+      if (raw === undefined) {
+        task[field] = [];
+      } else if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+        throw new GoalStateError(`task ${task.id} field ${field} must be an array of strings`);
+      }
+    }
+    for (const field of ["baseTier", "tier"]) {
+      if (!TIER_NAMES.includes(task[field] as (typeof TIER_NAMES)[number])) {
+        throw new GoalStateError(`task ${task.id} has invalid ${field}: ${String(task[field])}`);
+      }
+    }
+    for (const field of ["escalationCount", "workerAttempts", "reworkCount", "failureCount", "turns"]) {
+      const raw = task[field];
+      if (raw === undefined) {
+        task[field] = 0;
+      } else if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+        throw new GoalStateError(`task ${task.id} field ${field} must be a non-negative number`);
+      }
+    }
+    if (typeof task.scope !== "string") task.scope = task.title;
+    if (typeof task.risk !== "string") task.risk = "medium";
+    if (typeof task.blastRadius !== "string") task.blastRadius = "medium";
+    if (typeof task.suggestedTier !== "string") task.suggestedTier = "auto";
   }
   if (!isRecord(value.limits)) throw new GoalStateError("goal state limits must be an object");
   const limits = value.limits;
@@ -225,13 +283,34 @@ export function validateGoalState(value: unknown): GoalState {
 
 function atomicWrite(filePath: string, content: string): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, content, "utf8");
-  renameSync(tmp, filePath);
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmp, content, "utf8");
+    renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // best-effort cleanup of the temporary checkpoint file
+    }
+    throw error;
+  }
 }
 
 function sanitizeTaskId(taskId: string): string {
-  return taskId.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "task";
+  const cleaned = taskId
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "_")
+    .slice(0, 80);
+  return cleaned && !/^_+$/.test(cleaned) ? cleaned : "task";
+}
+
+function sanitizeArtifactFileName(name: string): string {
+  const cleaned = name
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "_")
+    .slice(0, 120);
+  return cleaned && !/^_+$/.test(cleaned) ? cleaned : "artifact";
 }
 
 export function renderTodo(state: GoalState): string {
@@ -352,10 +431,11 @@ export class GoalStore {
 
   constructor(options: GoalStoreOptions) {
     const cwd = path.resolve(options.cwd);
-    const runDir = resolveGoalRunDir({ ...options, cwd });
+    const runId = validateGoalRunId(options.runId);
+    const runDir = resolveGoalRunDir({ ...options, cwd, runId });
     this.paths = {
       cwd,
-      runId: options.runId,
+      runId,
       runDir,
       statePath: path.join(runDir, GOAL_ARTIFACT_FILES.state),
       tasksPath: path.join(runDir, GOAL_ARTIFACT_FILES.tasks),
@@ -386,7 +466,9 @@ export class GoalStore {
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(this.paths.statePath, "utf8"));
+      let raw = readFileSync(this.paths.statePath, "utf8");
+      if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
+      parsed = JSON.parse(raw);
     } catch (error) {
       throw new GoalStateError(`invalid goal state JSON: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -416,7 +498,7 @@ export class GoalStore {
   writeTaskArtifact(taskId: string, name: string, content: unknown): string {
     const dir = path.join(this.paths.tasksDir, sanitizeTaskId(taskId));
     mkdirSync(dir, { recursive: true });
-    const filePath = path.join(dir, name);
+    const filePath = path.join(dir, sanitizeArtifactFileName(name));
     const text = typeof content === "string" ? content : `${JSON.stringify(content, null, 2)}\n`;
     writeFileSync(filePath, text, "utf8");
     return filePath;

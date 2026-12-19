@@ -91,7 +91,7 @@ function parseLines(output: string): string[] {
 function isSafeRepoRelativePath(file: string): boolean {
   if (!file || path.isAbsolute(file) || file.includes("\0")) return false;
   const parts = file.split(/[\\/]/);
-  return !parts.some((part) => part === ".." || part === "");
+  return !parts.some((part) => part === ".." || part === "." || part === "");
 }
 
 function validateBranchOrRef(value: string, label: string): string {
@@ -167,6 +167,12 @@ function abortMerge(ctx: MergeContext): void {
   }
 }
 
+function restoreTrackedClean(ctx: MergeContext): void {
+  // Escalation handlers run on top of a clean HEAD; never leave their partial
+  // edits/staged changes behind when escalation does not result in a merge.
+  ctx.git(["reset", "--hard", "HEAD"]);
+}
+
 function unmergedFiles(ctx: MergeContext): string[] {
   return parseLines(ctx.git(["diff", "--name-only", "--diff-filter=U"]).stdout);
 }
@@ -179,7 +185,7 @@ function hasConflictMarkers(repoRoot: string, files: readonly string[]): string[
     if (!existsSync(target)) continue;
     try {
       const content = readFileSync(target, "utf8");
-      if (/^(?:<{7}|>{7})(?: |$)/m.test(content) || /^={7}$/m.test(content)) {
+      if (/^(?:<{7,}|>{7,})(?:\s|$)/m.test(content) || /^={7,}\s*$/m.test(content)) {
         unresolved.push(file);
       }
     } catch {
@@ -266,15 +272,65 @@ async function escalateTask(
     }
   }
   const resolved = escalation?.resolved === true || escalation?.decision === "resolved";
-  ctx.emit({
-    type: resolved ? "merge_escalation_resolved" : "merge_escalated",
-    taskId: task.taskId,
-    message: resolved ? `merge for ${task.taskId} resolved by human escalation` : `merge for ${task.taskId} escalated: ${reason}`,
-    details: { reason, conflictingFiles: details.conflicts, overlappingFiles: details.overlappingFiles, escalation, escalationError },
-  });
   if (resolved) {
-    const headAfter = headCommit(ctx);
-    const commit = escalation && "commit" in escalation && escalation.commit ? escalation.commit : headAfter !== headBefore ? headAfter : headAfter;
+    const candidateFiles = [...new Set([...details.conflicts, ...details.overlappingFiles, ...unmergedFiles(ctx)])];
+    const markerFiles = hasConflictMarkers(ctx.repoRoot, candidateFiles);
+    const stillUnmerged = unmergedFiles(ctx);
+    if (stillUnmerged.length > 0 || markerFiles.length > 0) {
+      const unresolved = [...new Set([...stillUnmerged, ...markerFiles])];
+      const unresolvedReason = `human escalation claimed resolved but left unresolved files: ${unresolved.join(", ")}`;
+      restoreTrackedClean(ctx);
+      ctx.emit({
+        type: "merge_escalated",
+        taskId: task.taskId,
+        message: `merge for ${task.taskId} escalated: ${unresolvedReason}`,
+        details: { reason: unresolvedReason, conflictingFiles: unresolved, overlappingFiles: details.overlappingFiles, escalation, escalationError },
+      });
+      return {
+        taskId: task.taskId,
+        status: "escalated",
+        method: "escalated",
+        branch: task.branch,
+        files: [],
+        overlappingFiles: details.overlappingFiles,
+        conflicts: unresolved,
+        reason: unresolvedReason,
+        escalation,
+      };
+    }
+    stageSafePaths(ctx, [...new Set([...details.conflicts, ...details.overlappingFiles, ...stillUnmerged])]);
+    const committed = commitPendingMerge(ctx, `conductor: human-resolved merge for ${task.taskId}`, headBefore);
+    if (committed.error) {
+      const commitReason = `human-resolved merge commit failed: ${committed.error}`;
+      restoreTrackedClean(ctx);
+      ctx.emit({
+        type: "merge_escalated",
+        taskId: task.taskId,
+        message: `merge for ${task.taskId} escalated: ${commitReason}`,
+        details: { reason: commitReason, conflictingFiles: details.conflicts, overlappingFiles: details.overlappingFiles, escalation, escalationError },
+      });
+      return {
+        taskId: task.taskId,
+        status: "escalated",
+        method: "escalated",
+        branch: task.branch,
+        files: [],
+        overlappingFiles: details.overlappingFiles,
+        conflicts: details.conflicts,
+        reason: commitReason,
+        escalation,
+      };
+    }
+    const commit =
+      escalation && "commit" in escalation && escalation.commit
+        ? escalation.commit
+        : committed.commit ?? headCommit(ctx);
+    ctx.emit({
+      type: "merge_escalation_resolved",
+      taskId: task.taskId,
+      message: `merge for ${task.taskId} resolved by human escalation`,
+      details: { reason, conflictingFiles: details.conflicts, overlappingFiles: details.overlappingFiles, escalation, escalationError, commit },
+    });
     return {
       taskId: task.taskId,
       status: "merged",
@@ -288,6 +344,13 @@ async function escalateTask(
       escalation,
     };
   }
+  restoreTrackedClean(ctx);
+  ctx.emit({
+    type: "merge_escalated",
+    taskId: task.taskId,
+    message: `merge for ${task.taskId} escalated: ${reason}`,
+    details: { reason, conflictingFiles: details.conflicts, overlappingFiles: details.overlappingFiles, escalation, escalationError },
+  });
   return {
     taskId: task.taskId,
     status: "escalated",
@@ -457,7 +520,10 @@ async function regenerateAndMerge(
             repoRoot: ctx.repoRoot,
             baseRef: ctx.baseRef,
             files: allGenerated,
-            tasks: ctx.results.map((result) => ({ taskId: result.taskId, branch: result.branch ?? "" })),
+            tasks: [
+              ...ctx.results.map((result) => ({ taskId: result.taskId, branch: result.branch ?? "" })),
+              { taskId: task.taskId, branch: task.branch, generatedFiles: task.generatedFiles },
+            ],
           }),
         ),
         ctx.options.timeoutMs,

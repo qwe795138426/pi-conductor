@@ -344,56 +344,60 @@ export function applyTransition(stateInput: GoalState, transition: GoalTransitio
   }
 }
 
+const GLOBAL_STOP_TRANSITIONS: readonly GoalTransitionType[] = [
+  "cancelled",
+  "budget_exhausted",
+  "timeout",
+  "unmet",
+  "blocked",
+  "failed",
+];
+
+function withActiveStops(types: readonly GoalTransitionType[]): GoalTransitionType[] {
+  return [...new Set<GoalTransitionType>([...types, "paused", ...GLOBAL_STOP_TRANSITIONS])];
+}
+
 export function allowedTransitionTypes(state: GoalState): GoalTransitionType[] {
   if (isTerminalGoalStatus(state.status)) return [];
-  if (state.status === "paused") return ["resumed", "cancelled", "budget_exhausted", "timeout", "failed"];
+  if (state.status === "paused") {
+    return ["resumed", ...GLOBAL_STOP_TRANSITIONS];
+  }
   switch (state.phase) {
     case "init":
-      return ["plan_started", "paused", "cancelled", "budget_exhausted", "timeout", "failed"];
+      return withActiveStops(["plan_started"]);
     case "plan":
-      return ["plan_completed", "paused", "cancelled", "budget_exhausted", "timeout", "failed"];
+      return withActiveStops(["plan_completed"]);
     case "execute":
-      return [
+      return withActiveStops([
         "task_started",
         "task_worker_done",
         "task_worker_failed",
         "task_blocked",
         "all_tasks_settled",
-        "paused",
-        "cancelled",
-        "budget_exhausted",
-        "timeout",
-        "failed",
-      ];
+      ]);
     case "review":
-      return [
-        "task_review_passed",
-        "task_review_rejected",
-        "paused",
-        "cancelled",
-        "budget_exhausted",
-        "timeout",
-        "failed",
-      ];
+      return withActiveStops(["task_review_passed", "task_review_rejected", "task_blocked"]);
     case "rework":
-      return ["escalate_task", "rework_started", "task_blocked", "all_tasks_settled", "paused", "cancelled", "budget_exhausted", "timeout", "failed"];
+      return withActiveStops([
+        "task_started",
+        "escalate_task",
+        "rework_started",
+        "task_blocked",
+        "all_tasks_settled",
+      ]);
     case "escalate":
-      return ["rework_started", "task_blocked", "all_tasks_settled", "paused", "cancelled", "budget_exhausted", "timeout", "failed"];
+      return withActiveStops(["escalate_task", "rework_started", "task_blocked", "all_tasks_settled"]);
     case "goal_review":
-      return [
+      return withActiveStops([
         "goal_review_complete",
         "goal_review_incomplete",
         "goal_review_blocked",
         "goal_review_failed",
-        "paused",
-        "cancelled",
-        "budget_exhausted",
-        "timeout",
-      ];
+      ]);
     case "replan":
-      return ["replan_completed", "paused", "cancelled", "budget_exhausted", "timeout", "failed"];
+      return withActiveStops(["replan_completed"]);
     default:
-      return ["cancelled", "failed"];
+      return withActiveStops([]);
   }
 }
 

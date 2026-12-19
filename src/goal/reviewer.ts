@@ -38,12 +38,38 @@ function normalizeCriteria(value: unknown, task: GoalTask): ReviewCriterionResul
   });
 }
 
+function finalizeReview(result: ReviewResult, task: GoalTask): ReviewResult {
+  const criteria = normalizeCriteria(result.criteria, task);
+  if (result.decision !== "pass") {
+    return { ...result, criteria };
+  }
+  const failedCriteria = criteria.filter((item) => item.passed !== true);
+  if (criteria.length > 0 && failedCriteria.length === 0) {
+    return { ...result, criteria };
+  }
+  const requiredChanges = [...result.requiredChanges];
+  for (const item of failedCriteria) {
+    const message = `verify failed criterion: ${item.criterion || "(unnamed)"}`;
+    if (!requiredChanges.includes(message)) requiredChanges.push(message);
+  }
+  if (requiredChanges.length === 0) {
+    requiredChanges.push("reviewer must provide passed criteria evidence for acceptance criteria");
+  }
+  return {
+    ...result,
+    decision: "reject",
+    summary: `${result.summary} (pass downgraded: no passed criteria evidence)`,
+    criteria,
+    requiredChanges,
+  };
+}
+
 export function normalizeReviewResult(
   result: RunnerResult | ReviewResult,
   task: GoalTask,
 ): ReviewResult {
   if (isReviewResult(result)) {
-    return {
+    return finalizeReview({
       decision: result.decision,
       summary: result.summary || `${result.decision} review`,
       rationale: result.rationale,
@@ -54,7 +80,7 @@ export function normalizeReviewResult(
       thinkingLevel: result.thinkingLevel,
       error: result.error,
       reviewedAt: result.reviewedAt ?? new Date().toISOString(),
-    };
+    }, task);
   }
   const runnerResult = result as RunnerResult;
   if (runnerResult.timedOut) {
@@ -89,7 +115,7 @@ export function normalizeReviewResult(
   }
   if (isRecord(raw) && ["pass", "reject", "blocked", "failed"].includes(String(raw.decision))) {
     const decision = String(raw.decision) as ReviewResult["decision"];
-    return {
+    return finalizeReview({
       decision,
       summary:
         typeof raw.summary === "string" && raw.summary.trim()
@@ -102,7 +128,7 @@ export function normalizeReviewResult(
       model: runnerResult.model,
       thinkingLevel: runnerResult.thinkingLevel,
       reviewedAt: new Date().toISOString(),
-    };
+    }, task);
   }
   if (runnerResult.status === "failed" || runnerResult.status === "blocked") {
     return {

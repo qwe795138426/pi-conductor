@@ -1,10 +1,11 @@
 import path from "node:path";
 
+import { formatProgressMessage } from "../progress.ts";
 import { resolveCapabilityGrants } from "../session.ts";
-import type { RoleGrants } from "../types.ts";
+import type { RoleGrants, RunProgressUpdate } from "../types.ts";
 import { mergeTaskBranches } from "./merge.ts";
 import { SteeringMailbox } from "./steering.ts";
-import { TeamStore, createTeamRunId } from "./store.ts";
+import { TeamStore, createTeamRunId, validateTeamRunId } from "./store.ts";
 import {
   TEAM_STATE_SCHEMA_VERSION,
   DEFAULT_TEAM_TASK_TIMEOUT_MS,
@@ -34,6 +35,13 @@ class TeamTimeoutError extends Error {
   }
 }
 
+class TeamAbortedError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "TeamAbortedError";
+  }
+}
+
 class TeamEngineError extends Error {
   constructor(message: string) {
     super(message);
@@ -41,19 +49,25 @@ class TeamEngineError extends Error {
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new TeamTimeoutError(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+const sharedRepoLocks = new Map<string, Promise<void>>();
+
+async function acquireSharedRepoLock(repoRoot: string): Promise<() => void> {
+  const key = path.resolve(repoRoot);
+  const previous = sharedRepoLocks.get(key) ?? Promise.resolve();
+  let releaseCurrent!: () => void;
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const queued = previous.then(() => current);
+  sharedRepoLocks.set(key, queued);
+  await previous;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseCurrent();
+    if (sharedRepoLocks.get(key) === queued) sharedRepoLocks.delete(key);
+  };
 }
 
 function tryResolveHead(repoRoot: string, ref = "HEAD"): string | undefined {
@@ -93,7 +107,7 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
   const effectiveConcurrency = worktreesEnabled ? configuredConcurrency : 1;
   const maxWaves = options.maxWaves ?? config.budgets.maxWaves;
   const taskTimeoutMs = options.taskTimeoutMs ?? DEFAULT_TEAM_TASK_TIMEOUT_MS;
-  const runId = options.runId ?? createTeamRunId(now);
+  const runId = validateTeamRunId(options.runId ?? createTeamRunId(now));
   const store = new TeamStore({
     repoRoot,
     runId,
@@ -144,13 +158,52 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     steering: [],
   };
 
+  const notifyProgress = (input: { type: string; taskId?: string; waveIndex?: number }): void => {
+    const callback = options.onProgress;
+    if (!callback) return;
+    const completedTasks = state.tasks.filter((task) => task.status === "completed").length;
+    const totalTasks = state.tasks.length;
+    const completedWaves = state.waves.filter((wave) => wave.status === "completed").length;
+    const totalWaves = state.waves.length;
+    const update: RunProgressUpdate = {
+      type: input.type,
+      runId,
+      mode: "team",
+      phase: state.phase,
+      status: state.status,
+      taskId: input.taskId,
+      waveIndex: input.waveIndex,
+      completedTasks,
+      totalTasks,
+      completedWaves,
+      totalWaves,
+      message: formatProgressMessage(input.type, {
+        taskId: input.taskId,
+        waveIndex: input.waveIndex,
+        completedTasks,
+        totalTasks,
+        completedWaves,
+        totalWaves,
+      }),
+    };
+    try {
+      callback(update);
+    } catch {
+      // Progress listeners must not break team execution.
+    }
+  };
+
   const recordEvent = (input: {
     type: string;
     message: string;
     waveIndex?: number;
     taskId?: string;
     details?: Record<string, unknown>;
-  }): TeamEvent => store.appendEvent(state, input, now);
+  }): TeamEvent => {
+    const event = store.appendEvent(state, input, now);
+    notifyProgress({ type: input.type, taskId: input.taskId, waveIndex: input.waveIndex });
+    return event;
+  };
 
   const persist = (): void => {
     state.updatedAt = now().toISOString();
@@ -224,6 +277,90 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
   const isCancelled = (): boolean =>
     options.signal?.aborted === true || controller?.isCancelled?.() === true;
 
+  const cancellationReason = (): string => {
+    const fromController = controller?.getCancelReason?.();
+    if (fromController) return fromController;
+    const signalReason = options.signal?.reason;
+    if (typeof signalReason === "string" && signalReason.trim()) return signalReason;
+    if (signalReason instanceof Error && signalReason.message) return signalReason.message;
+    return "team run cancelled";
+  };
+
+  const runWorkerWithTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+    const finiteTimeout = Number.isFinite(taskTimeoutMs) && taskTimeoutMs > 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cleanupAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          if (finiteTimeout) {
+            timer = setTimeout(() => reject(new TeamTimeoutError(`${label} timed out after ${taskTimeoutMs}ms`)), taskTimeoutMs);
+          }
+          const onAbort = () => reject(new TeamAbortedError(cancellationReason()));
+          options.signal?.addEventListener("abort", onAbort, { once: true });
+          const unsubscribe = controller?.onEvent?.((event) => {
+            if (event.type === "cancel") onAbort();
+          });
+          cleanupAbort = () => {
+            options.signal?.removeEventListener("abort", onAbort);
+            unsubscribe?.();
+          };
+          if (isCancelled()) onAbort();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      cleanupAbort?.();
+    }
+  };
+
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  let pauseRecorded = false;
+  const waitForPause = async (): Promise<void> => {
+    if (typeof controller?.isPaused !== "function" || !controller.isPaused()) {
+      pauseRecorded = false;
+      return;
+    }
+    if (!pauseRecorded) {
+      pauseRecorded = true;
+      recordEvent({ type: "team_paused", message: "team run paused" });
+      persist();
+    }
+    while (controller.isPaused() && !isCancelled()) {
+      await sleep(25);
+    }
+    if (!isCancelled()) {
+      pauseRecorded = false;
+      recordEvent({ type: "team_resumed", message: "team run resumed" });
+      persist();
+    }
+  };
+
+  const cleanedTaskIds = new Set<string>();
+  const cleanupTaskWorktree = (
+    taskState: TeamTaskState,
+    waveIndex: number,
+    cleanupOptions: { deleteBranch?: boolean } = {},
+  ): void => {
+    if (!manager || !taskState.worktreePath || cleanedTaskIds.has(taskState.id)) return;
+    cleanedTaskIds.add(taskState.id);
+    try {
+      manager.cleanupWorktree(taskState.worktreePath, {
+        branch: taskState.branch,
+        deleteBranch: cleanupOptions.deleteBranch ?? taskState.status !== "escalated",
+      });
+    } catch (error) {
+      recordEvent({
+        type: "worktree_cleanup_failed",
+        waveIndex,
+        taskId: taskState.id,
+        message: error instanceof Error ? error.message : String(error),
+        details: { worktreePath: taskState.worktreePath },
+      });
+    }
+  };
+
   const markRemainingBlocked = (reason: string, fromWaveIndex: number): void => {
     for (const wave of waveStates) {
       if (wave.index > fromWaveIndex && wave.status === "pending") wave.status = "skipped";
@@ -244,9 +381,10 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
   ): Promise<void> => {
     const taskState = taskStateById.get(task.id);
     if (!taskState) return;
+    await waitForPause();
     if (isCancelled()) {
       taskState.status = "blocked";
-      taskState.error = controller?.getCancelReason?.() ?? "team run cancelled";
+      taskState.error = cancellationReason();
       taskState.completedAt = now().toISOString();
       recordEvent({ type: "task_blocked", waveIndex, taskId: task.id, message: taskState.error });
       return;
@@ -322,15 +460,24 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     let result: TeamWorkerResult;
     let timedOut = false;
     try {
-      result = await withTimeout(Promise.resolve(options.worker(request)), taskTimeoutMs, `task ${task.id}`);
+      result = await runWorkerWithTimeout(Promise.resolve(options.worker(request)), `task ${task.id}`);
     } catch (error) {
-      timedOut = error instanceof TeamTimeoutError;
-      result = {
-        status: "failed",
-        summary: timedOut ? `task ${task.id} timed out` : `task ${task.id} failed`,
-        error: error instanceof Error ? error.message : String(error),
-        timedOut,
-      };
+      if (error instanceof TeamAbortedError) {
+        result = {
+          status: "blocked",
+          summary: error.message,
+          error: error.message,
+          turns: 1,
+        };
+      } else {
+        timedOut = error instanceof TeamTimeoutError;
+        result = {
+          status: "failed",
+          summary: timedOut ? `task ${task.id} timed out` : `task ${task.id} failed`,
+          error: error instanceof Error ? error.message : String(error),
+          timedOut,
+        };
+      }
     } finally {
       releaseLease?.();
     }
@@ -338,6 +485,19 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     const turns = typeof result.turns === "number" && Number.isFinite(result.turns) && result.turns > 0 ? Math.floor(result.turns) : 1;
     taskState.turns += turns;
     taskState.summary = result.summary ?? result.text?.trim().slice(0, 500);
+    if (isCancelled()) {
+      taskState.status = "blocked";
+      taskState.error = cancellationReason();
+      taskState.completedAt = now().toISOString();
+      recordEvent({
+        type: "task_blocked",
+        waveIndex,
+        taskId: task.id,
+        message: taskState.error,
+      });
+      persist();
+      return;
+    }
     if (timedOut || result.timedOut) {
       taskState.status = "failed";
       taskState.error = result.error ?? `task ${task.id} timed out after ${taskTimeoutMs}ms`;
@@ -429,7 +589,13 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     persist();
   };
 
+  let releaseSharedRepoLock: (() => void) | undefined;
   try {
+    if (!worktreesEnabled) {
+      // Without isolated worktrees every task writes the shared repo root; serialize
+      // whole runs in this process so concurrent agents cannot interleave writers.
+      releaseSharedRepoLock = await acquireSharedRepoLock(repoRoot);
+    }
     if (wavePlans.length > maxWaves) {
       state.status = "budget_exhausted";
       state.phase = "stopped";
@@ -444,14 +610,10 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     }
 
     let currentBaseRef: string | undefined;
-    if (worktreesEnabled) {
-      const requestedBase = options.baseRef ?? "HEAD";
-      currentBaseRef = tryResolveHead(repoRoot, requestedBase);
-      if (!currentBaseRef) {
-        throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}`);
-      }
-    } else {
-      currentBaseRef = tryResolveHead(repoRoot, options.baseRef ?? "HEAD");
+    const requestedBase = options.baseRef ?? "HEAD";
+    currentBaseRef = tryResolveHead(repoRoot, requestedBase);
+    if (!currentBaseRef) {
+      throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}`);
     }
     state.baseRef = currentBaseRef;
     state.currentBaseRef = currentBaseRef;
@@ -474,10 +636,11 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     let executionGateApproved = false;
 
     for (const wave of wavePlans) {
+      await waitForPause();
       if (isCancelled()) {
         state.status = "cancelled";
         state.phase = "stopped";
-        state.error = controller?.getCancelReason?.() ?? "team run cancelled";
+        state.error = cancellationReason();
         recordEvent({ type: "team_cancelled", waveIndex: wave.index, message: state.error });
         markRemainingBlocked(state.error, wave.index - 1);
         stoppedAtWave = wave.index - 1;
@@ -540,6 +703,34 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
       await mapWithConcurrency(wave.tasks, effectiveConcurrency, async (task) => {
         await executeTask(task, wave.index, waveBaseRef);
       });
+
+      await waitForPause();
+      if (isCancelled()) {
+        const reason = cancellationReason();
+        state.status = "cancelled";
+        state.phase = "stopped";
+        state.error = reason;
+        const cancelledWave = waveStates[wave.index];
+        cancelledWave.status = "failed";
+        cancelledWave.error = reason;
+        cancelledWave.completedAt = now().toISOString();
+        for (const task of wave.tasks) {
+          const taskState = taskStateById.get(task.id);
+          if (!taskState) continue;
+          if (taskState.status === "completed" || taskState.status === "running" || taskState.status === "pending") {
+            taskState.status = "blocked";
+            taskState.error = reason;
+            taskState.completedAt = now().toISOString();
+          }
+          cleanupTaskWorktree(taskState, wave.index);
+        }
+        recordEvent({ type: "team_cancelled", waveIndex: wave.index, message: reason });
+        markRemainingBlocked(reason, wave.index - 1);
+        stoppedAtWave = wave.index - 1;
+        stopReason = reason;
+        persist();
+        break;
+      }
 
       let mergeGateDenial: string | undefined;
       if (worktreesEnabled && manager) {
@@ -637,21 +828,8 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
         // Cleanup all worktrees created for this wave.
         for (const task of wave.tasks) {
           const taskState = taskStateById.get(task.id);
-          if (!taskState?.worktreePath) continue;
-          try {
-            manager.cleanupWorktree(taskState.worktreePath, {
-              branch: taskState.branch,
-              deleteBranch: taskState.status !== "escalated",
-            });
-          } catch (error) {
-            recordEvent({
-              type: "worktree_cleanup_failed",
-              waveIndex: wave.index,
-              taskId: task.id,
-              message: error instanceof Error ? error.message : String(error),
-              details: { worktreePath: taskState.worktreePath },
-            });
-          }
+          if (!taskState) continue;
+          cleanupTaskWorktree(taskState, wave.index);
         }
         currentBaseRef = tryResolveHead(repoRoot, "HEAD") ?? currentBaseRef;
         state.currentBaseRef = currentBaseRef;
@@ -736,10 +914,17 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
     state.error = error instanceof Error ? error.message : String(error);
     recordEvent({ type: "team_failed", message: state.error });
   } finally {
-    unsubscribeMailbox();
-    unsubscribeController?.();
-    state.updatedAt = now().toISOString();
-    store.saveAll(state);
+    try {
+      for (const taskState of state.tasks) {
+        cleanupTaskWorktree(taskState, taskState.waveIndex);
+      }
+      unsubscribeMailbox();
+      unsubscribeController?.();
+      state.updatedAt = now().toISOString();
+      store.saveAll(state);
+    } finally {
+      releaseSharedRepoLock?.();
+    }
   }
 
   return {

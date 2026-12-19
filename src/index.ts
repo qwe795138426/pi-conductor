@@ -4,6 +4,7 @@ import { Type } from "typebox";
 
 import { defaultConfig, loadConfig } from "./config.ts";
 import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
+import { createToolProgressReporter } from "./progress.ts";
 import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
 import { formatRoutingEntries, formatRunList, resolveRoutingLogPath } from "./orchestrator/observability.ts";
 import type { OrchestratorGoalOptions, OrchestratorTeamOptions } from "./orchestrator/types.ts";
@@ -76,15 +77,25 @@ interface ExtensionApiLike {
 
 function safeLoadConfig(cwd: string, projectTrusted?: boolean): { loaded: LoadedConfig; error?: string } {
   try {
-    return { loaded: loadConfig({ cwd, projectTrusted }) };
+    return { loaded: loadConfig({ cwd, projectTrusted: projectTrusted === true }) };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // A broken trusted project config must not disable a valid user-level config.
+    if (projectTrusted === true) {
+      try {
+        const loaded = loadConfig({ cwd, projectTrusted: false });
+        return { loaded, error: `${message}\n(project config skipped; using user-level config)` };
+      } catch {
+        // fall through to built-in defaults below
+      }
+    }
     const fallback: LoadedConfig = {
       config: defaultConfig(),
       sources: { defaults: "built-in defaults", user: "skipped due to config error", project: "skipped due to config error" },
       userConfigPath: "",
       projectConfigPath: "",
     };
-    return { loaded: fallback, error: error instanceof Error ? error.message : String(error) };
+    return { loaded: fallback, error: message };
   }
 }
 
@@ -120,15 +131,33 @@ function errorResult(error: unknown): ToolResultLike {
   return { content: [{ type: "text", text: `pi-conductor error: ${message}` }], details: { error: message }, isError: true };
 }
 
-export default function piConductor(pi: ExtensionApiLike): void {
-  let loadedState = safeLoadConfig(process.cwd());
+function resolveEnvironmentCwd(): string {
+  const paseoCwd = process.env.PASEO_AGENT_CWD;
+  return typeof paseoCwd === "string" && paseoCwd.trim() ? paseoCwd : process.cwd();
+}
+
+function resolveContextCwd(ctx?: ExtensionContextLike): string {
+  if (typeof ctx?.cwd === "string" && ctx.cwd.trim()) return ctx.cwd;
+  return resolveEnvironmentCwd();
+}
+
+export interface ConductorExtensionOptions {
+  /** Optional orchestrator override used by tests; production uses a fresh instance. */
+  orchestrator?: Orchestrator;
+}
+
+export default function piConductor(pi: ExtensionApiLike, extensionOptions: ConductorExtensionOptions = {}): void {
+  const initialCwd = resolveEnvironmentCwd();
+  let loadedState = safeLoadConfig(initialCwd);
   let config: ConductorConfig = loadedState.loaded.config;
   let configError = loadedState.error;
 
-  const orchestrator: Orchestrator = createOrchestrator({
-    config,
-    cwd: process.cwd(),
-  });
+  const orchestrator: Orchestrator =
+    extensionOptions.orchestrator ??
+    createOrchestrator({
+      config,
+      cwd: initialCwd,
+    });
   const router: AdaptiveModelRouter = orchestrator.getRouter();
   let virtualModels = registerVirtualModels(pi, config, router);
   let activeCtx: ExtensionContextLike | undefined;
@@ -214,11 +243,12 @@ export default function piConductor(pi: ExtensionApiLike): void {
   }
 
   function applyLoadedConfig(ctx: ExtensionContextLike): void {
-    const cwd = typeof ctx.cwd === "string" ? ctx.cwd : process.cwd();
-    const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : undefined;
+    const cwd = resolveContextCwd(ctx);
+    const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() === true : false;
     loadedState = safeLoadConfig(cwd, trusted);
     config = loadedState.loaded.config;
     configError = loadedState.error;
+    orchestrator.setCwd(cwd);
     orchestrator.setConfig(config);
     if (ctx.modelRegistry) orchestrator.setRegistry(ctx.modelRegistry as never);
     orchestrator.setRoutingLogPath(
@@ -387,7 +417,8 @@ export default function piConductor(pi: ExtensionApiLike): void {
         }
         notify(`starting goal run: ${rest}`);
         try {
-          const result = await orchestrator.runGoal({ goal: rest, cwd: ctx.cwd ?? process.cwd() });
+          const cwd = resolveContextCwd(ctx);
+          const result = await orchestrator.runGoal({ goal: rest, cwd, signal: ctx.signal });
           const snapshot = snapshotFromGoalState(result.state);
           dashboard?.update(snapshot);
           widget?.update(snapshot);
@@ -414,17 +445,19 @@ export default function piConductor(pi: ExtensionApiLike): void {
           return;
         }
         try {
+          const cwd = resolveContextCwd(ctx);
           const trimmed = rest.trim();
           const rawText = trimmed.startsWith("[") || trimmed.startsWith("{")
             ? trimmed
-            : readFileSync(path.resolve(ctx.cwd ?? process.cwd(), trimmed), "utf8");
+            : readFileSync(path.resolve(cwd, trimmed), "utf8");
           const parsed = JSON.parse(rawText) as unknown;
           const tasks = normalizeTeamTasks(parsed);
           notify(`starting team run with ${tasks.length} task(s)`);
           const result = await orchestrator.runTeam({
             tasks,
-            repoRoot: ctx.cwd ?? process.cwd(),
-            cwd: ctx.cwd ?? process.cwd(),
+            repoRoot: cwd,
+            cwd,
+            signal: ctx.signal,
           });
           const snapshot = snapshotFromTeamState(result.state);
           dashboard?.update(snapshot);
@@ -499,14 +532,15 @@ export default function piConductor(pi: ExtensionApiLike): void {
         maxDurationMs: Type.Optional(Type.Number({ description: "Overall time limit in milliseconds" })),
         taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-runner timeout in milliseconds" })),
       }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
+        const progress = createToolProgressReporter({ onUpdate });
         try {
           const goal = typeof params.goal === "string" ? params.goal.trim() : "";
           if (!goal) return errorResult("goal is required");
           const options: OrchestratorGoalOptions = {
             goal,
-            cwd: ctx?.cwd ?? process.cwd(),
+            cwd: resolveContextCwd(ctx),
             acceptanceCriteria: Array.isArray(params.acceptanceCriteria)
               ? params.acceptanceCriteria.filter((item): item is string => typeof item === "string")
               : undefined,
@@ -515,6 +549,7 @@ export default function piConductor(pi: ExtensionApiLike): void {
             maxDurationMs: parseNumberOption(params.maxDurationMs),
             taskTimeoutMs: parseNumberOption(params.taskTimeoutMs),
             signal,
+            onProgress: typeof onUpdate === "function" ? progress.onProgress : undefined,
           };
           const result = await orchestrator.runGoal(options);
           const snapshot = snapshotFromGoalState(result.state);
@@ -538,6 +573,9 @@ export default function piConductor(pi: ExtensionApiLike): void {
           };
         } catch (error) {
           return errorResult(error);
+        } finally {
+          progress.flush();
+          progress.dispose();
         }
       },
     });
@@ -561,14 +599,15 @@ export default function piConductor(pi: ExtensionApiLike): void {
         autoCommit: Type.Optional(Type.Boolean({ description: "Auto-commit worker changes inside worktrees" })),
         taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-worker timeout in milliseconds" })),
       }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
+        const progress = createToolProgressReporter({ onUpdate });
         try {
           if (!Array.isArray(params.tasks)) return errorResult("tasks must be an array");
           const options: OrchestratorTeamOptions = {
             tasks: params.tasks as TeamTask[],
-            repoRoot: ctx?.cwd ?? process.cwd(),
-            cwd: ctx?.cwd ?? process.cwd(),
+            repoRoot: resolveContextCwd(ctx),
+            cwd: resolveContextCwd(ctx),
             runId: typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined,
             baseRef: typeof params.baseRef === "string" && params.baseRef.trim() ? params.baseRef.trim() : undefined,
             maxConcurrency: parseNumberOption(params.maxConcurrency),
@@ -576,6 +615,7 @@ export default function piConductor(pi: ExtensionApiLike): void {
             autoCommit: typeof params.autoCommit === "boolean" ? params.autoCommit : undefined,
             taskTimeoutMs: parseNumberOption(params.taskTimeoutMs),
             signal,
+            onProgress: typeof onUpdate === "function" ? progress.onProgress : undefined,
           };
           const result = await orchestrator.runTeam(options);
           const snapshot = snapshotFromTeamState(result.state);
@@ -597,6 +637,9 @@ export default function piConductor(pi: ExtensionApiLike): void {
           };
         } catch (error) {
           return errorResult(error);
+        } finally {
+          progress.flush();
+          progress.dispose();
         }
       },
     });

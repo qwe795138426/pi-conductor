@@ -20,9 +20,20 @@ function stringList(value: unknown): string[] {
   return value.map((item) => String(item)).map((item) => item.trim()).filter(Boolean);
 }
 
+function finalizeGoalReview(result: GoalReviewResult): GoalReviewResult {
+  if (result.decision === "complete" && result.remainingWork.length > 0) {
+    return {
+      ...result,
+      decision: "incomplete",
+      summary: `${result.summary} (complete downgraded: remaining work reported)`,
+    };
+  }
+  return result;
+}
+
 export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResult): GoalReviewResult {
   if (isGoalReviewResult(result)) {
-    return {
+    return finalizeGoalReview({
       decision: result.decision,
       summary: result.summary || `${result.decision} goal review`,
       rationale: result.rationale,
@@ -33,7 +44,7 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
       thinkingLevel: result.thinkingLevel,
       error: result.error,
       reviewedAt: result.reviewedAt ?? new Date().toISOString(),
-    };
+    });
   }
   const runnerResult = result as RunnerResult;
   if (runnerResult.timedOut) {
@@ -68,7 +79,7 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
   }
   if (isRecord(raw) && ["complete", "incomplete", "blocked", "failed"].includes(String(raw.decision))) {
     const decision = String(raw.decision) as GoalReviewResult["decision"];
-    return {
+    return finalizeGoalReview({
       decision,
       summary:
         typeof raw.summary === "string" && raw.summary.trim()
@@ -81,7 +92,7 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
       model: runnerResult.model,
       thinkingLevel: runnerResult.thinkingLevel,
       reviewedAt: new Date().toISOString(),
-    };
+    });
   }
   if (runnerResult.status === "failed" || runnerResult.status === "blocked") {
     return {

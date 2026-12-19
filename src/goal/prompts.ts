@@ -209,15 +209,23 @@ export interface ParsedTaskResultBlock {
 }
 
 export function parseTaskResultBlock(text: string): ParsedTaskResultBlock | undefined {
-  const marker = text.lastIndexOf("TASK_RESULT:");
-  if (marker < 0) return undefined;
-  const block = text.slice(marker + "TASK_RESULT:".length);
-  const statusMatch = /\bstatus\s*:\s*(done|partial|blocked|failed)\b/i.exec(block);
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  const markerRe = /task[_\s-]?result\b\s*:?/gi;
+  let blockStart = -1;
+  for (const match of text.matchAll(markerRe)) {
+    blockStart = (match.index ?? 0) + match[0].length;
+  }
+  if (blockStart < 0) return undefined;
+  const block = text.slice(blockStart);
+  const statusMatch = /\bstatus\b[\s*`_]*:[ \t*`_]*(done|partial|blocked|failed)\b/i.exec(block);
   if (!statusMatch) return undefined;
-  const summaryMatch = /\bsummary\s*:\s*(.+)/i.exec(block);
+  const summaryMatch = /\bsummary\b[\s*`_]*:[ \t*`_]*(.+)/i.exec(block);
+  const summary = (summaryMatch?.[1] ?? "")
+    .replace(/[*`_]+\s*$/, "")
+    .trim();
   return {
     status: statusMatch[1].toLowerCase() as ParsedTaskResultBlock["status"],
-    summary: summaryMatch?.[1]?.trim() ?? "",
+    summary,
   };
 }
 

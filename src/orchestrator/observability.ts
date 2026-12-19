@@ -37,7 +37,9 @@ export function resolveRoutingLogPath(options: {
 }): string {
   const configured = options.config.routing.routingLogPath;
   if (configured && configured.trim()) {
-    return path.isAbsolute(configured) ? configured : path.resolve(options.cwd ?? process.cwd(), configured);
+    const env = options.env ?? process.env;
+    const cwd = options.cwd ?? env.PASEO_AGENT_CWD ?? process.cwd();
+    return path.isAbsolute(configured) ? configured : path.resolve(cwd, configured);
   }
   return path.join(resolveAgentDir({ agentDir: options.agentDir, env: options.env }), "pi-conductor", "routing.jsonl");
 }
@@ -86,7 +88,7 @@ export interface ListRunsOptions {
 }
 
 export function listRuns(options: ListRunsOptions = {}): RunSummary[] {
-  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const cwd = path.resolve(options.cwd ?? process.env.PASEO_AGENT_CWD ?? process.cwd());
   const root = path.resolve(cwd, options.artifactRoot ?? "tmp/pi-conductor");
   if (!existsSync(root)) return [];
   let entries: string[];

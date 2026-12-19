@@ -149,6 +149,8 @@ export function getSupportedThinkingLevels(model: ModelDescriptor): string[] {
     const ordered = THINKING_LEVELS.filter((level) => set.has(level));
     if (ordered.length > 0) return ordered;
     if (explicit.length === 0) return ["off"];
+    // Explicit list exists but names no recognized level: fail safe to off.
+    return ["off"];
   }
   if (model.reasoning === false) return ["off"];
   const map = model.thinkingLevelMap;
@@ -571,6 +573,30 @@ export function lastUserText(messages: unknown): string {
   return last ? textFromContent(last.content) : "";
 }
 
+interface RouteModelRef {
+  provider: string;
+  id: string;
+  thinkingLevel?: string;
+}
+
+function extractRouteModelRef(value: unknown): RouteModelRef | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const nested = record.model;
+  const modelRecord =
+    nested && typeof nested === "object" ? (nested as Record<string, unknown>) : record;
+  const provider = typeof modelRecord.provider === "string" ? modelRecord.provider : undefined;
+  const id = typeof modelRecord.id === "string" ? modelRecord.id : undefined;
+  if (!provider || !id) return undefined;
+  const thinkingLevel =
+    typeof record.thinkingLevel === "string"
+      ? record.thinkingLevel
+      : typeof modelRecord.thinkingLevel === "string"
+        ? modelRecord.thinkingLevel
+        : undefined;
+  return { provider, id, thinkingLevel };
+}
+
 function inferVirtualTaskKind(role: string | undefined, text: string): TaskRoutingInput["taskKind"] {
   switch (role) {
     case "planner":
@@ -652,11 +678,20 @@ export class AdaptiveModelRouter {
     this.decisions.length = 0;
   }
 
+  private async isModelUsable(registry: ModelRegistryLike, model: ModelDescriptor): Promise<boolean> {
+    if (availabilityRank(model, undefined) >= 3) return false;
+    const availableList = await tryModelList(
+      typeof registry.getAvailable === "function" ? () => registry.getAvailable!() : undefined,
+    );
+    if (!availableList) return true;
+    return availableList.some((candidate) => candidate.provider === model.provider && candidate.id === model.id);
+  }
+
   async findModelByRef(registry: ModelRegistryLike, provider: string, id: string): Promise<ModelDescriptor | undefined> {
     if (typeof registry.find === "function") {
       try {
         const found = registry.find(provider, id);
-        if (isModelDescriptor(found)) return found;
+        if (isModelDescriptor(found) && (await this.isModelUsable(registry, found))) return found;
       } catch {
         // try next lookup path
       }
@@ -664,7 +699,7 @@ export class AdaptiveModelRouter {
     if (typeof registry.getModel === "function") {
       try {
         const found = await registry.getModel(provider, id);
-        if (isModelDescriptor(found)) return found;
+        if (isModelDescriptor(found) && (await this.isModelUsable(registry, found))) return found;
       } catch {
         // try list lookup
       }
@@ -821,13 +856,14 @@ export class AdaptiveModelRouter {
         (failureSignal && this.config.routing.escalateOnFailure) ||
         (reviewSignal && this.config.routing.escalateOnReviewReject);
       const threshold = input.contextThresholdPercent ?? this.config.routing.contextRotationThresholdPercent;
+      const explicitRotation = input.rotationReason === "explicit";
       const contextRotation =
         input.rotationReason === "context_threshold" ||
         Boolean(input.forceRotation) ||
         (input.contextUsagePercent !== undefined && input.contextUsagePercent >= threshold);
-      const rotationOnly = failureSignal || reviewSignal || contextRotation || input.rotationReason === "failure";
+      const rotationOnly = failureSignal || reviewSignal || contextRotation || explicitRotation;
 
-      if (!escalationRequested && !contextRotation && !failureSignal && !reviewSignal && input.rotationReason !== "failure") {
+      if (!escalationRequested && !rotationOnly) {
         const current = await this.findModelByRef(registry, existing.model.provider, existing.model.id);
         if (current) {
           const thinking = resolveThinkingForModel(current, existing.tier, this.config, existing.role);
@@ -907,6 +943,7 @@ export class AdaptiveModelRouter {
       if (failureSignal) signals.push("failure");
       if (reviewSignal) signals.push("reviewer_rejection");
       if (contextRotation) signals.push("context_threshold");
+      if (explicitRotation) signals.push("explicit_rotation");
 
       const canEscalate =
         escalationRequested && existing.tier !== "strong" && existing.escalations < this.config.routing.maxEscalations;
@@ -965,6 +1002,7 @@ export class AdaptiveModelRouter {
         if (contextRotation && !escalationRequested) reasons.push("rotated_on_context_threshold");
         else if (reviewSignal) reasons.push("rotated_after_reviewer_rejection");
         else if (failureSignal) reasons.push("rotated_on_failure");
+        else if (explicitRotation) reasons.push("rotated_on_explicit_request");
         else reasons.push("rotated");
         const state: RouterSessionState = {
           ...existing,
@@ -1057,10 +1095,10 @@ export class AdaptiveModelRouter {
     const state = isVirtualRouterState(request.state) ? request.state : undefined;
     const role = options.role ?? state?.role;
     const reason = request.reason ?? "user";
-    const previous = request.previous;
+    const previous = extractRouteModelRef(request.previous);
 
     if (reason === "continuation" || (reason === "retry" && !request.failed)) {
-      const ref = previous?.provider && previous?.id ? `${previous.provider}/${previous.id}` : state?.modelRef;
+      const ref = previous ? `${previous.provider}/${previous.id}` : state?.modelRef;
       const parsed = ref ? parseModelRef(ref) : undefined;
       const model = parsed ? await this.findModelByRef(registry, parsed.provider, parsed.id) : undefined;
       if (model) {
@@ -1098,10 +1136,8 @@ export class AdaptiveModelRouter {
     const excludeRefs: string[] = [];
 
     if (reason === "retry" && request.failed) {
-      const failedRef =
-        request.failed.provider && request.failed.id
-          ? `${request.failed.provider}/${request.failed.id}`
-          : state?.modelRef;
+      const failedModel = extractRouteModelRef(request.failed);
+      const failedRef = failedModel ? `${failedModel.provider}/${failedModel.id}` : state?.modelRef;
       if (failedRef) excludeRefs.push(failedRef);
       signals.push("previous_failure");
       if (!state) {
@@ -1138,7 +1174,21 @@ export class AdaptiveModelRouter {
       signals.push(...tierDecision.signals);
     }
 
-    const model = await this.resolveModelForTier(tier, { registry, excludeRefs });
+    const previousTier = state?.tier;
+    let model: ModelDescriptor;
+    try {
+      model = await this.resolveModelForTier(tier, { registry, excludeRefs });
+    } catch (error) {
+      if (escalated && state) {
+        tier = state.tier;
+        escalations = state.escalations;
+        escalated = false;
+        reasons.push(`no eligible model in escalated tier; rotated within ${tier}`);
+        model = await this.resolveModelForTier(tier, { registry, excludeRefs });
+      } else {
+        throw error;
+      }
+    }
     const newRef = modelRef(model);
     if (state && newRef !== state.modelRef) rotated = true;
     const thinking = resolveThinkingForModel(model, tier, this.config, role);
@@ -1153,7 +1203,7 @@ export class AdaptiveModelRouter {
       role,
       taskKind: routingInput.taskKind,
       tier,
-      baseTier: tier,
+      baseTier: previousTier ?? tier,
       model,
       thinking,
       sticky: false,

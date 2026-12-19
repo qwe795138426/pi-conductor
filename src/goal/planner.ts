@@ -11,11 +11,18 @@ function isPlannerResult(value: unknown): value is PlannerResult {
   return isRecord(value) && Array.isArray(value.tasks) && !("status" in value && !("text" in value) && !("data" in value));
 }
 
-export function normalizePlannerResult(result: PlannerResult | RunnerResult): PlannerResult {
+export interface NormalizePlannerOptions {
+  knownTaskIds?: readonly string[];
+}
+
+export function normalizePlannerResult(
+  result: PlannerResult | RunnerResult,
+  options: NormalizePlannerOptions = {},
+): PlannerResult {
   if (isPlannerResult(result)) {
     return {
       ...result,
-      tasks: normalizeTaskGraph(result.tasks),
+      tasks: normalizeTaskGraph(result.tasks, options),
     };
   }
   const runnerResult = result as RunnerResult;
@@ -36,7 +43,7 @@ export function normalizePlannerResult(result: PlannerResult | RunnerResult): Pl
   if (raw === undefined) throw new GoalRunnerError("planner", "planner returned no task graph");
   let tasks;
   try {
-    tasks = normalizeTaskGraph(raw);
+    tasks = normalizeTaskGraph(raw, options);
   } catch (error) {
     throw new GoalRunnerError("planner", error instanceof Error ? error.message : String(error), error);
   }
@@ -66,5 +73,7 @@ export async function planGoal(request: PlannerRequest, runner: PlannerRunner): 
     if (error instanceof GoalOutputError || error instanceof GoalRunnerError) throw error;
     throw new GoalRunnerError("planner", error instanceof Error ? error.message : String(error), error);
   }
-  return normalizePlannerResult(result);
+  return normalizePlannerResult(result, {
+    knownTaskIds: request.replanScope ? request.previousTasks.map((task) => task.id) : undefined,
+  });
 }

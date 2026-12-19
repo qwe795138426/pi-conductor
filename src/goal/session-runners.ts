@@ -89,6 +89,17 @@ async function runSession(
   reworkAttempt = 0,
 ): Promise<RunnerResult> {
   const startedAt = new Date().toISOString();
+  if (request.signal?.aborted) {
+    return {
+      status: "failed",
+      summary: `${role} cancelled`,
+      text: "",
+      turns: 1,
+      error: "cancelled",
+      startedAt,
+      endedAt: new Date().toISOString(),
+    };
+  }
   const selected = await selectModel(options, role, { ...request, prompt: promptText }, taskId, reworkAttempt);
   const readOnlyRole = role === "planner" || role === "reviewer" || role === "goal-reviewer";
   const roleOverride = roleOverrideFor(options, role);
@@ -130,19 +141,52 @@ async function runSession(
       }
     });
     let timedOut = false;
+    let aborted = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     try {
-      await Promise.race([
-        Promise.resolve(sessionResult.session.prompt?.(promptText)),
-        new Promise<void>((resolve) => {
+      const abortPromise = new Promise<"aborted">((resolve) => {
+        if (request.signal?.aborted) {
+          aborted = true;
+          resolve("aborted");
+          return;
+        }
+        if (request.signal) {
+          onAbort = () => {
+            aborted = true;
+            resolve("aborted");
+          };
+          request.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+      const outcome = await Promise.race([
+        Promise.resolve(sessionResult.session.prompt?.(promptText)).then(() => "done" as const),
+        new Promise<"timeout">((resolve) => {
           timer = setTimeout(() => {
             timedOut = true;
-            resolve();
+            resolve("timeout");
           }, Math.max(1, request.timeoutMs));
         }),
+        abortPromise,
       ]);
+      if (outcome === "aborted") aborted = true;
     } finally {
       if (timer) clearTimeout(timer);
+      if (onAbort) request.signal?.removeEventListener("abort", onAbort);
+    }
+    if (aborted) {
+      await sessionResult.dispose();
+      return {
+        status: "failed",
+        summary: `${role} cancelled`,
+        text,
+        turns: turns || 1,
+        error: "cancelled",
+        model: sessionResult.capabilities.model?.ref,
+        thinkingLevel: sessionResult.capabilities.thinkingLevel,
+        startedAt,
+        endedAt: new Date().toISOString(),
+      };
     }
     if (timedOut) {
       await sessionResult.dispose();

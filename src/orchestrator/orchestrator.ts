@@ -14,6 +14,7 @@ import type {
   ConductorConfig,
   ModelRegistryLike,
   RoutingDecision,
+  RunProgressUpdate,
   TaskRoutingInput,
 } from "../types.ts";
 import { ApprovalGateManager, createGateManagerFromConfig, type GateApprover } from "./gates.ts";
@@ -46,7 +47,7 @@ const PHASE_BY_ROLE: Record<string, string> = {
 
 export class Orchestrator {
   private config: ConductorConfig;
-  readonly cwd: string;
+  cwd: string;
   readonly agentDir: string;
   readonly artifactRoot?: string;
   private registry?: ModelRegistryLike;
@@ -64,7 +65,7 @@ export class Orchestrator {
 
   constructor(options: OrchestratorOptions) {
     this.config = options.config;
-    this.cwd = path.resolve(options.cwd ?? process.cwd());
+    this.cwd = path.resolve(options.cwd ?? process.env.PASEO_AGENT_CWD ?? process.cwd());
     this.agentDir = resolveAgentDir({ agentDir: options.agentDir });
     this.artifactRoot = options.artifactRoot;
     this.registry = options.registry;
@@ -104,6 +105,12 @@ export class Orchestrator {
     this.config = config;
     this.router.setConfig(config);
     this.gates.applyConfig(config.orchestrator.gates);
+    this.setRoutingLogPath(undefined);
+  }
+
+  /** Update the working directory used for default runs, artifact listing, and relative routing logs. */
+  setCwd(cwd: string): void {
+    this.cwd = path.resolve(cwd);
     this.setRoutingLogPath(undefined);
   }
 
@@ -284,6 +291,23 @@ export class Orchestrator {
           };
         },
       });
+    const progressCallback = options.onProgress;
+    const onProgress = progressCallback
+      ? (update: RunProgressUpdate): void => {
+          try {
+            progressCallback(update);
+          } catch {
+            // Progress listeners must not break orchestration.
+          }
+          this.emit({
+            type: "run_progress",
+            runId,
+            mode: "goal",
+            message: update.message,
+            details: { ...update },
+          });
+        }
+      : undefined;
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
     this.trackRun({ runId, mode: "goal", controller, cwd });
@@ -304,6 +328,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         now: this.now,
         signal: options.signal,
+        onProgress,
       });
       const usageRecord = this.usage.record({
         runId,
@@ -445,6 +470,23 @@ export class Orchestrator {
       worker ??= runners.worker;
       arbiter ??= runners.arbiter;
     }
+    const progressCallback = options.onProgress;
+    const onProgress = progressCallback
+      ? (update: RunProgressUpdate): void => {
+          try {
+            progressCallback(update);
+          } catch {
+            // Progress listeners must not break orchestration.
+          }
+          this.emit({
+            type: "run_progress",
+            runId,
+            mode: "team",
+            message: update.message,
+            details: { ...update },
+          });
+        }
+      : undefined;
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
@@ -471,6 +513,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         autoCommit: options.autoCommit,
         signal: options.signal,
+        onProgress,
         now: this.now,
       });
       let totalTurns = 0;
