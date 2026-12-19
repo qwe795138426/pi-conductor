@@ -44,6 +44,58 @@ type ToolExec = (...args: unknown[]) => Promise<{
   isError?: boolean;
 }>;
 
+test("headless conductor_control resumes a saved Goal with progress after host replacement", async () => {
+  const temp = makeTempDir();
+  try {
+    const options = { cwd: temp.dir, config: defaultConfig(), agentDir: temp.dir };
+    const first = createOrchestrator(options);
+    const runners: GoalRunners = {
+      planner: async () => {
+        first.pauseRun();
+        return { tasks: [{
+          id: "only", title: "test", scope: "test", acceptanceCriteria: ["verified"], dependencies: [],
+          risk: "low", suggestedTier: "fast", predictedFiles: [], blastRadius: "small", checks: [],
+        }], notes: [] };
+      },
+      worker: async () => ({status:"done",summary:"done"}),
+      reviewer: async () => ({status:"done",data:{decision:"pass",summary:"checked",criteria:[{criterion:"verified",passed:true,evidence:"file"}]}}),
+      goalReviewer: async () => ({status:"done",data:{decision:"complete",summary:"checked",remainingWork:[]}}),
+    };
+    const paused = await first.runGoal({goal:"test control",runners});
+    assert.equal(paused.state.status,"paused");
+    const next = createOrchestrator(options);
+    const resume = next.resumePausedGoal.bind(next);
+    next.resumePausedGoal = (id, args) => resume(id, {...args,runners});
+    const {pi,tools} = createFakePi();
+    piConductor(pi as never, {orchestrator:next});
+    const control = tools.get("conductor_control")!.execute as ToolExec;
+    const updates: unknown[] = [];
+    const result = await control("resume", {action:"resume",runId:paused.state.runId}, undefined,
+      (event: unknown) => updates.push(event), {mode:"rpc",cwd:temp.dir,hasUI:false});
+    assert.equal(result.details.status,"complete",result.content[0].text);
+    assert.ok(updates.length > 0);
+  } finally { temp.cleanup(); }
+});
+
+test("Paseo doctor and preview read live pools without logging or starting sessions", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = defaultConfig();
+    const orchestrator = createOrchestrator({ cwd: temp.dir, agentDir: temp.dir, config });
+    const {pi,tools} = createFakePi();
+    piConductor(pi as never, {orchestrator});
+    const ctx = {cwd:temp.dir,mode:"rpc",modelRegistry:new FakeRegistry([fakeModel("local","mini"),fakeModel("local","pro")])};
+    const doctor = tools.get("conductor_doctor")!.execute as ToolExec;
+    const preview = tools.get("conductor_route_preview")!.execute as ToolExec;
+    const report = await doctor("doctor", {}, undefined, undefined, ctx);
+    assert.equal((report.details.pools as Record<string,string>).fast,"local/mini");
+    const decision = await preview("preview", {description:"review code",role:"reviewer"}, undefined, undefined, ctx);
+    assert.equal(decision.details.model,"local/pro");
+    assert.equal(orchestrator.getRouter().getDecisions().length,0);
+    assert.equal(existsSync(orchestrator.getRoutingLogPath()), false);
+  } finally { temp.cleanup(); }
+});
+
 const ENV_KEYS = [
   "PASEO_AGENT_CWD",
   "PASEO_AGENT_ID",

@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
+import { buildWorkerPrompt } from "../src/goal/prompts.ts";
 import { defaultConfig } from "../src/config.ts";
 import {
   GoalController,
@@ -78,6 +81,10 @@ function review(decision: ReviewResult["decision"], overrides: Partial<ReviewRes
     requiredChanges: decision === "reject" ? ["fix the feature"] : [],
     ...overrides,
   };
+}
+
+function verifiedReview(request: ReviewerRequest) {
+  return review("pass", { criteria: request.task.acceptanceCriteria.map(criterion => ({ criterion, passed: true, evidence: "file inspected" })) });
 }
 
 function goalReview(decision: GoalReviewResult["decision"], overrides: Partial<GoalReviewResult> = {}): GoalReviewResult {
@@ -511,7 +518,7 @@ test("goal review incomplete triggers targeted replan and completes on the secon
       },
       reviewer: async (request) => {
         log.reviewer.push(request);
-        return { status: "done", data: review("pass") };
+        return { status: "done", data: verifiedReview(request) };
       },
       goalReviewer: async (request) => {
         log.goalReviewer.push(request);
@@ -604,7 +611,7 @@ test("pause persists checkpoint and resume continues with only remaining eligibl
       },
       reviewer: async (request) => {
         log1.reviewer.push(request);
-        return { status: "done", data: review("pass") };
+        return { status: "done", data: verifiedReview(request) };
       },
       goalReviewer: async (request) => {
         log1.goalReviewer.push(request);
@@ -640,7 +647,7 @@ test("pause persists checkpoint and resume continues with only remaining eligibl
       },
       reviewer: async (request) => {
         log2.reviewer.push(request);
-        return { status: "done", data: review("pass") };
+        return { status: "done", data: verifiedReview(request) };
       },
       goalReviewer: async (request) => {
         log2.goalReviewer.push(request);
@@ -1062,7 +1069,7 @@ test("targeted replan accepts partial graphs depending on existing tasks and dro
       },
       reviewer: async (request) => {
         log.reviewer.push(request);
-        return { status: "done", data: review("pass") };
+        return { status: "done", data: verifiedReview(request) };
       },
       goalReviewer: async (request) => {
         log.goalReviewer.push(request);
@@ -1135,6 +1142,55 @@ test("goal review cannot mark a goal complete while tasks remain blocked or fail
   } finally {
     temp.cleanup();
   }
+});
+
+test("worker prompts bound prior summaries and preserve instructions and criteria", () => {
+  const prompt = buildWorkerPrompt({
+    goal: "deliver", task: task(), feedback: ["fix issue", "fix issue"], steering: ["keep this"],
+    previousSummary: "start" + "x".repeat(50000) + "end",
+  } as WorkerRequest);
+  assert.equal(prompt.split("fix issue").length, 2);
+  assert.match(prompt, /feature works/);
+  assert.match(prompt, /keep this/);
+  assert.match(prompt, /start[\s\S]*omitted[\s\S]*end/);
+  assert.ok(prompt.length < 5000);
+});
+
+test("pass requires each original criterion exactly once with nonempty evidence", () => {
+  const spec = task({ acceptanceCriteria: ["a", "b"] });
+  const a = { criterion: "a", passed: true, evidence: "inspected" };
+  const b = { ...a, criterion: "b" };
+  for (const criteria of [[a], [a,a], [a,b,a], [a,b,{...a,criterion:"other"}], [a,{...b,evidence:" "}]]) {
+    assert.equal(normalizeReviewResult(review("pass", {criteria}), spec).decision, "reject");
+  }
+  assert.equal(normalizeReviewResult(review("pass", {criteria:[b,a]}), spec).decision, "pass");
+});
+
+test("auto commit preserves pre-existing files, unrelated staging and run artifacts", async () => {
+  const temp = makeTempDir();
+  try {
+    const cwd = temp.dir;
+    const git = (...args: string[]) => execFileSync("git", args, {cwd, encoding:"utf8"}).trim();
+    git("init", "-q");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.org");
+    git("commit", "--allow-empty", "-qm", "base");
+    writeFileSync(path.join(cwd, "personal"), "private");
+    git("add", "personal");
+    const { runners } = fakeRunners({ worker: async () => {
+      mkdirSync(path.join(cwd, "src"), { recursive: true });
+      writeFileSync(path.join(cwd, "src/feature.ts"), "done");
+      return { status: "done", summary: "implemented" };
+    }});
+    await runGoal({cwd, config: defaultConfig(), goal:"scoped commit", runners, commit:true});
+    assert.equal(git("show", "--format=", "--name-only", "HEAD"), "src/feature.ts");
+    assert.equal(git("diff", "--cached", "--name-only"), "personal");
+    const head = git("rev-parse", "HEAD");
+    writeFileSync(path.join(cwd, "src/feature.ts"), "user edit");
+    const result = await runGoal({cwd, config: defaultConfig(), goal:"overlap", runners, commit:true});
+    assert.equal(result.state.gitCommits[0].skipped, true);
+    assert.equal(git("rev-parse", "HEAD"), head);
+  } finally { temp.cleanup(); }
 });
 
 test("reviewer pass without passed criteria evidence is downgraded to reject", async () => {
@@ -1226,7 +1282,7 @@ test("resumeGoal recovers interrupted tasks, retries incomplete failures, and sk
       },
       reviewer: async (request) => {
         log.reviewer.push(request);
-        return { status: "done", data: review("pass") };
+        return { status: "done", data: verifiedReview(request) };
       },
       goalReviewer: async (request) => {
         log.goalReviewer.push(request);

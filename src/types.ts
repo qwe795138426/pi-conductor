@@ -20,6 +20,9 @@ export type RoleName = string;
 export type TaskKind =
   | "planning"
   | "implementation"
+  | "documentation"
+  | "debugging"
+  | "testing"
   | "review"
   | "goal-review"
   | "merge"
@@ -258,6 +261,7 @@ export interface RouterSessionState {
 }
 
 export interface RoutingOutcome {
+  taskKind?: TaskKind;
   sessionId?: string;
   modelRef?: string;
   provider?: string;

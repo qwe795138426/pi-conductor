@@ -1,4 +1,6 @@
 import path from "node:path";
+import { taskCategory } from "../model-router.ts";
+import { withCheckoutLock } from "../checkout-lock.ts";
 
 import { formatProgressMessage } from "../progress.ts";
 import { resolveCapabilityGrants } from "../session.ts";
@@ -96,6 +98,11 @@ function taskCapabilities(options: TeamRunOptions): RoleGrants {
 }
 
 export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
+  const root = options.repoRoot ?? options.cwd ?? process.cwd();
+  return withCheckoutLock(root, options.signal, () => runTeamLocked(options));
+}
+
+async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
   const now = options.now ?? (() => new Date());
   const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? process.cwd());
   const tasks = normalizeTeamTasks(options.tasks);
@@ -497,6 +504,10 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
       });
       persist();
       return;
+    }
+    if (result.model && result.status !== "blocked") {
+      const failure = Boolean(timedOut || result.timedOut || result.status === "failed" || result.status === "partial");
+      options.onOutcome?.({ modelRef: result.model, taskKind: taskCategory(task), success: !failure, failure });
     }
     if (timedOut || result.timedOut) {
       taskState.status = "failed";

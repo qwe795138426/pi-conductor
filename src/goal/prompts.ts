@@ -13,6 +13,12 @@ export class GoalOutputError extends Error {
   }
 }
 
+function excerpt(value: string, budget = 3200): string {
+  if (value.length <= budget) return value;
+  const end = Math.floor(budget / 3);
+  return value.slice(0, budget - end - 16) + "\n[…omitted…]\n" + value.slice(-end);
+}
+
 export function buildPlannerPrompt(request: PlannerRequest): string {
   const lines = [
     "You are the pi-conductor planner. Produce a dependency-aware task graph for the goal.",
@@ -27,10 +33,12 @@ export function buildPlannerPrompt(request: PlannerRequest): string {
   if (request.replanScope) {
     lines.push(`Replan scope: ${request.replanScope}`);
     if (request.remainingWork.length > 0) {
-      lines.push("Remaining work reported by goal review:", ...request.remainingWork.map((item) => `- ${item}`));
+      lines.push("Remaining work reported by goal review:", ...[...new Set(request.remainingWork)].map((item) => `- ${item}`));
     }
-    if (request.feedback.length > 0) {
-      lines.push("Planner feedback:", ...request.feedback.map((item) => `- ${item}`));
+    const remaining = new Set(request.remainingWork);
+    const feedback = [...new Set(request.feedback)].filter(item => !remaining.has(item));
+    if (feedback.length > 0) {
+      lines.push("Planner feedback:", ...feedback.map((item) => `- ${item}`));
     }
     if (request.previousTasks.length > 0) {
       lines.push(
@@ -53,9 +61,10 @@ export function buildPlannerPrompt(request: PlannerRequest): string {
 export function buildWorkerPrompt(request: WorkerRequest): string {
   const { task } = request;
   const lines = [
-    `You are the pi-conductor worker implementing task ${task.id}: ${task.title}.`,
+    "You are the pi-conductor worker. Implement the assigned task.",
     "",
     `Goal:\n${request.goal}`,
+    `Task ${task.id}: ${task.title}`,
     "",
     `Task scope:\n${task.scope}`,
     "",
@@ -68,9 +77,9 @@ export function buildWorkerPrompt(request: WorkerRequest): string {
   lines.push(`Risk: ${task.risk}; blast radius: ${task.blastRadius}; tier: ${request.tier ?? task.suggestedTier}`);
   lines.push(`Worker attempt: ${request.workerAttempt}; rework attempt: ${request.reworkAttempt}`);
   if (request.feedback.length > 0) {
-    lines.push("", "Reviewer feedback to address:", ...request.feedback.map((item) => `- ${item}`));
+    lines.push("", "Reviewer feedback to address:", ...[...new Set(request.feedback)].map((item) => `- ${item}`));
   }
-  if (request.previousSummary) lines.push("", `Previous attempt summary:\n${request.previousSummary}`);
+  if (request.previousSummary) lines.push("", `Previous attempt summary:\n${excerpt(request.previousSummary)}`);
   if (request.steering.length > 0) {
     lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));
   }
@@ -102,13 +111,14 @@ export function buildReviewerPrompt(request: ReviewerRequest): string {
     `Task ${task.id}: ${task.title}`,
     `Scope: ${task.scope}`,
     "",
+    "For each acceptance criterion, copy the exact text once into criterion and provide concrete non-empty evidence. Do not add extra criteria.",
     "Acceptance criteria to verify independently:",
     ...task.acceptanceCriteria.map((item) => `- ${item}`),
     "",
   ];
   if (task.predictedFiles.length > 0) lines.push(`Predicted files: ${task.predictedFiles.join(", ")}`);
   if (request.allowedChecks.length > 0) lines.push(`Allowed checks: ${request.allowedChecks.join("; ")}`);
-  if (request.workerSummary) lines.push("", `Worker's unverified claim (${request.workerStatus ?? "unknown"}):\n${request.workerSummary}`);
+  if (request.workerSummary) lines.push("", `Worker's unverified claim (${request.workerStatus ?? "unknown"}):\n${excerpt(request.workerSummary)}`);
   if (request.steering.length > 0) lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));
   lines.push(
     "",
@@ -130,8 +140,9 @@ export function buildGoalReviewerPrompt(request: GoalReviewerRequest): string {
     lines.push("Goal acceptance criteria:", ...request.acceptanceCriteria.map((item) => `- ${item}`), "");
   }
   lines.push("Task results:");
+  const summaryBudget = Math.max(96, Math.min(1200, Math.floor(16000 / Math.max(1, request.tasks.length))));
   for (const task of request.tasks) {
-    lines.push(`- ${task.id} [${task.status}] ${task.title} — worker: ${task.lastWorkerSummary ?? "none"}; review: ${task.lastReview?.decision ?? "none"}`);
+    lines.push(`- ${task.id} [${task.status}] ${task.title} — worker: ${excerpt(task.lastWorkerSummary ?? "none", summaryBudget)}; review: ${task.lastReview?.decision ?? "none"}`);
     if (task.blockedReason) lines.push(`  blocked: ${task.blockedReason}`);
   }
   if (request.steering.length > 0) lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));

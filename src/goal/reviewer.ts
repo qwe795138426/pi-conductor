@@ -43,11 +43,16 @@ function finalizeReview(result: ReviewResult, task: GoalTask): ReviewResult {
   if (result.decision !== "pass") {
     return { ...result, criteria };
   }
-  const failedCriteria = criteria.filter((item) => item.passed !== true);
-  if (criteria.length > 0 && failedCriteria.length === 0) {
+  const required = new Set(task.acceptanceCriteria.map((item) => item.trim()));
+  const missing = new Set(required);
+  const failedCriteria = criteria.filter((item) => {
+    const firstMatch = missing.delete(item.criterion.trim());
+    return !firstMatch || !item.passed || !item.evidence?.trim();
+  });
+  if (required.size && !missing.size && failedCriteria.length === 0) {
     return { ...result, criteria };
   }
-  const requiredChanges = [...result.requiredChanges];
+  const requiredChanges = [...result.requiredChanges, ...Array.from(missing, (name) => "missing criterion: " + name)];
   for (const item of failedCriteria) {
     const message = `verify failed criterion: ${item.criterion || "(unnamed)"}`;
     if (!requiredChanges.includes(message)) requiredChanges.push(message);

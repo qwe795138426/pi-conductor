@@ -1,4 +1,5 @@
-import { clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
+import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
+import { SessionOutput } from "../session-output.ts";
 import { createIsolatedWorkerSession } from "../session.ts";
 import type { ConductorConfig, ModelDescriptor, ModelRegistryLike, PiSdkLike, RoleConfig } from "../types.ts";
 import { parseTaskResultBlock } from "../goal/prompts.ts";
@@ -30,33 +31,29 @@ function roleOverrideFor(options: SessionTeamRunnerOptions, role: string): Parti
 async function selectModel(
   options: SessionTeamRunnerOptions,
   role: string,
-  taskKind: "implementation" | "merge" | "arbiter",
+  taskKind: import("../types.ts").TaskKind,
   sessionId: string,
   description: string,
   retryAttempt = 0,
+  taskTier?: "fast" | "standard" | "strong",
 ): Promise<{ model?: ModelDescriptor; thinkingLevel?: string }> {
-  if (!options.router || !options.registry) return {};
+  if (!options.router) return {};
   const override = roleOverrideFor(options, role);
-  try {
-    const decision = await options.router.route({
-      sessionId,
-      role,
-      taskKind,
-      description: description.slice(0, 2000),
-      retryAttempt,
-      registry: options.registry,
-      ...(override?.tier && override.tier !== "auto" ? { suggestedTier: override.tier } : {}),
-    });
-    const tier = override?.tier && override.tier !== "auto" ? override.tier : decision.tier;
-    const model = await options.router.resolveModelForTier(tier, { registry: options.registry });
-    let thinkingLevel: string | undefined = decision.thinkingLevel;
-    if (override?.thinking && override.thinking !== "auto") {
-      thinkingLevel = clampThinkingLevel(override.thinking, getSupportedThinkingLevels(model));
-    }
-    return { model, thinkingLevel };
-  } catch {
-    return {};
+  const { decision, model } = await options.router.routeWithModel({
+    sessionId,
+    role,
+    taskKind,
+    description: description.slice(0, 2000),
+    retryAttempt,
+    registry: options.registry,
+    suggestedTier: taskTier,
+    ...(override?.tier && override.tier !== "auto" ? { suggestedTier: override.tier } : {}),
+  });
+  let thinkingLevel: string | undefined = decision.thinkingLevel;
+  if (override?.thinking && override.thinking !== "auto") {
+    thinkingLevel = clampThinkingLevel(override.thinking, getSupportedThinkingLevels(model));
   }
+  return { model, thinkingLevel };
 }
 
 async function promptSession(
@@ -99,24 +96,10 @@ async function promptSession(
 
 function collectSessionText(session: {
   subscribe?: (listener: (event: unknown) => void) => () => void;
-}): { getText: () => string; getTurns: () => number; unsubscribe: () => void } {
-  let text = "";
-  let turns = 0;
-  const unsubscribe =
-    session.subscribe?.((event: unknown) => {
-      if (!event || typeof event !== "object") return;
-      const record = event as Record<string, unknown>;
-      if (record.type === "message_update") {
-        const update = record.assistantMessageEvent as Record<string, unknown> | undefined;
-        if (update?.type === "text_delta" && typeof update.delta === "string") text += update.delta;
-      } else if (record.type === "turn_end") {
-        turns += 1;
-      } else if (record.type === "message_end") {
-        const message = record.message as Record<string, unknown> | undefined;
-        if (message?.role === "assistant" && typeof message.content === "string") text = message.content;
-      }
-    }) ?? (() => {});
-  return { getText: () => text, getTurns: () => turns, unsubscribe };
+}): { getText: () => string; answer: () => string; getTurns: () => number; unsubscribe: () => void } {
+  const output = new SessionOutput();
+  const unsubscribe = session.subscribe?.(output.receive) ?? (() => {});
+  return { getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, unsubscribe };
 }
 
 function buildTeamPrompt(request: TeamWorkerRequest): string {
@@ -153,10 +136,11 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
     const selected = await selectModel(
       options,
       "worker",
-      "implementation",
+      taskCategory(request.task),
       `${request.runId}:team:${request.task.id}`,
-      promptText,
+      request.task.title + "\n" + request.task.scope,
       Math.max(0, request.attempt - 1),
+      request.task.risk === "high" ? "strong" : request.task.suggestedTier === "auto" ? undefined : request.task.suggestedTier,
     );
     const created = await createIsolatedWorkerSession({
       config: options.config,
@@ -203,7 +187,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
           endedAt: new Date().toISOString(),
         };
       }
-      const text = collector.getText();
+      const text = collector.answer();
       const parsed = parseTaskResultBlock(text);
       return {
         status: parsed?.status ?? "done",
@@ -294,7 +278,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
           thinkingLevel: created.capabilities.thinkingLevel,
         };
       }
-      const text = collector.getText();
+      const text = collector.answer();
       const parsed = parseTaskResultBlock(text);
       if (parsed?.status === "failed" || parsed?.status === "blocked") {
         return {

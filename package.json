@@ -1,9 +1,16 @@
 {
-  "name": "pi-conductor",
+  "name": "pi-conductor-orchestrator",
   "version": "0.1.0",
   "type": "module",
   "description": "Unified Pi orchestration extension: tier-based model routing without cost ranking, isolated worker sessions, goal loops, team waves, and orchestrator controls.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/qwe795138426/pi-conductor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/qwe795138426/pi-conductor/issues"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
@@ -18,7 +25,8 @@
     "model-router",
     "team",
     "worktree",
-    "paseo"
+    "paseo",
+    "pi-conductor"
   ],
   "files": [
     "README.md",
@@ -42,6 +50,7 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-mcp": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },

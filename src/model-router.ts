@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import path from "node:path";
 
 import { resolveRoleConfig, tierThinkingDefault } from "./config.ts";
@@ -13,6 +13,7 @@ import {
   type RoutingDecision,
   type RoutingOutcome,
   type TaskRoutingInput,
+  type TaskKind,
   type ThinkingLevel,
   type ThinkingResolution,
   type TierDecision,
@@ -200,7 +201,20 @@ export function resolveThinkingForModel(
   };
 }
 
+export function workerKind(text: string): TaskKind {
+  if (/调试|排查|死锁|崩溃|故障|修复.*(?:错误|异常|失败)|\b(?:debug|bug|crash|deadlock|troubleshoot)\b/i.test(text)) return "debugging";
+  if (/架构|重构|跨模块|\b(?:refactor|architecture|redesign)\b/i.test(text)) return "refactor";
+  if (/测试|用例|\b(?:tests?|specs?)\b/i.test(text)) return "testing";
+  if (/文档|错别字|注释|拼写|\b(?:docs?|readme|documentation|typos?)\b/i.test(text)) return "documentation";
+  return "implementation";
+}
+
+export function taskCategory(task: { title: string; scope: string }): TaskKind {
+  return workerKind(task.title + "\n" + task.scope);
+}
+
 export class RoutingMetricsStore {
+  private readonly byKind = new Map<TaskKind, RoutingMetricsStore>();
   private readonly stats = new Map<string, ModelReliabilityStats>();
 
   constructor(initial?: Record<string, Partial<ModelReliabilityStats>>) {
@@ -212,6 +226,12 @@ export class RoutingMetricsStore {
   }
 
   record(ref: string, outcome: RoutingOutcome): ModelReliabilityStats {
+    const { taskKind, ...observation } = outcome;
+    if (taskKind) {
+      let group = this.byKind.get(taskKind);
+      if (!group) this.byKind.set(taskKind, group = new RoutingMetricsStore());
+      group.record(ref, observation);
+    }
     const current = this.stats.get(ref) ?? normalizeStats();
     const next: ModelReliabilityStats = { ...current };
     if (outcome.success) next.successes += 1;
@@ -238,7 +258,9 @@ export class RoutingMetricsStore {
     return { ...(this.stats.get(ref) ?? normalizeStats()) };
   }
 
-  reliabilityScore(ref: string): number {
+  reliabilityScore(ref: string, taskKind?: TaskKind): number {
+    const group = taskKind && this.byKind.get(taskKind);
+    if (group?.stats.has(ref)) return group.reliabilityScore(ref);
     const stats = this.stats.get(ref);
     if (!stats) return 0.5;
     const successes = stats.successes + stats.reviewPasses;
@@ -358,6 +380,17 @@ function compareRank(a: number, b: number): number {
   return a < b ? -1 : 1;
 }
 
+// Explicit preferences win. Unknown families start in the middle pool.
+function inferredTier(model: ModelDescriptor): TierName {
+  const tags = (model.tags ?? []).map(tag => tag.toLowerCase());
+  for (const tier of TIER_NAMES) if (tags.includes(tier)) return tier;
+  const words = (model.id + " " + (model.name ?? "")).toLowerCase().split(/[^a-z0-9]+/);
+  if (words.some(word => ["mini", "nano", "small", "flash", "lite", "fast", "haiku"].includes(word))) return "fast";
+  if (words.some(word => ["strong", "pro", "opus", "ultra", "large", "max", "astra"].includes(word))) return "strong";
+  if (model.reasoning === false) return "fast";
+  return "standard";
+}
+
 function compareStable(a: ModelDescriptor, b: ModelDescriptor): number {
   const provider = a.provider.localeCompare(b.provider);
   if (provider !== 0) return provider;
@@ -369,12 +402,13 @@ export function rankModelsForTier(
   tier: TierName,
   config: ConductorConfig,
   metrics: RoutingMetricsStore,
-  options: { allowUnavailable?: boolean } = {},
+  options: { allowUnavailable?: boolean; taskKind?: TaskKind } = {},
 ): RankedModelCandidate[] {
   const tierConfig = config.tiers[tier] ?? {};
   const priorityPatterns = [...(tierConfig.priority ?? []), ...config.routing.priority];
   const ranked: RankedModelCandidate[] = [];
   for (const candidate of candidates) {
+    if (candidate.model.api === "pi-virtual" || candidate.model.provider === "conductor") continue;
     const requirement = meetsTierRequirements(candidate.model, tier, config);
     if (!requirement.ok) continue;
     const avail = availabilityRank(candidate.model, candidate.available);
@@ -385,16 +419,20 @@ export function rankModelsForTier(
       preferRank: patternRank(candidate.model, tierConfig.prefer),
       priorityRank: patternRank(candidate.model, priorityPatterns),
       availabilityRank: avail,
-      reliability: metrics.reliabilityScore(ref),
+      reliability: metrics.reliabilityScore(ref, options.taskKind),
       requirementsReasons: requirement.reasons,
     });
   }
+  const distance = (model: ModelDescriptor) => Math.abs(TIER_INDEX[inferredTier(model)] - TIER_INDEX[tier]);
   ranked.sort((a, b) => {
     return (
       compareRank(a.preferRank, b.preferRank) ||
       compareRank(a.priorityRank, b.priorityRank) ||
       compareRank(a.availabilityRank, b.availabilityRank) ||
+      compareRank(distance(a.model), distance(b.model)) ||
       compareRank(b.reliability, a.reliability) ||
+      (tier === "strong" ? Number(!!b.model.reasoning) - Number(!!a.model.reasoning) : 0) ||
+      (tier === "standard" ? 0 : (tier === "strong" ? -1 : 1) * ((a.model.contextWindow ?? 0) - (b.model.contextWindow ?? 0))) ||
       compareStable(a.model, b.model)
     );
   });
@@ -418,7 +456,7 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
     if (["planning", "review", "goal-review", "merge", "arbiter"].includes(kind)) {
       score = Math.max(score, 2);
       reasons.push(`task kind ${kind} requires strong tier`);
-    } else if (["implementation", "refactor", "general"].includes(kind)) {
+    } else if (["implementation", "refactor", "general", "documentation", "testing", "debugging"].includes(kind)) {
       score = Math.max(score, 1);
     } else {
       reasons.push(`unknown task kind ${kind} defaults to standard`);
@@ -433,9 +471,9 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
     }
 
     const text = [input.title, input.description, ...(input.keywords ?? [])].filter(Boolean).join("\n");
-    const hasRisk = RISK_KEYWORDS.test(text);
-    const hasComplex = COMPLEX_KEYWORDS.test(text);
-    const hasSimple = SIMPLE_KEYWORDS.test(text);
+    const hasRisk = RISK_KEYWORDS.test(text) || /死锁|鉴权|权限校验|身份认证|密钥|支付|生产部署|数据库迁移|数据丢失/.test(text);
+    const hasComplex = COMPLEX_KEYWORDS.test(text) || /重构|架构|跨模块|并发|分布式|性能优化|端到端/.test(text);
+    const hasSimple = SIMPLE_KEYWORDS.test(text) || /错别字|修正拼写|修改文档|更新文档|补充注释|格式化/.test(text);
     if (hasRisk) {
       score += 1;
       signals.push("risk_keywords");
@@ -612,7 +650,7 @@ function inferVirtualTaskKind(role: string | undefined, text: string): TaskRouti
     case "refactor":
       return "refactor";
     case "worker":
-      return text.trim() ? "implementation" : "general";
+      return text.trim() ? workerKind(text) : "general";
     default:
       return "general";
   }
@@ -621,7 +659,9 @@ function inferVirtualTaskKind(role: string | undefined, text: string): TaskRouti
 export class AdaptiveModelRouter {
   private config: ConductorConfig;
   private registry?: ModelRegistryLike;
-  private readonly metrics: RoutingMetricsStore;
+  private metrics: RoutingMetricsStore;
+  private readonly ownsMetrics: boolean;
+  private historyPath?: string;
   private readonly decisionSink?: (decision: RoutingDecision) => void;
   private readonly outcomeSink?: (outcome: RoutingOutcome) => void;
   private routingLogPath?: string;
@@ -632,10 +672,11 @@ export class AdaptiveModelRouter {
   constructor(options: AdaptiveRouterOptions) {
     this.config = options.config;
     this.registry = options.registry;
+    this.ownsMetrics = !options.metrics;
     this.metrics = options.metrics ?? new RoutingMetricsStore();
     this.decisionSink = options.decisionSink;
     this.outcomeSink = options.outcomeSink;
-    this.routingLogPath = options.routingLogPath ?? options.config.routing.routingLogPath;
+    this.setRoutingLogPath(options.routingLogPath ?? options.config.routing.routingLogPath);
     this.now = options.now ?? (() => new Date());
     this.sessions = options.sessionStore ?? new Map();
   }
@@ -654,6 +695,32 @@ export class AdaptiveModelRouter {
 
   setRoutingLogPath(logPath: string | undefined): void {
     this.routingLogPath = logPath;
+    const history = this.config.routing.recordDecisions ? logPath : undefined;
+    if (!this.ownsMetrics || history === this.historyPath) return;
+    this.historyPath = history;
+    this.metrics = new RoutingMetricsStore();
+    if (!history) return;
+    // Bound startup I/O even for long-lived Paseo installations.
+    try {
+      const fd = openSync(history, "r");
+      try {
+        const info = fstatSync(fd);
+        if (!info.isFile()) return;
+        const offset = Math.max(0, info.size - 2 * 1024 * 1024);
+        const data = Buffer.alloc(info.size - offset);
+        const length = readSync(fd, data, 0, data.length, offset);
+        for (const line of data.toString("utf8", 0, length).split("\n")) {
+          if (!line.includes('"outcome"')) continue;
+          try {
+            const event = JSON.parse(line);
+            if (event.type === "outcome" && typeof event.modelRef === "string" && parseModelRef(event.modelRef)) {
+              this.metrics.record(event.modelRef, { taskKind: typeof event.taskKind === "string" ? event.taskKind : undefined, success: event.success === true, failure: event.failure === true,
+                reviewPass: event.reviewPass === true, reviewFail: event.reviewFail === true });
+            }
+          } catch { /* A partial line must not discard the other observations. */ }
+        }
+      } finally { closeSync(fd); }
+    } catch { /* Missing or unreadable history starts with neutral scores. */ }
   }
 
   getMetrics(): RoutingMetricsStore {
@@ -679,6 +746,7 @@ export class AdaptiveModelRouter {
   }
 
   private async isModelUsable(registry: ModelRegistryLike, model: ModelDescriptor): Promise<boolean> {
+    if (model.api === "pi-virtual" || model.provider === "conductor") return false;
     if (availabilityRank(model, undefined) >= 3) return false;
     const availableList = await tryModelList(
       typeof registry.getAvailable === "function" ? () => registry.getAvailable!() : undefined,
@@ -720,9 +788,10 @@ export class AdaptiveModelRouter {
     tier: TierName,
     registry: ModelRegistryLike,
     excludeRefs: readonly string[] = [],
+    taskKind?: TaskKind,
   ): Promise<ModelDescriptor> {
     const candidates = await readRegistryCandidates(registry);
-    const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics);
+    const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { taskKind });
     if (ranked.length === 0) {
       const diagnostics = [
         `${candidates.length} registry models`,
@@ -740,20 +809,20 @@ export class AdaptiveModelRouter {
 
   async resolveModelForTier(
     tier: TierName,
-    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; allowUnavailable?: boolean } = {},
+    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; taskKind?: TaskKind; allowUnavailable?: boolean } = {},
   ): Promise<ModelDescriptor> {
     const registry = options.registry ?? this.registry;
     if (!registry) throw new NoModelRegistryError();
     if (options.allowUnavailable) {
       const candidates = await readRegistryCandidates(registry);
-      const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { allowUnavailable: true });
+      const ranked = rankModelsForTier(candidates, tier, this.config, this.metrics, { allowUnavailable: true, taskKind: options.taskKind });
       if (ranked.length === 0) throw new NoEligibleModelError(tier, [`${candidates.length} registry models`]);
       const filtered = options.excludeRefs?.length
         ? ranked.filter((candidate) => !options.excludeRefs!.includes(modelRef(candidate.model)))
         : ranked;
       return (filtered.length > 0 ? filtered : ranked)[0].model;
     }
-    return this.resolveModelWithExclusions(tier, registry, options.excludeRefs ?? []);
+    return this.resolveModelWithExclusions(tier, registry, options.excludeRefs ?? [], options.taskKind);
   }
 
   private makeDecision(params: {
@@ -839,6 +908,9 @@ export class AdaptiveModelRouter {
   private async routeInternal(input: TaskRoutingInput): Promise<InternalRouteResult> {
     const registry = input.registry ?? this.registry;
     if (!registry) throw new NoModelRegistryError();
+    if (!input.taskKind && (!input.role || input.role === "worker")) {
+      input = { ...input, taskKind: workerKind([input.title, input.description].join("\n")) };
+    }
     const nowIso = this.now().toISOString();
     const sessionId = input.sessionId;
     const existing = sessionId && this.config.routing.stickyPerSession ? this.sessions.get(sessionId) : undefined;
@@ -898,10 +970,10 @@ export class AdaptiveModelRouter {
         let finalTier: TierName = existing.tier;
         let model: ModelDescriptor;
         try {
-          model = await this.resolveModelForTier(finalTier, { registry });
+          model = await this.resolveModelForTier(finalTier, { registry, taskKind: input.taskKind });
         } catch {
           finalTier = tierDecision.tier;
-          model = await this.resolveModelForTier(finalTier, { registry });
+          model = await this.resolveModelForTier(finalTier, { registry, taskKind: input.taskKind });
         }
         const thinking = resolveThinkingForModel(model, finalTier, this.config, input.role ?? existing.role);
         const state: RouterSessionState = {
@@ -950,7 +1022,7 @@ export class AdaptiveModelRouter {
       if (canEscalate) {
         const nextTier = TIER_NAMES[TIER_INDEX[existing.tier] + 1];
         try {
-          const model = await this.resolveModelForTier(nextTier, { registry, excludeRefs: [existing.modelRef] });
+          const model = await this.resolveModelForTier(nextTier, { registry, taskKind: input.taskKind, excludeRefs: [existing.modelRef] });
           tier = nextTier;
           escalated = true;
           escalatedThisStep = true;
@@ -994,7 +1066,7 @@ export class AdaptiveModelRouter {
 
       if (rotationOnly || escalationRequested) {
         const model = await this.resolveModelForTier(existing.tier, {
-          registry,
+          registry, taskKind: input.taskKind,
           excludeRefs: [existing.modelRef],
         });
         const thinking = resolveThinkingForModel(model, existing.tier, this.config, input.role ?? existing.role);
@@ -1037,7 +1109,7 @@ export class AdaptiveModelRouter {
     }
 
     const tierDecision = selectTier(input, this.config);
-    const model = await this.resolveModelForTier(tierDecision.tier, { registry });
+    const model = await this.resolveModelForTier(tierDecision.tier, { registry, taskKind: input.taskKind });
     const thinking = resolveThinkingForModel(model, tierDecision.tier, this.config, input.role);
     let state: RouterSessionState | undefined;
     if (sessionId) {
@@ -1075,6 +1147,14 @@ export class AdaptiveModelRouter {
     });
     this.recordDecision(decision);
     return { decision, model, state };
+  }
+
+  async preview(input: TaskRoutingInput): Promise<RoutingDecision> {
+    const isolated = new AdaptiveModelRouter({
+      registry: this.registry, metrics: this.metrics,
+      config: { ...this.config, routing: { ...this.config.routing, recordDecisions: false } },
+    });
+    return isolated.route(input);
   }
 
   async route(input: TaskRoutingInput = {}): Promise<RoutingDecision> {
@@ -1177,14 +1257,14 @@ export class AdaptiveModelRouter {
     const previousTier = state?.tier;
     let model: ModelDescriptor;
     try {
-      model = await this.resolveModelForTier(tier, { registry, excludeRefs });
+      model = await this.resolveModelForTier(tier, { registry, excludeRefs, taskKind: routingInput.taskKind });
     } catch (error) {
       if (escalated && state) {
         tier = state.tier;
         escalations = state.escalations;
         escalated = false;
         reasons.push(`no eligible model in escalated tier; rotated within ${tier}`);
-        model = await this.resolveModelForTier(tier, { registry, excludeRefs });
+        model = await this.resolveModelForTier(tier, { registry, excludeRefs, taskKind: routingInput.taskKind });
       } else {
         throw error;
       }

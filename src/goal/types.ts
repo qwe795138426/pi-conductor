@@ -89,6 +89,7 @@ export interface GoalTaskState extends GoalTask {
   tier: TierName;
   escalationCount: number;
   workerAttempts: number;
+  retryReason?: "failure" | "review";
   reworkCount: number;
   failureCount: number;
   turns: number;
@@ -195,6 +196,7 @@ export interface WorkerRequest extends RunnerRequestBase {
   attempt: number;
   workerAttempt: number;
   reworkAttempt: number;
+  retryReason?: "failure" | "review";
   feedback: string[];
   previousSummary?: string;
 }
@@ -374,6 +376,7 @@ export interface GoalRunOptions {
   signal?: AbortSignal;
   /** Optional safe, bounded progress callback invoked on lifecycle events. */
   onProgress?: (update: RunProgressUpdate) => void;
+  onOutcome?: (outcome: import("../types.ts").RoutingOutcome) => void;
 }
 
 export interface ResumeGoalOptions extends GoalRunOptions {

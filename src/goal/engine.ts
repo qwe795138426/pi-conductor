@@ -1,3 +1,5 @@
+import { taskCategory } from "../model-router.ts";
+import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
@@ -73,6 +75,7 @@ interface EngineContext {
   now: () => Date;
   controller?: GoalController;
   executionGateApproved: boolean;
+  commitBaseline?: { taskId: string; dirty: Set<string> };
 }
 
 function nowIso(ctx: { now: () => Date }): string {
@@ -393,7 +396,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
 async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<void> {
   if (!ctx.options.commit) return;
   const task = getTask(ctx.state, taskId);
-  const hook = ctx.options.gitCommit ?? defaultGitCommit;
+  const hook = ctx.options.gitCommit ?? (() => defaultGitCommit(ctx, task));
   let outcome: { hash?: string; error?: string; skipped?: boolean };
   try {
     outcome = await hook({ task, state: ctx.state, cwd: ctx.state.cwd, runId: ctx.state.runId });
@@ -414,26 +417,42 @@ async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<
   persist(ctx);
 }
 
-function defaultGitCommit(context: {
-  task: GoalTaskState;
-  state: GoalState;
-  cwd: string;
-  runId: string;
-}): { hash?: string; error?: string; skipped?: boolean } {
-  const git = (args: string[]) => spawnSync("git", args, { cwd: context.cwd, encoding: "utf8" });
-  const inside = git(["rev-parse", "--is-inside-work-tree"]);
-  if (inside.status !== 0 || inside.stdout.trim() !== "true") {
-    return { skipped: true, error: "not a git work tree" };
+function gitOutput(cwd: string, ...args: string[]): string {
+  const result = spawnSync("git", ["--literal-pathspecs", ...args], { cwd, encoding: "utf8" });
+  if (result.status !== 0) throw result.error ?? new Error(result.stderr.trim() || "git command failed");
+  return result.stdout;
+}
+
+function dirtyFiles(cwd: string): Set<string> {
+  const status = gitOutput(cwd, "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z");
+  const root = gitOutput(cwd, "rev-parse", "--show-toplevel").trimEnd();
+  return new Set(status.split("\0").filter(Boolean).map((entry) => path.resolve(root, entry.slice(3))));
+}
+
+function defaultGitCommit(ctx: EngineContext, task: GoalTaskState) {
+  const { cwd, runId, runDir } = ctx.state;
+  const baseline = ctx.commitBaseline;
+  if (!baseline || baseline.taskId !== task.id) return { skipped: true, error: "missing pre-task Git snapshot" };
+  const dirty = dirtyFiles(cwd);
+  const files = [...new Set(task.predictedFiles)].filter((file) => {
+    const absolute = path.resolve(cwd, file);
+    return !path.isAbsolute(file) && absolute.startsWith(cwd + path.sep) &&
+      !absolute.startsWith(path.resolve(runDir) + path.sep) && dirty.has(absolute);
+  });
+  if (files.some((file) => baseline.dirty.has(path.resolve(cwd, file)))) {
+    return { skipped: true, error: "task overlaps pre-existing changes" };
   }
-  const add = git(["add", "-A"]);
-  if (add.status !== 0) return { error: add.stderr.trim() || add.stdout.trim() || "git add failed" };
-  const staged = git(["diff", "--cached", "--quiet"]);
-  if (staged.status === 0) return { skipped: true };
-  const message = `pi-conductor(${context.runId}): ${context.task.id} ${context.task.title}`;
-  const commit = git(["commit", "-m", message]);
-  if (commit.status !== 0) return { error: commit.stderr.trim() || commit.stdout.trim() || "git commit failed" };
-  const head = git(["rev-parse", "HEAD"]);
-  return { hash: head.status === 0 ? head.stdout.trim() : undefined };
+  if (!files.length) return { skipped: true, error: "no changed files in declared task scope" };
+  // --only leaves unrelated index entries intact. New files need an index entry first.
+  const added = gitOutput(cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", ...files).split("\0").filter(Boolean);
+  if (added.length) gitOutput(cwd, "add", "--intent-to-add", "--", ...added);
+  try {
+    gitOutput(cwd, "commit", "--only", "-m", `pi-conductor(${runId}): ${task.id} ${task.title}`, "--", ...files);
+  } catch (error) {
+    if (added.length) gitOutput(cwd, "reset", "--quiet", "--", ...added);
+    throw error;
+  }
+  return { hash: gitOutput(cwd, "rev-parse", "HEAD").trim() };
 }
 
 async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void> {
@@ -471,6 +490,16 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     }
     ctx.executionGateApproved = true;
   }
+  if (ctx.options.commit && !ctx.options.gitCommit && ctx.commitBaseline?.taskId !== taskId) {
+    ctx.commitBaseline = undefined;
+    if (!task.workerAttempts) {
+      try {
+        ctx.commitBaseline = { taskId, dirty: dirtyFiles(ctx.state.cwd) };
+      } catch {
+        // Fail closed when the initial checkout cannot be inspected.
+      }
+    }
+  }
   transition(ctx, { type: "task_started", taskId });
   task = getTask(ctx.state, taskId);
   recordEvent(ctx, {
@@ -489,6 +518,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     attempt: task.workerAttempts,
     workerAttempt: task.workerAttempts,
     reworkAttempt: task.reworkCount,
+    retryReason: task.retryReason,
     feedback: [...task.reviewerFeedback],
     previousSummary: task.lastWorkerSummary,
     tier: task.tier,
@@ -543,6 +573,9 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   }
 
   if (workerResult.status !== "done") {
+    if (workerResult.model && workerResult.status !== "blocked") {
+      ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), failure: true });
+    }
     transition(ctx, {
       type: "task_worker_failed",
       taskId,
@@ -666,6 +699,9 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     return;
   }
 
+  if (workerResult.model && (review.decision === "pass" || review.decision === "reject")) {
+    ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
+  }
   if (review.decision === "pass") {
     transition(ctx, { type: "task_review_passed", taskId, review });
     recordEvent(ctx, {
@@ -934,6 +970,10 @@ async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
 }
 
 export async function runGoal(options: GoalRunOptions): Promise<GoalRunResult> {
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => runGoalLocked(options));
+}
+
+async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const now = options.now ?? (() => new Date());
   const runId = options.runId ?? createGoalRunId(now);
@@ -976,6 +1016,10 @@ export async function runGoal(options: GoalRunOptions): Promise<GoalRunResult> {
 }
 
 export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => resumeGoalLocked(options));
+}
+
+async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResult> {
   const now = options.now ?? (() => new Date());
   const store = new GoalStore({
     cwd: options.cwd ?? process.cwd(),
@@ -988,7 +1032,10 @@ export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunRes
     throw new GoalStateError(`cannot resume terminal goal with status ${state.status}`);
   }
   if (state.status === "paused" || state.phase === "paused") {
-    state = applyTransition(state, { type: "resumed", at: now().toISOString() });
+    const resumedAt = now();
+    const pausedMs = Math.max(0, resumedAt.getTime() - Date.parse(state.updatedAt));
+    state.deadlineAt = new Date(Date.parse(state.deadlineAt) + pausedMs).toISOString();
+    state = applyTransition(state, { type: "resumed", at: resumedAt.toISOString() });
     store.appendEvent(state, { type: "goal_resumed", phase: state.phase, message: "goal resumed from paused checkpoint" }, now);
   } else {
     store.appendEvent(state, { type: "goal_resumed", phase: state.phase, message: `goal resumed from ${state.phase} checkpoint` }, now);

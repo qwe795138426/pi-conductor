@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
@@ -384,6 +385,16 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
 
       if (subcommand === "resume") {
         const run = orchestrator.resumeRun(rest || undefined);
+        if (!run && rest) {
+          try {
+            const result = await orchestrator.resumePausedGoal(rest, { cwd: resolveContextCwd(ctx), signal: ctx.signal });
+            refreshWidget();
+            notify("goal " + result.state.status + " — " + result.reportPath);
+          } catch (error) {
+            notify(error instanceof Error ? error.message : String(error), "error");
+          }
+          return;
+        }
         refreshWidget();
         notify(run ? `resumed ${run.runId}` : "no active run to resume", run ? "info" : "warning");
         return;
@@ -514,6 +525,50 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   });
 
   if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "conductor_doctor",
+      label: "Conductor Doctor",
+      description: "Inspect local workspace, model pools and runtime availability without sending prompts.",
+      parameters: Type.Object({}),
+      async execute(_id, _params, _signal, _update, ctx) {
+        const cwd = resolveContextCwd(ctx);
+        const registry = (ctx ?? activeCtx)?.modelRegistry as { runtime?: unknown } | undefined;
+        const pools: Record<string, string | null> = {};
+        for (const tier of ["fast", "standard", "strong"] as const) {
+          try {
+            const model = await router.resolveModelForTier(tier, { registry: registry as never });
+            pools[tier] = model.provider + "/" + model.id;
+          } catch { pools[tier] = null; }
+        }
+        const details = {
+          cwd, paseo: Boolean(process.env.PASEO_AGENT_ID), mode: ctx?.mode ?? "unknown",
+          git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, encoding: "utf8" }).stdout?.trim() === "true",
+          flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
+          configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
+          observedModels: Object.keys(router.getMetrics().snapshot()).length,
+          providerConnectivity: "untested", mcpConnectivity: "untested",
+        };
+        return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };
+      },
+    });
+    pi.registerTool({
+      name: "conductor_route_preview",
+      label: "Conductor Route Preview",
+      description: "Preview a fresh task route using current model availability and history. No inference or routing log writes.",
+      parameters: Type.Object({ description: Type.String(), role: Type.Optional(Type.String()), risk: Type.Optional(Type.String()) }),
+      async execute(_id, params, _signal, _update, ctx) {
+        try {
+          const role = typeof params.role === "string" ? params.role : "worker";
+          const risk = params.risk;
+          if (risk !== undefined && risk !== "low" && risk !== "medium" && risk !== "high") return errorResult("Invalid risk");
+          if (typeof params.description !== "string" || !params.description.trim()) return errorResult("description is required");
+          const decision = await router.preview({role, risk, description:params.description, registry: ctx?.modelRegistry as never});
+          const details = {taskKind:decision.taskKind, tier:decision.tier, model:decision.model.ref, thinking:decision.thinkingLevel,
+            clamped:decision.thinkingClamped, reasons:decision.reasons, signals:decision.signals};
+          return {content:[{type:"text", text:JSON.stringify(details,null,2)}],details};
+        } catch (error) { return errorResult(error); }
+      },
+    });
     pi.registerTool({
       name: "conductor_goal",
       label: "Conductor Goal",
@@ -716,14 +771,15 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     pi.registerTool({
       name: "conductor_control",
       label: "Conductor Control",
-      description: "Pause, resume, cancel, or steer an active pi-conductor goal/team run.",
+      description: "Control an active goal/team, or resume a saved paused goal by explicit runId in its original workspace.",
       promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer).",
       promptGuidelines: [
         "Use conductor_control with action=steer to send guidance to a running worker or goal loop.",
       ],
       parameters: Type.Object({
         action: Type.String({ description: "pause | resume | cancel | steer" }),
-        runId: Type.Optional(Type.String({ description: "Target active run id (default latest)" })),
+        runId: Type.Optional(Type.String({ description: "Target active run id (default latest), required for a saved paused goal" })),
+        commit: Type.Optional(Type.Boolean({ description: "Opt in to scoped commits when resuming a saved paused goal" })),
         message: Type.Optional(Type.String({ description: "Steering message or cancel reason" })),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -734,7 +790,24 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const message = typeof params.message === "string" ? params.message.trim() : "";
           let run;
           if (action === "pause") run = orchestrator.pauseRun(runId);
-          else if (action === "resume") run = orchestrator.resumeRun(runId);
+          else if (action === "resume") {
+            run = orchestrator.resumeRun(runId);
+            if (!run && runId) {
+              const progress = createToolProgressReporter({ onUpdate: _onUpdate });
+              try {
+                const result = await orchestrator.resumePausedGoal(runId, {
+                  cwd: resolveContextCwd(ctx), signal: _signal, onProgress: progress.onProgress, commit: params.commit === true,
+                });
+                refreshWidget();
+                return {
+                  content: [{ type: "text", text: "goal " + result.state.status + " — " + result.reportPath }],
+                  details: { ok: result.state.status === "complete", action, runId, mode: "goal", status: result.state.status, reportPath: result.reportPath },
+                };
+              } finally {
+                progress.dispose();
+              }
+            }
+          }
           else if (action === "cancel") run = orchestrator.cancelRun(runId, message || undefined);
           else if (action === "steer") {
             if (!message) return errorResult("message is required for steer");

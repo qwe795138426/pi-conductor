@@ -1,4 +1,5 @@
-import { clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
+import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
+import { SessionOutput } from "../session-output.ts";
 import { createIsolatedWorkerSession } from "../session.ts";
 import type { ConductorConfig, ModelDescriptor, ModelRegistryLike, PiSdkLike, RoleConfig } from "../types.ts";
 import { GoalOutputError, buildGoalReviewerPrompt, buildPlannerPrompt, buildReviewerPrompt, buildWorkerPrompt, extractStructuredOutput, parseTaskResultBlock } from "./prompts.ts";
@@ -56,28 +57,29 @@ async function selectModel(
   taskId?: string,
   reworkAttempt = 0,
 ): Promise<{ model?: ModelDescriptor; thinkingLevel?: string }> {
-  if (!options.router || !options.registry) return {};
+  if (!options.router) return {};
   const override = roleOverrideFor(options, role);
-  try {
-    const decision = await options.router.route({
-      sessionId: `${request.runId}:${role}:${taskId ?? "goal"}`,
-      role,
-      taskKind: taskKindForRole(role),
-      description: request.prompt.slice(0, 2000),
-      retryAttempt: reworkAttempt,
-      registry: options.registry,
-      ...(override?.tier && override.tier !== "auto" ? { suggestedTier: override.tier } : {}),
-    });
-    const tier = override?.tier && override.tier !== "auto" ? override.tier : decision.tier;
-    const model = await options.router.resolveModelForTier(tier, { registry: options.registry });
-    let thinkingLevel: string | undefined = decision.thinkingLevel;
-    if (override?.thinking && override.thinking !== "auto") {
-      thinkingLevel = clampThinkingLevel(override.thinking, getSupportedThinkingLevels(model));
-    }
-    return { model, thinkingLevel };
-  } catch {
-    return {};
+  const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
+  // A restarted router already receives the escalated tier from the checkpoint.
+  const reason = role === "worker" && options.router.getSessionState(sessionId)
+    ? (request as WorkerRequest).retryReason : undefined;
+  const { decision, model } = await options.router.routeWithModel({
+    sessionId,
+    role,
+    taskKind: role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role),
+    description: request.prompt.slice(0, 2000),
+    retryAttempt: role === "worker" ? undefined : reworkAttempt,
+    previousFailure: reason === "failure",
+    reviewerRejected: reason === "review",
+    registry: options.registry,
+    suggestedTier: request.tier,
+    ...(override?.tier && override.tier !== "auto" ? { suggestedTier: override.tier } : {}),
+  });
+  let thinkingLevel: string | undefined = decision.thinkingLevel;
+  if (override?.thinking && override.thinking !== "auto") {
+    thinkingLevel = clampThinkingLevel(override.thinking, getSupportedThinkingLevels(model));
   }
+  return { model, thinkingLevel };
 }
 
 async function runSession(
@@ -123,23 +125,10 @@ async function runSession(
     systemPrompt: `You are the pi-conductor ${role}. Follow the requested output contract precisely. Work in ${request.cwd}.`,
   });
 
-  let text = "";
-  let turns = 0;
+  const output = new SessionOutput();
   let unsubscribe: (() => void) | undefined;
   try {
-    unsubscribe = sessionResult.session.subscribe?.((event: unknown) => {
-      if (!event || typeof event !== "object") return;
-      const record = event as Record<string, unknown>;
-      if (record.type === "message_update") {
-        const update = record.assistantMessageEvent as Record<string, unknown> | undefined;
-        if (update?.type === "text_delta" && typeof update.delta === "string") text += update.delta;
-      } else if (record.type === "turn_end") {
-        turns += 1;
-      } else if (record.type === "message_end") {
-        const message = record.message as Record<string, unknown> | undefined;
-        if (message?.role === "assistant" && typeof message.content === "string") text = message.content;
-      }
-    });
+    unsubscribe = sessionResult.session.subscribe?.(output.receive);
     let timedOut = false;
     let aborted = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -179,8 +168,8 @@ async function runSession(
       return {
         status: "failed",
         summary: `${role} cancelled`,
-        text,
-        turns: turns || 1,
+        text: output.text,
+        turns: output.turns || 1,
         error: "cancelled",
         model: sessionResult.capabilities.model?.ref,
         thinkingLevel: sessionResult.capabilities.thinkingLevel,
@@ -193,20 +182,20 @@ async function runSession(
       return {
         status: "failed",
         summary: `${role} session timed out`,
-        text,
-        turns: turns || 1,
+        text: output.text,
+        turns: output.turns || 1,
         timedOut: true,
         error: `${role} session timed out after ${request.timeoutMs}ms`,
         startedAt,
         endedAt: new Date().toISOString(),
       };
     }
-    const parsedTaskResult = parseTaskResultBlock(text);
+    const parsedTaskResult = parseTaskResultBlock(output.answer());
     return {
       status: parsedTaskResult?.status ?? "done",
-      summary: parsedTaskResult?.summary || text.trim().slice(0, 500),
-      text,
-      turns: turns || 1,
+      summary: parsedTaskResult?.summary || output.text.trim().slice(0, 500),
+      text: output.text,
+      turns: output.turns || 1,
       model: sessionResult.capabilities.model?.ref,
       thinkingLevel: sessionResult.capabilities.thinkingLevel,
       startedAt,
@@ -216,8 +205,8 @@ async function runSession(
     return {
       status: "failed",
       summary: error instanceof Error ? error.message : String(error),
-      text,
-      turns: turns || 1,
+      text: output.text,
+      turns: output.turns || 1,
       error: error instanceof Error ? error.message : String(error),
       model: sessionResult.capabilities.model?.ref,
       thinkingLevel: sessionResult.capabilities.thinkingLevel,

@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { loadFilteredMcpConfig } from "./mcp-config.ts";
 import { READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
 import { modelRef, resolveThinkingForModel } from "./model-router.ts";
 import {
@@ -80,6 +81,8 @@ export const KNOWN_RECURSIVE_TOOLS = [
   "conductor_status",
   "conductor_runs",
   "conductor_control",
+  "conductor_doctor",
+  "conductor_route_preview",
   "goal",
   "goal_loop",
   "spawn_agent",
@@ -311,6 +314,9 @@ function looksLikeModelRuntime(value: unknown): value is Record<string, unknown>
   return typeof record.getModel === "function" && typeof record.streamSimple === "function";
 }
 
+// A registry belongs to one host. Never share fallback credentials across hosts.
+const fallbackRuntimes = new WeakMap<object, Map<string, Promise<unknown>>>();
+
 async function resolveRuntime(
   sdk: PiSdkLike,
   options: WorkerSessionOptions,
@@ -335,6 +341,21 @@ async function resolveRuntime(
         source: "host",
         resolver: runtime,
       };
+    }
+    if (sdk.ModelRuntime?.create && !options.authStorage) {
+      let cache = fallbackRuntimes.get(registryRecord);
+      if (!cache) fallbackRuntimes.set(registryRecord, cache = new Map());
+      let pending = cache.get(agentDir);
+      if (!pending) {
+        pending = Promise.resolve(sdk.ModelRuntime.create({
+          authPath: path.join(agentDir, "auth.json"),
+          modelsPath: path.join(agentDir, "models.json"),
+        }));
+        cache.set(agentDir, pending);
+        pending.catch(() => cache.delete(agentDir));
+      }
+      const modelRuntime = await pending;
+      return { sessionOptions: { modelRuntime }, source: "fallback", resolver: modelRuntime };
     }
     return {
       sessionOptions: {
@@ -521,7 +542,9 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     if (sdk.DefaultResourceLoader) {
       const extensionFactories: unknown[] = [];
       if (grants.mcpToolPatterns.length > 0 && typeof sdk.createMcpExtension === "function") {
-        extensionFactories.push(sdk.createMcpExtension());
+        extensionFactories.push(sdk.createMcpExtension({
+          loadConfig: () => loadFilteredMcpConfig({ agentDir, cwd, projectTrusted: options.projectTrusted === true, grants }),
+        }));
       }
       const hasGrantedExtensions = grants.extensions.length > 0 || extensionFactories.length > 0;
       const loaderOptions: Record<string, unknown> = {
@@ -582,7 +605,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     options.onCapabilities?.(modelCapabilities);
   } catch (error) {
     try {
-      await Promise.resolve(result.session.dispose?.());
+      await shutdownWorkerSession(result.session);
     } catch {
       // preserve the original setup error
     }
@@ -593,7 +616,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
-    await Promise.resolve(result.session.dispose?.());
+    await shutdownWorkerSession(result.session);
   };
 
   return {
@@ -605,6 +628,16 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     runtimeSource: runtime.source,
     dispose,
   };
+}
+
+async function shutdownWorkerSession(session: WorkerSessionLike): Promise<void> {
+  try {
+    const runner = (session as WorkerSessionLike & { extensionRunner?: { emit?(event: unknown): Promise<unknown> | unknown } }).extensionRunner;
+    await Promise.resolve(runner?.emit?.({ type: "session_shutdown", reason: "quit" }));
+  } catch {
+    // Session cleanup must still run if an extension shutdown handler fails.
+  }
+  await Promise.resolve(session.dispose?.());
 }
 
 export async function disposeWorkerSession(session: CreatedWorkerSession | WorkerSessionLike): Promise<void> {

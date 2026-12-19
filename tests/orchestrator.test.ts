@@ -92,6 +92,56 @@ function fakeGoalRunners(log?: { workerCalls: number; plannerCalls: number }): G
   };
 }
 
+test("Paseo restart resumes only paused checkpoints in the original workspace and skips completed tasks", async () => {
+  const temp = makeTempDir();
+  try {
+    let time = Date.now();
+    const options = { cwd: temp.dir, config: defaultConfig(), agentDir: temp.dir, now: () => new Date(time) };
+    const first = new Orchestrator(options);
+    const controller = new GoalController();
+    const runs: string[] = [];
+    const runners: GoalRunners = {
+      ...fakeGoalRunners(),
+      planner: async () => ({ tasks: [goalTask(), { ...goalTask(), id: "T2", dependencies: [goalTask().id] }] }),
+      worker: async request => {
+        runs.push(request.task.id);
+        if (runs.length === 1) controller.pause();
+        return { status: "done", summary:"implemented" };
+      },
+    };
+    const paused = await first.runGoal({ goal: "restart", runners, controller, maxDurationMs: 60000 });
+    assert.equal(paused.state.status, "paused");
+    const {runId} = paused.state;
+    time += 86400000;
+    const next = new Orchestrator(options);
+    await assert.rejects(next.resumePausedGoal("../other", {runners}), /invalid goal run id/);
+    await assert.rejects(next.resumePausedGoal(runId, {runners, cwd: path.dirname(temp.dir), artifactRoot: path.dirname(paused.runDir)}), /workspace mismatch/);
+    const resumed = await next.resumePausedGoal(runId, {runners});
+    assert.equal(resumed.state.status, "complete");
+    assert.deepEqual(runs,[goalTask().id, "T2"]);
+    assert.equal(resumed.state.runId, runId);
+    await assert.rejects(next.resumePausedGoal(runId, {runners}), /Only paused/);
+  } finally { temp.cleanup(); }
+});
+
+test("worker review outcomes influence fresh sessions once and respect logging opt-out", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = defaultConfig();
+    const options = {cwd:temp.dir,agentDir:temp.dir,config,routingLogPath:path.join(temp.dir,"route.jsonl")};
+    const first = new Orchestrator(options);
+    const runners = fakeGoalRunners();
+    runners.worker = async () => ({status:"done",model:"local/z",summary:"ok"});
+    const result = await first.runGoal({goal:"observe",runners});
+    assert.equal(result.state.status,"complete");
+    const next = new Orchestrator(options);
+    next.setRoutingLogPath(options.routingLogPath);
+    assert.equal(next.getRouter().getMetrics().get("local/z").reviewPasses,1);
+    config.routing.recordDecisions = false;
+    assert.equal(new Orchestrator(options).getRouter().getMetrics().get("local/z").reviewPasses,0);
+  } finally { temp.cleanup(); }
+});
+
 test("orchestrator config defaults, validation, and example config", () => {
   const config = defaultConfig();
   assert.equal(config.orchestrator.gates.beforeExecution, false);

@@ -13,6 +13,12 @@
 pi -e /home/fyn/项目/pi-conductor
 ```
 
+发布到 npm 后可通过 Pi 包商店/registry 安装：
+
+```bash
+pi install npm:pi-conductor-orchestrator
+```
+
 或作为本地包安装（写入 Pi 的包配置）：
 
 ```bash
@@ -52,7 +58,9 @@ pi install ./pi-conductor
 - `conductor_team`：参数 `{ tasks: TeamTask[], runId?, baseRef?, maxConcurrency?, worktrees?, autoCommit?, taskTimeoutMs? }`，运行 team 模式。
 - `conductor_status`：参数 `{ runId? }`，返回活跃/最近 run、用量、路由日志路径等状态。
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
-- `conductor_control`：参数 `{ action: "pause" | "resume" | "cancel" | "steer", runId?, message? }`，控制活跃 run。
+- `conductor_doctor` 显示工作目录、Git、flock、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
+- `conductor_route_preview` 接受 `{"description":"修复文档拼写","role":"worker","risk":"low"}`，预览新任务的模型、思考等级和路由依据。不会改变运行中会话的模型选择或写入路由日志。
+- `conductor_control` 接受 `{ action: "pause" | "resume" | "cancel" | "steer", runId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。仅支持已保存为 paused 的 Goal，未正常暂停的进程和 Team 不能通过这个入口恢复。
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
@@ -72,7 +80,7 @@ pi install ./pi-conductor
 - **配置信任**：项目 `.pi/pi-conductor.json` 只有在 `ctx.isProjectTrusted() === true` 时读取；默认 fail-closed 跳过。用户级 `~/.pi/agent/pi-conductor.json`（或 `PI_CODING_AGENT_DIR`）稳定加载；受信任项目配置损坏时跳过项目配置并保留有效用户配置。
 - **linked worktree**：`WorktreeManager` 可以在 Paseo 的 linked worktree 内创建/清理子 worktree，且不会改动父 linked worktree 本身；每个 run 的 worktree 位于 `team.worktreeRoot/<runId>`。
 - **host session**：扩展不写 `PI_SESSION_FILE` 或 `~/.pi/agent/settings.json`；worker 会话默认使用 in-memory `SessionManager`，除非显式配置 `artifacts.persistSessions: true`。
-- **并发 Paseo agents**：goal/team run ID 带随机后缀；artifact 目录为 `<artifactRoot>/<runId>`，worktree 根为 `<worktreeRoot>/<runId>`，分支含 runId。全局路由日志为追加式 JSONL，每个 run 另有自己的 `routing.jsonl`。`worktrees: false` 时同一进程内串行化共享 checkout；跨进程写同一 checkout 仍需外部协调。
+- **并发 Paseo agents**：goal/team run ID 带随机后缀；artifact 目录为 `<artifactRoot>/<runId>`，worktree 根为 `<worktreeRoot>/<runId>`，分支含 runId。全局路由日志为追加式 JSONL，每个 run 另有自己的 `routing.jsonl`。Linux 下 Goal、恢复和 Team 在当前 Git 工作区持有 `flock` 排他锁。其他 Conductor 进程等待锁时可取消。进程退出会释放锁。不同 linked worktree 可独立运行，Team 内部任务仍可并行。
 - **审批 gate**：没有交互 UI 且未启用 `orchestrator.gates.autoApprove` 时 gate 会安全拒绝并阻塞 run。
 
 ### TUI / 状态 widget
@@ -149,13 +157,14 @@ pi install ./pi-conductor
 
 `src/model-router.ts` 提供：
 
-- **层级选择 `selectTier`**：基于任务类型、规模、关键词、风险、依赖数量、重试次数、评审拒绝和上次失败确定性分类，并按 `fast → standard → strong` 逐级升级。
+- **层级选择 `selectTier`**：基于任务类型、规模、中英文关键词、风险、依赖数量、重试次数、评审拒绝和上次失败确定性分类，并按 `fast → standard → strong` 逐级升级。
 - **模型排序**：在满足层级约束且可用的模型中，依次按
   1. `prefer` 提示/模式顺序；
   2. `priority` 显式优先级；
   3. 可用性/健康状态；
-  4. 观测到的成功/评审通过可靠性（拉普拉斯平滑）；
-  5. 稳定的 `provider/id` 字典序。
+  4. 与目标层级的距离。优先使用模型的层级标签，再用名称中的 mini、flash、pro、opus 等特征和推理能力估计。无法识别的模型默认归入 standard。候选不足时允许多个层级使用同一物理模型。
+  5. 已记录的成功率和评审通过率（拉普拉斯平滑）。Goal 自动记录 worker 的独立评审结果与执行失败，Team 记录 worker 的执行结果。启用 `routing.recordDecisions` 时，新会话从路由日志末尾最多 2 MiB 恢复历史。观测数据按模型及任务类型（文档、实现、调试、重构、测试等）分组；未知类型回退到模型总体统计。
+  6. strong 优先推理模型和较大上下文，fast 在同等条件下优先较小上下文，最后按 `provider/id` 排序。
   价格字段完全不参与排序。
 - **思考等级策略**：`fast`/`standard` 默认 `max`，`strong` 默认 `medium`（均可配置）；按模型的 `thinkingLevelMap`、`thinkingLevels`/`supportedThinkingLevels` 和 `reasoning` 能力夹取到支持范围。
 - **会话粘性**：同一 `sessionId` 默认保持同一模型与思考等级；仅在失败、上下文超阈值或明确升级时轮换/升级。
@@ -171,7 +180,9 @@ pi install ./pi-conductor
 - **独立评审**：reviewer 使用 fresh context 与只读工具，按验收标准检查文件/允许的检查命令；goal-reviewer 检查整体目标并决定 `targeted`/`full` replan。
 - **执行与预算**：reviewer 拒绝触发有界 rework 和 `fast → standard → strong` 升级；worker 失败按 `maxAttemptsPerTask` 重试/升级；强制 `maxIterations`、`maxWaves`、`maxTurnsPerTask` 与时间限制。
 - **持久化与恢复**：run 目录写入 `state.json`、`TASKS.json`、`TODO.md`、`events.jsonl`、`report.md`、逐任务 artifacts；`resumeGoal()` 从检查点继续未完成任务。
-- **控制与提交**：`GoalController` 支持 pause/resume/steer/cancel；可选每任务 git commit。
+- **上下文控制**会去除重复反馈，缩短上次尝试与最终评审中的长摘要并保留首尾。原始目标、验收条件和用户指导保留全文。稳定的提示前缀允许支持缓存的 provider 复用，实际缓存由 provider 决定。
+- **任务验收**要求 reviewer 逐条原样返回验收标准，并为每条提供非空证据。漏项、重复、额外条目或未通过的条目都会触发拒绝。
+- **自动提交**默认关闭。启用后仅提交任务 `predictedFiles` 中列出的、工作区内有变化的具体文件，排除本次运行目录。命中任务开始前已有的修改或无法建立初始快照时跳过提交。其他文件留在工作区，保留无关暂存内容。请将并发写入者放在不同 worktree，同一文件的同时写入无法通过快照区分。
 - **默认会话 runner**：`session-runners.ts` 用隔离 worker 会话实现 planner/worker/reviewer/goal-reviewer，并遵循 orchestrator 的角色/模式/phase 能力与 thinking override。
 
 ## 团队并行模式（Team mode）
@@ -212,25 +223,26 @@ pi install ./pi-conductor
 
 `src/session.ts` 提供 `createIsolatedWorkerSession()`：
 
-- **共享宿主运行时**：优先使用 `modelRuntime` 或宿主 `modelRegistry.runtime`，其次复用宿主 `modelRegistry` / `authStorage`；仅当宿主未暴露这些服务时才通过 SDK `ModelRuntime.create` 或旧版 `AuthStorage.create()` + `ModelRegistry.create()` 回退，并在 capabilities 中记录 `runtimeSource: "host" | "fallback"`。
+- **共享宿主运行时**优先使用注入的 `modelRuntime` 或 Pi 1.10 的 `modelRegistry.runtime`。后者属于 SDK 内部字段。缺少该字段时，现代 SDK 在同一个注册表和 agent 目录内共享备用运行时。旧版 SDK 仍支持 `AuthStorage` / `ModelRegistry`。可在会话能力记录查看 `runtimeSource`。
 - **会话隔离**：每个 worker 独立创建 `SessionManager`（默认内存，`artifacts.persistSessions` 或 `sessionPersistence: "persisted"` 时落盘）、`SettingsManager`、资源加载器、system prompt、`cwd`/worktree 和工具白名单；不继承父会话消息与扩展运行时。worker 的 `SettingsManager` 默认将项目视为不受信任（只有显式传入 `projectTrusted: true` 才读取受信任项目资源），避免未受信任项目通过 MCP 配置影响 worker。
 - **安全默认值**：`planner`/`reviewer`/`goal-reviewer` 只读；`network` 默认关闭；`mcp` 默认空；递归编排/子代理/目标工具默认排除，只有显式点名才允许。
-- **显式授权**：`network: true` 允许网络类工具；`mcp: ["docs"]` 加载 MCP 扩展并把 `mcp__docs__*` 加入白名单；`extensions` 加载指定扩展。
+- **显式授权**：`network: true` 允许网络类工具；`mcp: ["docs"]` 只加载 `docs` 服务器并把 `mcp__docs__*` 加入白名单；`extensions` 加载指定扩展。
 - **能力记录**：提供 `artifactDir` 时写入 `sessions/<role>-<taskId>.json`。
 
 ### 已知限制与未验证项
 
 - 单元测试使用 fake registry / fake SDK / fake runners；**未在自动化测试中调用真实远端模型**。真实 provider/凭据下的端到端模型请求需用户在 Pi 中配置后验证；扩展已通过 `pi --offline -e` headless 加载冒烟（无模型调用）。
 - `network: false` 通过过滤网络工具和 MCP 授权实现，不是操作系统级网络沙箱；被授予 `bash` 的角色仍可能通过 shell 访问网络。
-- MCP 服务器过滤依赖 Pi 的 `mcp__<server>__*` 工具白名单模式；MCP 扩展可能读取用户/项目 `mcp.json` 并连接服务器，但未授权工具不会进入该会话活动工具列表。
-- Team 模式要求 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（同一进程内并发 run 串行化；跨进程并发写同一 checkout 仍需外部协调）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
+- MCP 配置在 worker 启动前按角色授权过滤：未授权服务器不会被连接或启动，只有授权工具会以 `direct` 暴露给模型；`hidden` 配置和未授权工具仍不可见。该过滤读取用户级 `mcp.json`，项目级配置仅在显式 `projectTrusted` 时读取。
+- Team 模式要求 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（Linux 下跨进程共享工作区锁）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
 - Goal/team 的 pause/resume/steer 依赖控制器在安全 checkpoint/worker 轮次读取；`AbortSignal` 取消会中断默认 session runner 的 prompt 并 dispose 会话，但对完全不配合 signal 的自定义 runner 无法强制终止。
-- `worktrees: false` 的跨进程并发、同一 checkout 的外部 git 操作仍需外部协调；团队模式要求 git 仓库。
+- Linux Git 仓库需要 `flock` 命令。非 Linux、非 Git 目录以及没有使用相同锁的外部写入者仍需自行协调。
 - 审批 gate 在没有交互式 UI 且未启用 `autoApprove` 时会安全拒绝并阻塞 run。
 - `/conductor team` 需要任务图 JSON 或文件路径；自然语言目标可先通过 planner（或 `conductor_goal`）生成任务图。
 
 ## 与相关项目的区别
 
+- **MCP/网络集成测试**：`tests/local-tools.test.ts` 使用真实 Pi SDK、临时 stdio MCP 服务器和本地回环 HTTP 验证未授权服务器不启动、未授权工具不暴露、关闭网络时无请求。
 - **pi-long-task**：专注长任务 TODO 循环与单 worker 复用，运行时隔离较重，不提供统一 team/wave/自适应模型路由。`pi-conductor` 复用其可靠的 Pi SDK 会话创建与工具授权思路，但共享宿主 `ModelRuntime`，支持层级路由、虚拟模型、网络/MCP 显式授权、goal/team 编排、gates/handoffs/用量观测与 TUI widget。
 - **pi-goal / 目标循环类工具**：通常把目标直接交给单一模型迭代；`pi-conductor` 使用显式 planner → worker → reviewer → rework → goal-review 状态机，带独立只读评审、预算、持久化恢复与可审计路由记录。
 - **pi-subagents**：偏向派生独立子代理；`pi-conductor` 强调可审计的路由决策、能力授权、依赖 wave/worktree 隔离、合并仲裁、审批 gates 与 handoff artifacts。

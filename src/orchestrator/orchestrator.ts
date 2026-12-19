@@ -1,11 +1,11 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { AdaptiveModelRouter } from "../model-router.ts";
 import { GoalController, type GoalRunResult } from "../goal/types.ts";
-import { runGoal } from "../goal/engine.ts";
+import { resumeGoal, runGoal } from "../goal/engine.ts";
 import { createSessionGoalRunners } from "../goal/session-runners.ts";
-import { createGoalRunId } from "../goal/store.ts";
+import { createGoalRunId, GoalStore } from "../goal/store.ts";
 import { runTeam } from "../team/engine.ts";
 import { createSessionTeamRunners } from "../team/session-runners.ts";
 import { createTeamRunId } from "../team/store.ts";
@@ -14,6 +14,7 @@ import type {
   ConductorConfig,
   ModelRegistryLike,
   RoutingDecision,
+  RoutingOutcome,
   RunProgressUpdate,
   TaskRoutingInput,
 } from "../types.ts";
@@ -70,7 +71,7 @@ export class Orchestrator {
     this.artifactRoot = options.artifactRoot;
     this.registry = options.registry;
     this.modelRuntime = options.modelRuntime;
-    this.modelRegistry = options.modelRegistry ?? options.registry;
+    this.modelRegistry = options.modelRegistry;
     this.sdk = options.sdk;
     this.overrides = options.overrides ?? {};
     this.now = options.now ?? (() => new Date());
@@ -188,8 +189,7 @@ export class Orchestrator {
   ): Promise<{ decision: RoutingDecision; policy: ResolvedRolePolicy }> {
     const registry = input.registry ?? this.registry;
     if (!registry) throw new Error("No live model registry is available for role routing");
-    const decision = await this.router.route({ ...input, role, registry });
-    const model = await this.router.resolveModelForTier(decision.tier, { registry });
+    const { decision, model } = await this.router.routeWithModel({ ...input, role, registry });
     const policy = resolveRolePolicy(
       this.config,
       role,
@@ -265,7 +265,32 @@ export class Orchestrator {
   // Goal mode
   // ---------------------------------------------------------------------------
 
+  async resumePausedGoal(runId: string, options: Omit<OrchestratorGoalOptions, "goal" | "runDir" | "runId"> = {}): Promise<GoalRunResult> {
+    const cwd = path.resolve(options.cwd ?? this.cwd);
+    if (this.activeRuns.has(runId)) throw new Error("Goal is already active");
+    const store = new GoalStore({ cwd, runId, config: this.config, artifactRoot: options.artifactRoot ?? this.artifactRoot });
+    const { runDir, statePath } = store.paths;
+    if (!store.existsState()) throw new Error("No saved goal for " + runId);
+    if (realpathSync(statePath) !== path.join(realpathSync(path.dirname(runDir)), runId, path.basename(statePath))) {
+      throw new Error("Checkpoint path does not match the run directory");
+    }
+    const lock = path.join(runDir, ".resuming");
+    mkdirSync(lock);
+    try {
+      const saved = store.loadState();
+      if (saved.runId !== runId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
+      if (saved.status !== "paused") throw new Error("Only paused goals can be resumed here");
+      return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId }, runDir);
+    } finally {
+      rmdirSync(lock);
+    }
+  }
+
   async runGoal(options: OrchestratorGoalOptions): Promise<GoalRunResult> {
+    return this.executeGoalRun(options);
+  }
+
+  private async executeGoalRun(options: OrchestratorGoalOptions, resumeDir?: string): Promise<GoalRunResult> {
     const runId = options.runId ?? createGoalRunId(this.now);
     const cwd = path.resolve(options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
@@ -276,7 +301,7 @@ export class Orchestrator {
         router: this.router,
         registry: this.registry,
         modelRuntime: this.modelRuntime,
-        modelRegistry: this.modelRegistry,
+        modelRegistry: this.modelRegistry ?? this.registry,
         sdk: this.sdk,
         roleOverrides: (role) => {
           const policy = this.resolvePolicy(role, { mode: "goal", phase: PHASE_BY_ROLE[role] ?? "handoff" });
@@ -312,7 +337,7 @@ export class Orchestrator {
     const startedAt = this.now().toISOString();
     this.trackRun({ runId, mode: "goal", controller, cwd });
     try {
-      const result = await runGoal({
+      const runOptions = {
         config: this.config,
         goal: options.goal,
         acceptanceCriteria: options.acceptanceCriteria,
@@ -329,7 +354,9 @@ export class Orchestrator {
         now: this.now,
         signal: options.signal,
         onProgress,
-      });
+        onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
+      };
+      const result = resumeDir ? await resumeGoal({ ...runOptions, runDir: resumeDir }) : await runGoal(runOptions);
       const usageRecord = this.usage.record({
         runId,
         role: "orchestrator",
@@ -452,7 +479,7 @@ export class Orchestrator {
         router: this.router,
         registry: this.registry,
         modelRuntime: this.modelRuntime,
-        modelRegistry: this.modelRegistry,
+        modelRegistry: this.modelRegistry ?? this.registry,
         sdk: this.sdk,
         roleOverrides: (role) => {
           const policy = this.resolvePolicy(role, { mode: "team", phase: PHASE_BY_ROLE[role] ?? "handoff" });
@@ -514,6 +541,7 @@ export class Orchestrator {
         autoCommit: options.autoCommit,
         signal: options.signal,
         onProgress,
+        onOutcome: (outcome) => this.router.recordOutcome(outcome),
         now: this.now,
       });
       let totalTurns = 0;

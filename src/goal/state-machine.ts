@@ -175,6 +175,7 @@ export function applyTransition(stateInput: GoalState, transition: GoalTransitio
       if (task.status !== "executing") throw new InvalidGoalTransitionError(state, transition.type);
       task.status = "failed";
       task.failureCount += 1;
+      task.retryReason = "failure";
       task.error = transition.error;
       state.phase = "escalate";
       state.updatedAt = at;
@@ -201,6 +202,7 @@ export function applyTransition(stateInput: GoalState, transition: GoalTransitio
       task.status = "rework";
       task.lastReview = transition.review;
       task.reworkCount += 1;
+      task.retryReason = "review";
       task.reviewerFeedback = [...transition.review.requiredChanges];
       state.phase = "rework";
       state.updatedAt = at;
