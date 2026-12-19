@@ -1127,6 +1127,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     if (previous === "blocked" || previous === "failed" || previous === "executing" || previous === "reviewing") {
       task.status = "pending";
       task.failureCount = 0;
+      task.turns = 0;
       task.retryReason = undefined;
       task.error = undefined;
       task.blockedReason = undefined;
