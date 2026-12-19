@@ -342,13 +342,13 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
         checkAbort(ctx, "planner aborted");
         return;
       }
-      if (error instanceof RunnerTimeoutError) {
-        stopWith(ctx, "timeout", `planner timed out after ${ctx.state.limits.taskTimeoutMs}ms`);
-        return;
-      }
       plannerAttempts += 1;
-      if (error instanceof GoalRunnerError && plannerAttempts < maxPlannerAttempts) {
-        const failure = classifyFailure(error.message);
+      const retryablePlannerFailure = error instanceof GoalRunnerError || error instanceof RunnerTimeoutError;
+      if (retryablePlannerFailure && plannerAttempts < maxPlannerAttempts) {
+        const message = error instanceof RunnerTimeoutError
+          ? `planner timed out after ${ctx.state.limits.taskTimeoutMs}ms`
+          : error.message;
+        const failure = classifyFailure(message, error instanceof RunnerTimeoutError);
         recordEvent(ctx, {
           type: "planner_retry",
           message: `planner failed; retrying with another model (${plannerAttempts}/${maxPlannerAttempts - 1})`,
@@ -356,13 +356,17 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
         });
         persist(ctx);
         if (failure.code === "rate_limit") {
-          const delayMs = computeRetryDelayMs(ctx.config.retry, plannerAttempts, error.message);
+          const delayMs = computeRetryDelayMs(ctx.config.retry, plannerAttempts, message);
           const waited = await sleepWithAbort(delayMs, ctx.options.signal);
           if (!waited || checkAbort(ctx, "planner retry backoff")) return;
           if (checkControl(ctx, "planner retry backoff")) return;
         }
         request.previousFailure = true;
         continue;
+      }
+      if (error instanceof RunnerTimeoutError) {
+        stopWith(ctx, "timeout", `planner timed out after ${ctx.state.limits.taskTimeoutMs}ms`);
+        return;
       }
       throw error;
     }
