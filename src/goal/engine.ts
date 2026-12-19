@@ -702,6 +702,12 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
         runIndependentReview(reviewerRequest, ctx.options.runners.reviewer),
         "reviewer",
       );
+      if (review.decision === "failed" && attempt < maxRoleRetries && classifyFailure(review.error ?? review.summary).retryable) {
+        reviewerRequest.previousFailure = true;
+        recordEvent(ctx, { type: "reviewer_retry", message: `reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, taskId, details: { attempt, error: review.error ?? review.summary } });
+        persist(ctx);
+        continue;
+      }
       break;
     } catch (error) {
       if (error instanceof RunAbortedError) {
@@ -843,6 +849,12 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       review = await runWithTimeout(ctx, runGoalReview(request, ctx.options.runners.goalReviewer), "goal reviewer");
+      if (review.decision === "failed" && attempt < maxRoleRetries && classifyFailure(review.error ?? review.summary).retryable) {
+        request.previousFailure = true;
+        recordEvent(ctx, { type: "goal_review_retry", message: `goal reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, details: { attempt, error: review.error ?? review.summary } });
+        persist(ctx);
+        continue;
+      }
       break;
     } catch (error) {
       if (error instanceof RunAbortedError) {
