@@ -1,4 +1,5 @@
 import { taskCategory } from "../model-router.ts";
+import { computeRetryDelayMs, isRateLimitError, sleepWithAbort } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -590,6 +591,19 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     });
     persist(ctx);
     if (task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
+      if (isRateLimitError(task.error)) {
+        const delayMs = computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error);
+        recordEvent(ctx, {
+          type: "task_retry_backoff",
+          message: `task ${taskId} rate-limited; waiting ${delayMs}ms before retry`,
+          taskId,
+          details: { delayMs, attempt: task.failureCount, error: task.error },
+        });
+        persist(ctx);
+        const waited = await sleepWithAbort(delayMs, ctx.options.signal);
+        if (!waited || checkAbort(ctx, "retry backoff")) return;
+        if (checkControl(ctx, "retry backoff")) return;
+      }
       if (ctx.config.routing.escalateOnFailure) applyEscalation(ctx, taskId, "worker failure");
       transition(ctx, { type: "escalate_task", taskId });
       transition(ctx, { type: "rework_started", taskId });

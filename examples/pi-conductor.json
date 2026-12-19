@@ -147,6 +147,14 @@
     "recordDecisions": true,
     "priority": []
   },
+  "retry": {
+    "enabled": true,
+    "maxRetries": 3,
+    "baseDelayMs": 2000,
+    "maxAgentDelayMs": 60000,
+    "providerMaxRetries": 0,
+    "providerMaxRetryDelayMs": 60000
+  },
   "artifacts": {
     "root": "tmp/pi-conductor",
     "persistSessions": false

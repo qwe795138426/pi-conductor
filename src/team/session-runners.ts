@@ -96,10 +96,10 @@ async function promptSession(
 
 function collectSessionText(session: {
   subscribe?: (listener: (event: unknown) => void) => () => void;
-}): { getText: () => string; answer: () => string; getTurns: () => number; unsubscribe: () => void } {
+}): { getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
   const output = new SessionOutput();
   const unsubscribe = session.subscribe?.(output.receive) ?? (() => {});
-  return { getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, unsubscribe };
+  return { getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, describeFailure: () => output.describeFailure(), unsubscribe };
 }
 
 function buildTeamPrompt(request: TeamWorkerRequest): string {
@@ -180,7 +180,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
           text: collector.getText(),
           turns: collector.getTurns() || 1,
           timedOut: true,
-          error: `worker session timed out after ${request.timeoutMs}ms`,
+          error: `worker session timed out after ${request.timeoutMs}ms${collector.describeFailure() ? " (" + collector.describeFailure() + ")" : ""}`,
           model: created.capabilities.model?.ref,
           thinkingLevel: created.capabilities.thinkingLevel,
           startedAt,

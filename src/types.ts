@@ -83,6 +83,16 @@ export interface TeamConfig {
   mergeStrategy: "auto" | "ff" | "merge" | "arbiter";
 }
 
+export interface RetryConfig {
+  enabled: boolean;
+  maxRetries: number;
+  baseDelayMs: number;
+  maxAgentDelayMs: number;
+  providerMaxRetries: number;
+  providerMaxRetryDelayMs: number;
+  providerTimeoutMs?: number;
+}
+
 export interface RoutingConfig {
   stickyPerSession: boolean;
   escalateOnFailure: boolean;
@@ -124,6 +134,7 @@ export interface ConductorConfig {
   review: ReviewConfig;
   team: TeamConfig;
   routing: RoutingConfig;
+  retry: RetryConfig;
   artifacts: ArtifactsConfig;
   orchestrator: OrchestratorConfig;
 }

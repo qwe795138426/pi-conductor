@@ -179,6 +179,8 @@ pi install ./pi-conductor
 - **状态机**：显式转换表驱动 `plan → execute → review → rework → escalate → goal_review → replan → complete/unmet/budget_exhausted/timeout/cancelled/blocked/failed`。
 - **独立评审**：reviewer 使用 fresh context 与只读工具，按验收标准检查文件/允许的检查命令；goal-reviewer 检查整体目标并决定 `targeted`/`full` replan。
 - **执行与预算**：reviewer 拒绝触发有界 rework 和 `fast → standard → strong` 升级；worker 失败按 `maxAttemptsPerTask` 重试/升级；强制 `maxIterations`、`maxWaves`、`maxTurnsPerTask` 与时间限制。
+- **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。
+- **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
 - **持久化与恢复**：run 目录写入 `state.json`、`TASKS.json`、`TODO.md`、`events.jsonl`、`report.md`、逐任务 artifacts；`resumeGoal()` 从检查点继续未完成任务。
 - **上下文控制**会去除重复反馈，缩短上次尝试与最终评审中的长摘要并保留首尾。原始目标、验收条件和用户指导保留全文。稳定的提示前缀允许支持缓存的 provider 复用，实际缓存由 provider 决定。
 - **任务验收**要求 reviewer 逐条原样返回验收标准，并为每条提供非空证据。漏项、重复、额外条目或未通过的条目都会触发拒绝。

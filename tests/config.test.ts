@@ -38,6 +38,10 @@ test("built-in defaults match documented safe defaults", () => {
     assert.equal(config.review.maxReworks, 3);
     assert.equal(config.team.maxConcurrency, 4);
     assert.equal(config.routing.stickyPerSession, true);
+    assert.equal(config.retry.enabled, true);
+    assert.equal(config.retry.maxRetries, 3);
+    assert.equal(config.retry.baseDelayMs, 2000);
+    assert.equal(config.retry.maxAgentDelayMs, 60000);
   } finally {
     temp.cleanup();
   }

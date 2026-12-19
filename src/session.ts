@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { loadFilteredMcpConfig } from "./mcp-config.ts";
-import { READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
+import { DEFAULT_RETRY, READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
 import { modelRef, resolveThinkingForModel } from "./model-router.ts";
 import {
   type ConductorConfig,
@@ -509,11 +509,25 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   }
 
   const projectTrusted = options.projectTrusted === true;
+  const retry = config.retry ?? DEFAULT_RETRY;
   const settingsManager =
     options.settingsManager ??
     (sdk.SettingsManager?.inMemory
       ? sdk.SettingsManager.inMemory(
-          { retry: { enabled: true, maxRetries: 2 }, compaction: { enabled: true } },
+          {
+            retry: {
+              enabled: retry.enabled,
+              maxRetries: retry.maxRetries,
+              baseDelayMs: retry.baseDelayMs,
+              maxAgentDelayMs: retry.maxAgentDelayMs,
+              provider: {
+                maxRetries: retry.providerMaxRetries,
+                maxRetryDelayMs: retry.providerMaxRetryDelayMs,
+                ...(retry.providerTimeoutMs !== undefined ? { timeoutMs: retry.providerTimeoutMs } : {}),
+              },
+            },
+            compaction: { enabled: true },
+          },
           { projectTrusted },
         )
       : sdk.SettingsManager?.create?.(cwd, agentDir, { projectTrusted }));

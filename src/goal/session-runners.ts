@@ -185,7 +185,7 @@ async function runSession(
         text: output.text,
         turns: output.turns || 1,
         timedOut: true,
-        error: `${role} session timed out after ${request.timeoutMs}ms`,
+        error: `${role} session timed out after ${request.timeoutMs}ms${output.describeFailure() ? " (" + output.describeFailure() + ")" : ""}`,
         startedAt,
         endedAt: new Date().toISOString(),
       };

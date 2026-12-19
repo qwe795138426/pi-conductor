@@ -11,6 +11,7 @@ import {
   type LoadedConfig,
   type OrchestratorConfig,
   type ReviewConfig,
+  type RetryConfig,
   type RoleConfig,
   type RoutingConfig,
   type TeamConfig,
@@ -67,6 +68,7 @@ const ROUTING_KEYS = [
   "routingLogPath",
   "priority",
 ] as const;
+const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs"] as const;
 const ARTIFACT_KEYS = ["root", "persistSessions"] as const;
 const ORCHESTRATOR_KEYS = ["gates", "roleOverrides", "modeOverrides", "phaseOverrides"] as const;
 const GATE_KEYS = ["beforeExecution", "beforeMerge", "requiredKinds", "autoApprove"] as const;
@@ -183,6 +185,15 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   priority: [],
 };
 
+export const DEFAULT_RETRY: RetryConfig = {
+  enabled: true,
+  maxRetries: 3,
+  baseDelayMs: 2000,
+  maxAgentDelayMs: 60000,
+  providerMaxRetries: 0,
+  providerMaxRetryDelayMs: 60000,
+};
+
 export const DEFAULT_ARTIFACTS: ArtifactsConfig = {
   root: "tmp/pi-conductor",
   persistSessions: false,
@@ -209,6 +220,7 @@ export const DEFAULT_CONFIG: ConductorConfig = {
   review: { ...DEFAULT_REVIEW },
   team: { ...DEFAULT_TEAM },
   routing: { ...DEFAULT_ROUTING },
+  retry: { ...DEFAULT_RETRY },
   artifacts: { ...DEFAULT_ARTIFACTS },
   orchestrator: cloneValue(DEFAULT_ORCHESTRATOR),
 };
@@ -324,7 +336,7 @@ export function validateConfigObject(
     throw new ConfigValidationError([`${options.source ?? "config"}: expected a JSON object`]);
   }
 
-  const allowedTop = ["tiers", "roles", "budgets", "review", "team", "routing", "artifacts", "orchestrator"];
+  const allowedTop = ["tiers", "roles", "budgets", "review", "team", "routing", "retry", "artifacts", "orchestrator"];
   checkKnownKeys(value, allowedTop, options.source ?? "config", issues);
 
   if ("tiers" in value) {
@@ -416,6 +428,21 @@ export function validateConfigObject(
         checkPathString(value.routing.routingLogPath, "routing.routingLogPath", issues);
       }
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
+    }
+  }
+
+  if ("retry" in value) {
+    if (!isPlainObject(value.retry)) {
+      issues.push("retry: expected an object");
+    } else {
+      checkKnownKeys(value.retry, RETRY_KEYS, "retry", issues);
+      if ("enabled" in value.retry) checkBoolean(value.retry.enabled, "retry.enabled", issues);
+      if ("maxRetries" in value.retry) checkPositiveInteger(value.retry.maxRetries, "retry.maxRetries", issues, true);
+      if ("baseDelayMs" in value.retry) checkPositiveInteger(value.retry.baseDelayMs, "retry.baseDelayMs", issues, true);
+      if ("maxAgentDelayMs" in value.retry) checkPositiveInteger(value.retry.maxAgentDelayMs, "retry.maxAgentDelayMs", issues, true);
+      if ("providerMaxRetries" in value.retry) checkPositiveInteger(value.retry.providerMaxRetries, "retry.providerMaxRetries", issues, true);
+      if ("providerMaxRetryDelayMs" in value.retry) checkPositiveInteger(value.retry.providerMaxRetryDelayMs, "retry.providerMaxRetryDelayMs", issues, true);
+      if ("providerTimeoutMs" in value.retry) checkPositiveInteger(value.retry.providerTimeoutMs, "retry.providerTimeoutMs", issues, true);
     }
   }
 

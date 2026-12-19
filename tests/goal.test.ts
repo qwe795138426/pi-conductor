@@ -415,6 +415,30 @@ test("rework bounds block the task after maxReworks and stop rework loop", async
   }
 });
 
+test("rate-limited worker failures record automatic backoff before retry", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = configWith((draft) => {
+      draft.budgets.maxAttemptsPerTask = 2;
+      draft.retry.baseDelayMs = 1;
+      draft.retry.maxAgentDelayMs = 1;
+      draft.routing.escalateOnFailure = false;
+    });
+    let first = true;
+    const { runners } = fakeRunners({
+      worker: async () => {
+        if (first) { first = false; return { status: "failed", summary: "rate limited", error: "429 rate limit exceeded", turns: 1 }; }
+        return { status: "done", summary: "recovered", turns: 1 };
+      },
+    });
+    const result = await runGoal({ config, goal: "rate limit retry", cwd: temp.dir, runId: "run-ratelimit", runners });
+    assert.equal(result.state.status, "complete");
+    const events = readFileSync(result.eventsPath, "utf8");
+    assert.match(events, /task_retry_backoff/);
+    assert.match(events, /rate-limited/);
+  } finally { temp.cleanup(); }
+});
+
 test("worker failure retries with escalation and blocks after maxAttemptsPerTask", async () => {
   const temp = makeTempDir();
   try {
