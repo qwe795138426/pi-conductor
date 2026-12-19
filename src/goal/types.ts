@@ -178,6 +178,7 @@ export interface RunnerRequestBase {
   tier?: TierName;
   capabilities?: RunnerCapabilities;
   signal?: AbortSignal;
+  previousFailure?: boolean;
   prompt: string;
 }
 

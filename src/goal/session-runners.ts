@@ -72,7 +72,7 @@ async function selectModel(
     taskKind: role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role),
     description: request.prompt.slice(0, 2000),
     retryAttempt: role === "worker" ? undefined : reworkAttempt,
-    previousFailure: reason === "failure",
+    previousFailure: request.previousFailure === true || reason === "failure",
     reviewerRejected: reason === "review",
     registry: options.registry,
     suggestedTier: request.tier,
