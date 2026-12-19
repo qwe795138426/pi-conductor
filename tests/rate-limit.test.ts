@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultConfig } from "../src/config.ts";
+import path from "node:path";
 import { AdaptiveRateLimiter, parseRetryAfterHeader } from "../src/rate-limit.ts";
+import { makeTempDir } from "./helpers/fakes.ts";
 import { classifyFailure, isQuotaExhausted } from "../src/retry.ts";
 
 test("adaptive RPM limiter enforces per-provider/model pacing and recovers gradually", async () => {
@@ -56,4 +58,30 @@ test("quota exhaustion is distinguished from transient RPM and rotates models wi
   assert.equal((await router.resolveModelForTier("fast")).id, "b");
   router.recordOutcome({ modelRef: "p/b", quotaExhausted: true });
   await assert.rejects(router.resolveModelForTier("fast"), /cooldown/);
+});
+
+test("model health and cooldowns persist across router instances", async () => {
+  const temp = makeTempDir();
+  try {
+    const { AdaptiveModelRouter } = await import("../src/model-router.ts");
+    const { FakeRegistry, fakeModel } = await import("./helpers/fakes.ts");
+    const config = defaultConfig();
+    config.routing.modelCooldownMs = 60_000;
+    let clock = 1_000_000;
+    const options = {
+      config,
+      registry: new FakeRegistry([fakeModel("p", "a"), fakeModel("p", "b")]),
+      routingLogPath: path.join(temp.dir, "routing.jsonl"),
+      now: () => new Date(clock),
+    };
+    const first = new AdaptiveModelRouter(options);
+    first.recordOutcome({ modelRef: "p/a", failure: true, error: "401 invalid token" });
+    assert.equal(first.getModelHealthSnapshot()["p/a"].failures, 1);
+    const second = new AdaptiveModelRouter(options);
+    assert.equal((await second.resolveModelForTier("fast")).id, "b");
+    clock += 120_000;
+    const third = new AdaptiveModelRouter(options);
+    assert.equal(third.getModelHealthSnapshot()["p/a"].failures, 1);
+    assert.equal(third.getModelHealthSnapshot()["p/a"].lastError, "401 invalid token");
+  } finally { temp.cleanup(); }
 });

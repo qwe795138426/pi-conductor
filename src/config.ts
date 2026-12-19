@@ -191,7 +191,7 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   recordDecisions: true,
   priority: [],
   exclude: [],
-  modelCooldownMs: 60000,
+  modelCooldownMs: 300000,
 };
 
 export const DEFAULT_RETRY: RetryConfig = {

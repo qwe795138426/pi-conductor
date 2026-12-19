@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { resolveRoleConfig, tierThinkingDefault } from "./config.ts";
@@ -7,6 +7,7 @@ import {
   type ConductorConfig,
   type MaybePromise,
   type ModelDescriptor,
+  type ModelHealthEntry,
   type ModelRegistryLike,
   type ModelReliabilityStats,
   type RouterSessionState,
@@ -674,6 +675,8 @@ export class AdaptiveModelRouter {
   private readonly sessions: Map<string, RouterSessionState>;
   private readonly decisions: RoutingDecision[] = [];
   private readonly modelCooldowns = new Map<string, number>();
+  private readonly modelHealth = new Map<string, ModelHealthEntry>();
+  private healthPath?: string;
 
   constructor(options: AdaptiveRouterOptions) {
     this.config = options.config;
@@ -682,8 +685,8 @@ export class AdaptiveModelRouter {
     this.metrics = options.metrics ?? new RoutingMetricsStore();
     this.decisionSink = options.decisionSink;
     this.outcomeSink = options.outcomeSink;
-    this.setRoutingLogPath(options.routingLogPath ?? options.config.routing.routingLogPath);
     this.now = options.now ?? (() => new Date());
+    this.setRoutingLogPath(options.routingLogPath ?? options.config.routing.routingLogPath);
     this.sessions = options.sessionStore ?? new Map();
   }
 
@@ -701,6 +704,11 @@ export class AdaptiveModelRouter {
 
   setRoutingLogPath(logPath: string | undefined): void {
     this.routingLogPath = logPath;
+    const nextHealthPath = logPath ? path.join(path.dirname(logPath), "model-health.json") : undefined;
+    if (nextHealthPath !== this.healthPath) {
+      this.healthPath = nextHealthPath;
+      this.loadHealth();
+    }
     const history = this.config.routing.recordDecisions ? logPath : undefined;
     if (!this.ownsMetrics || history === this.historyPath) return;
     this.historyPath = history;
@@ -904,6 +912,76 @@ export class AdaptiveModelRouter {
     }
   }
 
+  private loadHealth(): void {
+    this.modelHealth.clear();
+    this.modelCooldowns.clear();
+    if (!this.healthPath || !existsSync(this.healthPath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.healthPath, "utf8")) as { models?: Record<string, ModelHealthEntry> };
+      const now = this.now().getTime();
+      for (const [ref, entry] of Object.entries(parsed.models ?? {})) {
+        if (!entry || typeof entry !== "object") continue;
+        const normalized: ModelHealthEntry = {
+          failures: Math.max(0, Math.floor(Number(entry.failures) || 0)),
+          successes: Math.max(0, Math.floor(Number(entry.successes) || 0)),
+          ...(typeof entry.lastFailureAt === "string" ? { lastFailureAt: entry.lastFailureAt } : {}),
+          ...(typeof entry.lastSuccessAt === "string" ? { lastSuccessAt: entry.lastSuccessAt } : {}),
+          ...(typeof entry.lastError === "string" ? { lastError: entry.lastError } : {}),
+          ...(typeof entry.cooldownUntil === "number" && Number.isFinite(entry.cooldownUntil) ? { cooldownUntil: entry.cooldownUntil } : {}),
+        };
+        this.modelHealth.set(ref, normalized);
+        if (normalized.cooldownUntil !== undefined && normalized.cooldownUntil > now) {
+          this.modelCooldowns.set(ref, normalized.cooldownUntil);
+        }
+      }
+    } catch {
+      // Corrupt or unavailable health history must not disable routing.
+    }
+  }
+
+  private persistHealth(): void {
+    if (!this.healthPath) return;
+    try {
+      mkdirSync(path.dirname(this.healthPath), { recursive: true });
+      const temp = this.healthPath + ".tmp-" + process.pid + "-" + randomUUID();
+      writeFileSync(temp, JSON.stringify({ version: 1, models: Object.fromEntries(this.modelHealth) }, null, 2) + "\n", "utf8");
+      renameSync(temp, this.healthPath);
+    } catch {
+      // Health persistence is best-effort and must not break a run.
+    }
+  }
+
+  private updateHealth(ref: string, outcome: RoutingOutcome): void {
+    const now = this.now();
+    const entry = this.modelHealth.get(ref) ?? { failures: 0, successes: 0 };
+    if (outcome.failure || outcome.quotaExhausted) {
+      entry.failures += 1;
+      entry.lastFailureAt = now.toISOString();
+      if (outcome.error) entry.lastError = outcome.error;
+      const base = Math.max(0, this.config.routing.modelCooldownMs ?? 300000);
+      const quota = Math.max(0, this.config.retry.quotaCooldownMs ?? 300000);
+      const cooldown = outcome.quotaExhausted
+        ? quota
+        : Math.min(30 * 60 * 1000, base * 2 ** Math.min(4, Math.max(0, entry.failures - 1)));
+      if (cooldown > 0) {
+        entry.cooldownUntil = now.getTime() + cooldown;
+        this.modelCooldowns.set(ref, entry.cooldownUntil);
+      }
+    } else if (outcome.success) {
+      entry.successes += 1;
+      entry.failures = 0;
+      entry.lastSuccessAt = now.toISOString();
+      delete entry.cooldownUntil;
+      this.modelCooldowns.delete(ref);
+    }
+    this.modelHealth.set(ref, entry);
+    this.persistHealth();
+  }
+
+  getModelHealthSnapshot(): Record<string, ModelHealthEntry> {
+    return Object.fromEntries([...this.modelHealth.entries()].map(([key, value]) => [key, { ...value }]));
+  }
+
   private isModelCooling(ref: string): boolean {
     const until = this.modelCooldowns.get(ref);
     if (until === undefined) return false;
@@ -916,14 +994,7 @@ export class AdaptiveModelRouter {
     if (!ref && outcome.provider && outcome.id) ref = `${outcome.provider}/${outcome.id}`;
     if (!ref && outcome.sessionId) ref = this.sessions.get(outcome.sessionId)?.modelRef;
     if (!ref) return undefined;
-    if (outcome.quotaExhausted) {
-      this.modelCooldowns.set(ref, this.now().getTime() + Math.max(0, this.config.retry.quotaCooldownMs ?? 300000));
-    } else if (outcome.failure) {
-      const cooldown = Math.max(0, this.config.routing.modelCooldownMs ?? 60000);
-      if (cooldown > 0) this.modelCooldowns.set(ref, this.now().getTime() + cooldown);
-    } else if (outcome.success) {
-      this.modelCooldowns.delete(ref);
-    }
+    this.updateHealth(ref, outcome);
     const stats = this.metrics.record(ref, outcome);
     if (outcome.sessionId) {
       const state = this.sessions.get(outcome.sessionId);

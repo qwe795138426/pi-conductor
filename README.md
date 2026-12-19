@@ -189,7 +189,7 @@ pi install ./pi-conductor
 - **额度耗尽**：`quota_exhausted` 与临时 `rate_limit` 分开处理；额度耗尽的模型会进入 `retry.quotaCooldownMs` 冷却（默认 5 分钟），自动路由/重试会切换到其他未被拒绝的模型；全部冷却时明确失败，不会反复请求已耗尽额度的模型。
 - **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，避免单个 worker 多轮工具调用绕过 RPM。
 - **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；命中的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
-- **可用性轮换与降级**：失败模型会进入 `routing.modelCooldownMs` 冷却（默认 60s，额度耗尽使用 `retry.quotaCooldownMs`），同一层优先轮换其他可用模型；当前层没有可用模型时按距离自动降级/切换层级（例如 strong → standard → fast）。全部候选都在冷却或被排除时才明确失败。
+- **可用性轮换与降级**：失败模型会进入 `routing.modelCooldownMs` 冷却（默认 300s，按连续失败指数延长，上限 30 分钟；额度耗尽使用 `retry.quotaCooldownMs`），同一层优先轮换其他可用模型；当前层没有可用模型时按距离自动降级/切换层级（例如 strong → standard → fast）。健康/冷却状态持久化到路由日志同目录的 `model-health.json`，重启后仍会优先避开坏模型；可靠性统计同时影响排序。全部候选都在冷却或被排除时才明确失败。
 - **持久化与恢复**：run 目录写入 `state.json`、`TASKS.json`、`TODO.md`、`events.jsonl`、`report.md`、逐任务 artifacts；`resumeGoal()` 从检查点继续未完成任务。
 - **上下文控制**会去除重复反馈，缩短上次尝试与最终评审中的长摘要并保留首尾。原始目标、验收条件和用户指导保留全文。稳定的提示前缀允许支持缓存的 provider 复用，实际缓存由 provider 决定。
 - **任务验收**要求 reviewer 逐条原样返回验收标准，并为每条提供非空证据。漏项、重复、额外条目或未通过的条目都会触发拒绝。

@@ -318,6 +318,15 @@ export interface RoutingOutcome {
   quotaExhausted?: boolean;
 }
 
+export interface ModelHealthEntry {
+  failures: number;
+  successes: number;
+  lastFailureAt?: string;
+  lastSuccessAt?: string;
+  cooldownUntil?: number;
+  lastError?: string;
+}
+
 export interface ModelReliabilityStats {
   successes: number;
   failures: number;
