@@ -85,3 +85,29 @@ test("model health and cooldowns persist across router instances", async () => {
     assert.equal(third.getModelHealthSnapshot()["p/a"].lastError, "401 invalid token");
   } finally { temp.cleanup(); }
 });
+
+test("routing include allow-list restricts auto-selection to configured providers/models", async () => {
+  const { AdaptiveModelRouter } = await import("../src/model-router.ts");
+  const { FakeRegistry, fakeModel } = await import("./helpers/fakes.ts");
+  const config = defaultConfig();
+  config.routing.include = ["p/good"];
+  const router = new AdaptiveModelRouter({ config, registry: new FakeRegistry([fakeModel("p", "bad"), fakeModel("p", "good")]) });
+  for (const tier of ["fast", "standard", "strong"] as const) {
+    assert.equal((await router.resolveModelForTier(tier)).id, "good");
+  }
+  config.routing.include = ["p/missing"];
+  await assert.rejects(new AdaptiveModelRouter({ config, registry: new FakeRegistry([fakeModel("p", "good")]) }).resolveModelForTier("fast"), /No eligible model/);
+});
+
+test("modelThinking overrides tier defaults per model", async () => {
+  const { resolveThinkingForModel } = await import("../src/model-router.ts");
+  const { fakeModel } = await import("./helpers/fakes.ts");
+  const config = defaultConfig();
+  config.tiers.strong.thinking = "medium";
+  config.routing.modelThinking = { "p/astra": "medium" };
+  const astra = fakeModel("p", "astra", { thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", max: "max" } });
+  const other = fakeModel("p", "other", { thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", max: "max" } });
+  assert.equal(resolveThinkingForModel(astra, "strong", config, "worker").effective, "medium");
+  config.tiers.strong.thinking = "max";
+  assert.equal(resolveThinkingForModel(other, "strong", config, "worker").effective, "max");
+});

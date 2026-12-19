@@ -147,7 +147,9 @@
     "recordDecisions": true,
     "priority": [],
     "exclude": [],
-    "modelCooldownMs": 60000
+    "include": [],
+    "modelThinking": {},
+    "modelCooldownMs": 300000
   },
   "rateLimits": {
     "providers": {},

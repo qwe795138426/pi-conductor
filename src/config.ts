@@ -55,6 +55,8 @@ const TIER_CONFIG_KEYS = [
   "requireReasoning",
   "capabilities",
   "exclude",
+  "include",
+  "modelThinking",
   "modelCooldownMs",
 ] as const;
 const ROLE_CONFIG_KEYS = ["tier", "thinking", "tools", "mcp", "network", "readOnly", "extensions"] as const;
@@ -71,6 +73,8 @@ const ROUTING_KEYS = [
   "routingLogPath",
   "priority",
   "exclude",
+  "include",
+  "modelThinking",
   "modelCooldownMs",
 ] as const;
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
@@ -191,6 +195,7 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   recordDecisions: true,
   priority: [],
   exclude: [],
+  modelThinking: {},
   modelCooldownMs: 300000,
 };
 
@@ -462,6 +467,17 @@ export function validateConfigObject(
       }
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
       if ("exclude" in value.routing) checkStringArray(value.routing.exclude, "routing.exclude", issues);
+      if ("include" in value.routing) checkStringArray(value.routing.include, "routing.include", issues);
+      if ("modelThinking" in value.routing) {
+        if (!isPlainObject(value.routing.modelThinking)) {
+          issues.push("routing.modelThinking: expected an object");
+        } else {
+          for (const [model, level] of Object.entries(value.routing.modelThinking)) {
+            if (!model.trim()) issues.push("routing.modelThinking: model key must be non-empty");
+            checkLevel(level, `routing.modelThinking.${model}`, issues);
+          }
+        }
+      }
       if ("modelCooldownMs" in value.routing) checkPositiveInteger(value.routing.modelCooldownMs, "routing.modelCooldownMs", issues, true);
     }
   }

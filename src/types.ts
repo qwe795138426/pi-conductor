@@ -124,6 +124,10 @@ export interface RoutingConfig {
   priority: string[];
   /** Global model/provider deny patterns; denied models are never auto-selected. */
   exclude: string[];
+  /** Optional allow-list; when non-empty only matching models are auto-selected. */
+  include?: string[];
+  /** Per-model thinking overrides keyed by provider/model, model id, provider, or glob. */
+  modelThinking?: Record<string, ThinkingLevel>;
   /** Cooldown after a transient model failure before retrying that model. */
   modelCooldownMs: number;
 }

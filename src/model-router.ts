@@ -118,6 +118,11 @@ export function isModelExcluded(model: Pick<ModelDescriptor, "provider" | "id">,
   return (config.routing.exclude ?? []).some((pattern) => matchesModelPattern(model, pattern));
 }
 
+export function isModelAllowed(model: Pick<ModelDescriptor, "provider" | "id">, config: ConductorConfig): boolean {
+  const include = config.routing.include ?? [];
+  return include.length === 0 || include.some((pattern) => matchesModelPattern(model, pattern));
+}
+
 export function meetsTierRequirements(
   model: ModelDescriptor,
   tier: TierName,
@@ -193,8 +198,15 @@ export function resolveThinkingForModel(
   role?: string,
 ): ThinkingResolution {
   const roleConfig = role ? resolveRoleConfig(config, role) : undefined;
+  const overrides = config.routing.modelThinking ?? {};
+  const direct = overrides[modelRef(model)] ?? overrides[model.id] ?? overrides[model.provider];
+  const pattern = direct ?? Object.entries(overrides).find(([key]) => matchesModelPattern(model, key))?.[1];
   const desired =
-    roleConfig?.thinking && roleConfig.thinking !== "auto" ? roleConfig.thinking : tierThinkingDefault(config, tier);
+    pattern && (THINKING_LEVELS as readonly string[]).includes(pattern)
+      ? pattern
+      : roleConfig?.thinking && roleConfig.thinking !== "auto"
+        ? roleConfig.thinking
+        : tierThinkingDefault(config, tier);
   const supported = getSupportedThinkingLevels(model);
   const effective = clampThinkingLevel(desired, supported);
   return {
@@ -414,7 +426,7 @@ export function rankModelsForTier(
   const ranked: RankedModelCandidate[] = [];
   for (const candidate of candidates) {
     if (candidate.model.api === "pi-virtual" || candidate.model.provider === "conductor") continue;
-    if (isModelExcluded(candidate.model, config)) continue;
+    if (isModelExcluded(candidate.model, config) || !isModelAllowed(candidate.model, config)) continue;
     const requirement = meetsTierRequirements(candidate.model, tier, config);
     if (!requirement.ok) continue;
     const avail = availabilityRank(candidate.model, candidate.available);
@@ -761,7 +773,7 @@ export class AdaptiveModelRouter {
 
   private async isModelUsable(registry: ModelRegistryLike, model: ModelDescriptor): Promise<boolean> {
     if (model.api === "pi-virtual" || model.provider === "conductor") return false;
-    if (isModelExcluded(model, this.config)) return false;
+    if (isModelExcluded(model, this.config) || !isModelAllowed(model, this.config)) return false;
     if (this.isModelCooling(modelRef(model))) return false;
     if (availabilityRank(model, undefined) >= 3) return false;
     const availableList = await tryModelList(
