@@ -34,7 +34,7 @@ import {
 } from "../src/tui.ts";
 import { createGoalState } from "../src/goal/store.ts";
 import type { TeamState } from "../src/team/types.ts";
-import type { ConductorConfig, ModelDescriptor } from "../src/types.ts";
+import type { ConductorConfig, ModelDescriptor, RunProgressUpdate } from "../src/types.ts";
 import { fakeModel, makeTempDir } from "./helpers/fakes.ts";
 import { createTempGitRepo } from "./helpers/team-git.ts";
 
@@ -557,6 +557,98 @@ test("team before_merge gate denial leaves the repo unchanged and cleans worktre
     assert.equal(gates.history()[0].approved, false);
     assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
     assert.match(readFileSync(result.eventsPath, "utf8"), /approval_gate_denied/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("Orchestrator forwards progress events and signal cancellation cleans up active runs", async () => {
+  const temp = makeTempDir();
+  try {
+    const orchestrator = createOrchestrator({
+      config: defaultConfig(),
+      cwd: temp.dir,
+      agentDir: path.join(temp.dir, "agent"),
+    });
+    const progress: RunProgressUpdate[] = [];
+    const events: string[] = [];
+    orchestrator.onEvent((event) => events.push(event.type));
+    const abort = new AbortController();
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    let observedSignal: AbortSignal | undefined;
+    const runPromise = orchestrator.runGoal({
+      goal: "orchestrated cancel",
+      cwd: temp.dir,
+      runId: "orch-progress-cancel",
+      taskTimeoutMs: 500,
+      signal: abort.signal,
+      onProgress: (update) => progress.push(update),
+      runners: {
+        planner: async () => ({ tasks: [goalTask()], notes: [] }),
+        worker: async (request) => {
+          observedSignal = request.signal;
+          startedResolve();
+          return await new Promise<never>(() => {});
+        },
+        reviewer: async () => ({ status: "done", data: passReview(), turns: 1 }),
+        goalReviewer: async () => ({ status: "done", data: completeGoalReview(), turns: 1 }),
+      },
+    });
+    await started;
+    assert.equal(orchestrator.listActiveRuns().length, 1);
+    abort.abort(new Error("paseo orchestrated cancel"));
+    const result = await runPromise;
+    assert.equal(result.state.status, "cancelled");
+    assert.equal(observedSignal, abort.signal);
+    assert.equal(orchestrator.listActiveRuns().length, 0, "active run must be untracked after abort");
+    assert.ok(progress.some((update) => update.type === "goal_cancelled"));
+    assert.ok(events.includes("run_started"));
+    assert.ok(events.includes("run_progress"));
+    assert.ok(events.includes("run_finished"));
+
+    const completed = await orchestrator.runGoal({
+      goal: "callback throws",
+      cwd: temp.dir,
+      runId: "orch-progress-throw",
+      runners: fakeGoalRunners(),
+      onProgress: () => {
+        throw new Error("listener broke");
+      },
+    });
+    assert.equal(completed.state.status, "complete");
+    assert.equal(orchestrator.listActiveRuns().length, 0);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("Orchestrator forwards team progress updates to callers and events", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = false;
+    });
+    const orchestrator = new Orchestrator({ config, cwd: repo.repo });
+    const progress: RunProgressUpdate[] = [];
+    const events: string[] = [];
+    orchestrator.onEvent((event) => events.push(event.type));
+    const result = await orchestrator.runTeam({
+      tasks: [{ ...goalTask(), id: "T1", title: "Team task", acceptanceCriteria: ["file exists"] }],
+      repoRoot: repo.repo,
+      runId: "orch-team-progress",
+      worktrees: false,
+      onProgress: (update) => progress.push(update),
+      worker: async () => ({ status: "done", summary: "done", turns: 1 }),
+    });
+    assert.equal(result.state.status, "complete");
+    assert.ok(progress.some((update) => update.mode === "team" && update.type === "team_completed"));
+    assert.ok(progress.every((update) => update.runId === "orch-team-progress"));
+    assert.ok(events.includes("run_progress"));
+    assert.ok(events.includes("run_finished"));
+    assert.equal(orchestrator.listActiveRuns().length, 0);
   } finally {
     repo.cleanup();
   }

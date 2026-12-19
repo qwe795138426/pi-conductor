@@ -4,7 +4,8 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { defaultConfig } from "../src/config.ts";
-import type { ConductorConfig } from "../src/types.ts";
+import { GoalController } from "../src/goal/types.ts";
+import type { ConductorConfig, RunProgressUpdate } from "../src/types.ts";
 import {
   TeamGraphError,
   computeTeamWaves,
@@ -212,6 +213,288 @@ test("runTeam enforces per-task timeout and turn budgets", async () => {
     assert.equal(overTurns.state.status, "failed");
     assert.match(overTurns.state.tasks[0].error ?? "", /turn budget exceeded/);
     assert.match(readFileSync(overTurns.eventsPath, "utf8"), /task_budget_exceeded/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("runTeam pauses before waves and resumes cooperatively", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = true;
+      cfg.team.worktreeRoot = repo.worktreeRoot;
+    });
+    const controller = new GoalController();
+    controller.pause();
+    let workerCalls = 0;
+    const runPromise = runTeam({
+      config,
+      tasks: [task("T1")],
+      repoRoot: repo.repo,
+      runId: "waves-pause",
+      controller,
+      worker: async (request) => {
+        workerCalls += 1;
+        writeFileSync(path.join(request.cwd, "paused.txt"), "resumed\n", "utf8");
+        return { status: "done", summary: "ran after resume", turns: 1 };
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(workerCalls, 0);
+    assert.equal(controller.isPaused(), true);
+    controller.resume();
+    const result = await runPromise;
+    assert.equal(result.state.status, "complete");
+    assert.equal(workerCalls, 1);
+    assert.equal(repo.read("paused.txt"), "resumed\n");
+    const events = readFileSync(result.eventsPath, "utf8");
+    assert.match(events, /team_paused/);
+    assert.match(events, /team_resumed/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("runTeam cancellation during a wave skips merging and cleans worktrees", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = true;
+      cfg.team.worktreeRoot = repo.worktreeRoot;
+    });
+    const controller = new GoalController();
+    const result = await runTeam({
+      config,
+      tasks: [task("T1")],
+      repoRoot: repo.repo,
+      runId: "waves-cancel-mid",
+      controller,
+      worker: async (request) => {
+        writeFileSync(path.join(request.cwd, "T1.txt"), "should not merge\n", "utf8");
+        controller.cancel("stop mid wave");
+        return { status: "done", summary: "finished just as cancelled", turns: 1 };
+      },
+    });
+    assert.equal(result.state.status, "cancelled");
+    assert.equal(result.state.error, "stop mid wave");
+    assert.equal(result.state.tasks[0].status, "blocked");
+    assert.equal(repo.exists("T1.txt"), false);
+    assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
+    assert.equal(repo.git(["branch", "--list", "conductor/*"]).stdout, "");
+    assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
+    assert.match(readFileSync(result.eventsPath, "utf8"), /team_cancelled/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("runTeam cleans up worktrees when a gate throws unexpectedly", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = true;
+      cfg.team.worktreeRoot = repo.worktreeRoot;
+    });
+    const result = await runTeam({
+      config,
+      tasks: [task("T1")],
+      repoRoot: repo.repo,
+      runId: "waves-gate-throw",
+      approvalGate: async (request) => {
+        if (request.kind === "before_execution") return { approved: true, approver: "test" };
+        throw new Error("before_merge exploded");
+      },
+      worker: async (request) => {
+        writeFileSync(path.join(request.cwd, "gate.txt"), "work\n", "utf8");
+        return { status: "done", summary: "worker done", turns: 1 };
+      },
+    });
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /before_merge exploded/);
+    assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
+    assert.equal(repo.git(["branch", "--list", "conductor/*"]).stdout, "");
+    assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
+    assert.match(readFileSync(result.eventsPath, "utf8"), /team_failed/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("runTeam rejects an invalid base ref in shared-repository mode", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = false;
+    });
+    const result = await runTeam({
+      config,
+      tasks: [task("T1")],
+      repoRoot: repo.repo,
+      runId: "waves-bad-base",
+      baseRef: "does-not-exist",
+      worker: async () => ({ status: "done", summary: "should not run" }),
+    });
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /cannot resolve base ref/);
+    assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("concurrent worktrees=false runs serialize writes to the shared repository", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = false;
+      cfg.team.maxConcurrency = 4;
+    });
+    let active = 0;
+    let maxActive = 0;
+    const makeWorker = (label: string): TeamWorkerRunner => async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      writeFileSync(path.join(repo.repo, `${label}.txt`), `${label}\n`, "utf8");
+      active -= 1;
+      return { status: "done", summary: label, turns: 1 };
+    };
+    const [first, second] = await Promise.all([
+      runTeam({
+        config,
+        tasks: [task("T1")],
+        repoRoot: repo.repo,
+        runId: "shared-run-a",
+        worker: makeWorker("a"),
+      }),
+      runTeam({
+        config,
+        tasks: [task("T1")],
+        repoRoot: repo.repo,
+        runId: "shared-run-b",
+        worker: makeWorker("b"),
+      }),
+    ]);
+    assert.equal(first.state.status, "complete");
+    assert.equal(second.state.status, "complete");
+    assert.equal(maxActive, 1, "shared-repo writers must not overlap across runs");
+    assert.equal(repo.exists("a.txt"), true);
+    assert.equal(repo.exists("b.txt"), true);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("team progress updates are bounded, omit sensitive content, and survive callback errors", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = true;
+      cfg.team.worktreeRoot = repo.worktreeRoot;
+    });
+    const updates: RunProgressUpdate[] = [];
+    const result = await runTeam({
+      config,
+      tasks: [task("T1", [], { title: "TOP SECRET title", scope: "password=hunter2" })],
+      repoRoot: repo.repo,
+      runId: "waves-progress",
+      worker: async (request) => {
+        writeFileSync(path.join(request.cwd, "T1.txt"), "ok\n", "utf8");
+        return { status: "done", summary: "token=supersecret", turns: 1 };
+      },
+      onProgress: (update) => updates.push(update),
+    });
+    assert.equal(result.state.status, "complete");
+    const types = updates.map((item) => item.type);
+    for (const expected of [
+      "team_started",
+      "wave_started",
+      "task_started",
+      "task_completed",
+      "wave_merge_started",
+      "wave_completed",
+      "team_completed",
+    ]) {
+      assert.ok(types.includes(expected), `expected progress event ${expected}`);
+    }
+    assert.ok(updates.length < 50, `expected bounded update count, got ${updates.length}`);
+    for (const update of updates) {
+      assert.equal(update.mode, "team");
+      assert.equal(update.runId, "waves-progress");
+      assert.ok(update.message.length <= 200, `expected bounded message, got ${update.message.length}`);
+      assert.ok((update.completedTasks ?? 0) <= (update.totalTasks ?? 0));
+      assert.ok((update.completedWaves ?? 0) <= (update.totalWaves ?? 0));
+    }
+    const serialized = JSON.stringify(updates);
+    assert.doesNotMatch(serialized, /TOP SECRET|hunter2|supersecret/);
+    assert.equal(updates.at(-1)?.status, "complete");
+    assert.equal(updates.at(-1)?.completedTasks, 1);
+    assert.equal(updates.at(-1)?.completedWaves, 1);
+
+    const throwing = await runTeam({
+      config,
+      tasks: [task("T2")],
+      repoRoot: repo.repo,
+      runId: "waves-progress-throw",
+      worktrees: false,
+      worker: async () => ({ status: "done", summary: "done", turns: 1 }),
+      onProgress: () => {
+        throw new Error("ui disconnected");
+      },
+    });
+    assert.equal(throwing.state.status, "complete");
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("signal cancellation during an in-flight team worker returns promptly and cleans worktrees", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith((cfg) => {
+      cfg.team.worktrees = true;
+      cfg.team.worktreeRoot = repo.worktreeRoot;
+    });
+    const abort = new AbortController();
+    const updates: RunProgressUpdate[] = [];
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    let observedSignal: AbortSignal | undefined;
+    const runPromise = runTeam({
+      config,
+      tasks: [task("T1")],
+      repoRoot: repo.repo,
+      runId: "waves-signal-cancel",
+      taskTimeoutMs: 500,
+      signal: abort.signal,
+      onProgress: (update) => updates.push(update),
+      worker: async (request) => {
+        observedSignal = request.signal;
+        writeFileSync(path.join(request.cwd, "partial.txt"), "partial\n", "utf8");
+        startedResolve();
+        return await new Promise<never>(() => {});
+      },
+    });
+    await started;
+    const abortStartedAt = Date.now();
+    abort.abort(new Error("paseo cancelled team"));
+    const result = await runPromise;
+    assert.equal(observedSignal, abort.signal, "worker request should receive the tool signal");
+    assert.equal(result.state.status, "cancelled");
+    assert.match(result.state.error ?? "", /paseo cancelled team/);
+    assert.equal(result.state.tasks[0].status, "blocked");
+    assert.ok(Date.now() - abortStartedAt < 400, "abort must not wait for the task timeout");
+    assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
+    assert.equal(repo.git(["branch", "--list", "conductor/*"]).stdout, "");
+    assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
+    assert.equal(repo.exists("partial.txt"), false);
+    assert.match(readFileSync(result.eventsPath, "utf8"), /team_cancelled/);
+    assert.ok(updates.some((item) => item.type === "team_cancelled"));
+    const persisted = JSON.parse(readFileSync(result.statePath, "utf8"));
+    assert.equal(persisted.status, "cancelled");
   } finally {
     repo.cleanup();
   }

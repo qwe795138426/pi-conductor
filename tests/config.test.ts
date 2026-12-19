@@ -9,7 +9,9 @@ import {
   DEFAULT_CONFIG,
   defaultConfig,
   loadConfig,
+  resolveProjectConfigPath,
   resolveRoleConfig,
+  resolveUserConfigPath,
   validateConfigObject,
 } from "../src/config.ts";
 import { makeTempDir } from "./helpers/fakes.ts";
@@ -23,7 +25,7 @@ test("built-in defaults match documented safe defaults", () => {
     const loaded = loadConfig({ cwd: temp.dir, homeDir: temp.dir, env: {} });
     const config = loaded.config;
     assert.equal(loaded.sources.user, "not found");
-    assert.equal(loaded.sources.project, "not found");
+    assert.equal(loaded.sources.project, "skipped (untrusted project)");
     assert.equal(config.tiers.fast.thinking, "max");
     assert.equal(config.tiers.standard.thinking, "max");
     assert.equal(config.tiers.strong.thinking, "medium");
@@ -67,7 +69,7 @@ test("config precedence is project > user > defaults with deep merge", () => {
       }),
     );
 
-    const loaded = loadConfig({ cwd, homeDir: path.join(temp.dir, "home"), env: {} });
+    const loaded = loadConfig({ cwd, homeDir: path.join(temp.dir, "home"), env: {}, projectTrusted: true });
     assert.equal(loaded.sources.user, path.join(agentDir, "pi-conductor.json"));
     assert.equal(loaded.sources.project, path.join(cwd, ".pi", "pi-conductor.json"));
     assert.equal(loaded.config.budgets.maxIterations, 7);
@@ -165,6 +167,94 @@ test("example config validates through the loader", () => {
     assert.equal(loaded.config.tiers.strong.requireReasoning, true);
   } finally {
     temp.cleanup();
+  }
+});
+
+test("project config is fail-closed unless explicitly trusted and user config still loads", () => {
+  const temp = makeTempDir();
+  try {
+    const agentDir = path.join(temp.dir, "home", ".pi", "agent");
+    const cwd = path.join(temp.dir, "project");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    writeFileSync(path.join(agentDir, "pi-conductor.json"), JSON.stringify({ budgets: { maxIterations: 5 } }));
+    writeFileSync(path.join(cwd, ".pi", "pi-conductor.json"), JSON.stringify({ budgets: { maxIterations: 99 } }));
+
+    const untrusted = loadConfig({ cwd, homeDir: path.join(temp.dir, "home"), env: {} });
+    assert.equal(untrusted.config.budgets.maxIterations, 5);
+    assert.match(untrusted.sources.project ?? "", /untrusted/);
+
+    const trusted = loadConfig({
+      cwd,
+      homeDir: path.join(temp.dir, "home"),
+      env: {},
+      projectTrusted: true,
+    });
+    assert.equal(trusted.config.budgets.maxIterations, 99);
+    assert.equal(trusted.sources.project, path.join(cwd, ".pi", "pi-conductor.json"));
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("config paths honor Paseo cwd, agent dir, spaces, and Chinese characters", () => {
+  const temp = makeTempDir();
+  try {
+    const paseoCwd = path.join(temp.dir, "工作 空间", "项目 repo");
+    const agentDir = path.join(temp.dir, "代理 目录", "agent");
+    mkdirSync(path.join(paseoCwd, ".pi"), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(path.join(paseoCwd, ".pi", "pi-conductor.json"), JSON.stringify({ budgets: { maxIterations: 8 } }));
+    writeFileSync(path.join(agentDir, "pi-conductor.json"), JSON.stringify({ budgets: { maxIterations: 6 } }));
+
+    const env = { PASEO_AGENT_CWD: paseoCwd, PI_CODING_AGENT_DIR: agentDir };
+    assert.equal(resolveProjectConfigPath({ env }), path.join(paseoCwd, ".pi", "pi-conductor.json"));
+    assert.equal(resolveUserConfigPath({ env }), path.join(agentDir, "pi-conductor.json"));
+
+    const loaded = loadConfig({ env, projectTrusted: true });
+    assert.equal(loaded.config.budgets.maxIterations, 8);
+    assert.equal(loaded.sources.project, path.join(paseoCwd, ".pi", "pi-conductor.json"));
+    assert.equal(loaded.sources.user, path.join(agentDir, "pi-conductor.json"));
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("config path validation rejects NUL characters and BOM JSON is accepted", () => {
+  assert.throws(
+    () => validateConfigObject({ team: { worktreeRoot: "bad\0path" } }, { source: "test" }),
+    (error: unknown) => error instanceof ConfigValidationError && /worktreeRoot/.test(error.message),
+  );
+  assert.throws(
+    () => validateConfigObject({ artifacts: { root: "bad\0root" } }, { source: "test" }),
+    (error: unknown) => error instanceof ConfigValidationError && /artifacts\.root/.test(error.message),
+  );
+  assert.throws(
+    () => validateConfigObject({ routing: { routingLogPath: "bad\0log" } }, { source: "test" }),
+    (error: unknown) => error instanceof ConfigValidationError && /routingLogPath/.test(error.message),
+  );
+  const temp = makeTempDir();
+  try {
+    const userPath = path.join(temp.dir, "bom.json");
+    writeFileSync(userPath, `\uFEFF${JSON.stringify({ budgets: { maxIterations: 4 } })}`);
+    const loaded = loadConfig({ cwd: temp.dir, homeDir: temp.dir, env: {}, userConfigPath: userPath });
+    assert.equal(loaded.config.budgets.maxIterations, 4);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("unknown nested config keys are rejected with paths", () => {
+  for (const [value, pattern] of [
+    [{ tiers: { fast: { bogus: true } } }, /tiers\.fast.*bogus/],
+    [{ roles: { worker: { bogus: [] } } }, /roles\.worker.*bogus/],
+    [{ team: { bogus: true } }, /team.*bogus/],
+    [{ artifacts: { bogus: true } }, /artifacts.*bogus/],
+  ] as const) {
+    assert.throws(
+      () => validateConfigObject(value, { source: "test" }),
+      (error: unknown) => error instanceof ConfigValidationError && pattern.test(error.message),
+    );
   }
 });
 

@@ -84,6 +84,8 @@ export interface FakeSdkCalls {
   modelRegistryCreate: Array<{ authStorage: unknown; modelsPath?: string }>;
   sessionManagerInMemory: Array<{ kind: string; cwd?: string }>;
   sessionManagerCreate: Array<{ kind: string; cwd?: string; dir?: string }>;
+  settingsManagerInMemory: Array<{ overrides?: Record<string, unknown>; options?: Record<string, unknown> }>;
+  settingsManagerCreate: Array<{ cwd?: string; agentDir?: string; options?: Record<string, unknown> }>;
   resourceLoaders: Array<{ options: Record<string, unknown>; reloaded?: boolean }>;
   bindExtensions: Array<unknown>;
   mcpExtensionCalls: number;
@@ -105,6 +107,8 @@ export function createFakeSdk(options: { agentDir?: string; legacy?: boolean; no
     modelRegistryCreate: [],
     sessionManagerInMemory: [],
     sessionManagerCreate: [],
+    settingsManagerInMemory: [],
+    settingsManagerCreate: [],
     resourceLoaders: [],
     bindExtensions: [],
     mcpExtensionCalls: 0,
@@ -195,8 +199,14 @@ export function createFakeSdk(options: { agentDir?: string; legacy?: boolean; no
       },
     },
     SettingsManager: {
-      inMemory: (overrides?: Record<string, unknown>) => ({ kind: "memory-settings", overrides }),
-      create: (cwd?: string, dir?: string) => ({ kind: "file-settings", cwd, agentDir: dir }),
+      inMemory: (overrides?: Record<string, unknown>, options?: Record<string, unknown>) => {
+        calls.settingsManagerInMemory.push({ overrides, options });
+        return { kind: "memory-settings", overrides, options };
+      },
+      create: (cwd?: string, dir?: string, options?: Record<string, unknown>) => {
+        calls.settingsManagerCreate.push({ cwd, agentDir: dir, options });
+        return { kind: "file-settings", cwd, agentDir: dir, options };
+      },
     },
     DefaultResourceLoader: FakeResourceLoader as unknown as new (options: Record<string, unknown>) => ResourceLoaderLike,
     createExtensionRuntime: () => ({ kind: "fake-extension-runtime" }),

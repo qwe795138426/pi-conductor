@@ -69,6 +69,10 @@ test("SteeringMailbox targets tasks/waves/broadcast and records delivery events"
   assert.throws(() => mailbox.send("   "), SteeringError);
   assert.throws(() => mailbox.send("bad wave", { waveIndex: -1 }), SteeringError);
   assert.throws(() => mailbox.send("bad task", { taskId: " " }), SteeringError);
+  assert.throws(() => mailbox.send("bad wave string", "wave:0abc"), SteeringError);
+  assert.throws(() => mailbox.send("bad wave string", "wave:"), SteeringError);
+  assert.throws(() => mailbox.send("bad task type", { taskId: 123 as unknown as string }), SteeringError);
+  assert.equal(mailbox.send("trimmed target", "task: T9").taskId, "T9");
 
   const limited = new SteeringMailbox({ maxMessages: 2 });
   limited.send("one");

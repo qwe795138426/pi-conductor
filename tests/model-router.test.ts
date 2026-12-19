@@ -198,6 +198,10 @@ test("thinking defaults to max for fast and medium for strong, clamped to model 
     draft.tiers.strong.thinking = "max";
   });
   assert.equal(resolveThinkingForModel(maxModel, "strong", configured).effective, "max");
+
+  const unknownExplicit = fakeModel("p", "unknown-explicit", { thinkingLevels: ["turbo"] });
+  assert.deepEqual(getSupportedThinkingLevels(unknownExplicit), ["off"]);
+  assert.equal(resolveThinkingForModel(unknownExplicit, "fast", config).effective, "off");
 });
 
 test("router keeps sticky selection, rotates on context threshold, and escalates fast -> standard -> strong", async () => {
@@ -259,6 +263,110 @@ test("router keeps sticky selection, rotates on context threshold, and escalates
   assert.equal(decisionsCount, 6);
   assert.equal(decisions.length, 6);
   assert.equal(router.getSessionState("s1")?.modelRef, "p/strong-2");
+});
+
+test("explicit rotation reason rotates a sticky session within its tier", async () => {
+  const config = configWith((draft) => {
+    draft.tiers.fast.prefer = ["p/fast-1", "p/fast-2"];
+  });
+  const registry = new FakeRegistry([fakeModel("p", "fast-1"), fakeModel("p", "fast-2")]);
+  const router = new AdaptiveModelRouter({ config, registry });
+  const first = await router.route({
+    sessionId: "explicit-rotate",
+    role: "worker",
+    taskKind: "implementation",
+    estimatedSize: "small",
+    description: "fix typo",
+  });
+  assert.equal(first.model.ref, "p/fast-1");
+  const rotated = await router.route({ sessionId: "explicit-rotate", rotationReason: "explicit" });
+  assert.equal(rotated.sticky, false);
+  assert.equal(rotated.rotated, true);
+  assert.equal(rotated.model.ref, "p/fast-2");
+  assert.ok(rotated.signals.includes("explicit_rotation"));
+  assert.ok(rotated.reasons.includes("rotated_on_explicit_request"));
+});
+
+test("sticky sessions leave a model that is no longer available even if find() still returns it", async () => {
+  const config = configWith((draft) => {
+    draft.tiers.fast.prefer = ["p/fast-1", "p/fast-2"];
+  });
+  const models = [fakeModel("p", "fast-1"), fakeModel("p", "fast-2")];
+  let available = ["p/fast-1", "p/fast-2"];
+  const registry = {
+    getAll: () => models,
+    getAvailable: () => models.filter((model) => available.includes(`${model.provider}/${model.id}`)),
+    find: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id),
+  };
+  const router = new AdaptiveModelRouter({ config, registry });
+  const first = await router.route({
+    sessionId: "unavailable-sticky",
+    role: "worker",
+    taskKind: "implementation",
+    estimatedSize: "small",
+    description: "fix typo",
+  });
+  assert.equal(first.model.ref, "p/fast-1");
+  available = ["p/fast-2"];
+  const fallback = await router.route({ sessionId: "unavailable-sticky" });
+  assert.equal(fallback.sticky, false);
+  assert.equal(fallback.rotated, true);
+  assert.equal(fallback.model.ref, "p/fast-2");
+  assert.ok(fallback.reasons.includes("sticky_model_unavailable"));
+});
+
+test("virtual retry falls back to rotating in the current tier when no higher tier is eligible", async () => {
+  const config = configWith((draft) => {
+    draft.tiers.fast.prefer = ["p/fast-1", "p/fast-2"];
+    draft.tiers.standard.minContextWindow = 500000;
+  });
+  const registry = new FakeRegistry([fakeModel("p", "fast-1"), fakeModel("p", "fast-2")]);
+  const router = new AdaptiveModelRouter({ config, registry });
+  const auto = createVirtualModelDefinitions(config, router).find((definition) => definition.id === "auto")!;
+  const ctx = { modelRegistry: registry };
+  const first = await auto.route(
+    { reason: "user", messages: [{ role: "user", content: "fix a typo in readme" }] },
+    ctx,
+  );
+  assert.equal(first.model.id, "fast-1");
+  const retried = await auto.route(
+    {
+      reason: "retry",
+      failed: { model: { provider: "p", id: "fast-1" }, message: { errorMessage: "boom", stopReason: "error" } },
+      state: first.state,
+      messages: [{ role: "user", content: "fix a typo in readme" }],
+    },
+    ctx,
+  );
+  assert.equal(retried.model.id, "fast-2");
+  assert.equal(retried.state?.tier, "fast");
+  assert.equal(retried.state?.escalations, first.state?.escalations);
+  assert.match(retried.state?.modelRef ?? "", /fast-2$/);
+});
+
+test("virtual continuation ignores an unavailable previous model and falls back to live registry", async () => {
+  const config = configWith((draft) => {
+    draft.tiers.fast.prefer = ["p/fast-1", "p/fast-2"];
+  });
+  const registry = new FakeRegistry([fakeModel("p", "fast-1"), fakeModel("p", "fast-2")]);
+  const router = new AdaptiveModelRouter({ config, registry });
+  const auto = createVirtualModelDefinitions(config, router).find((definition) => definition.id === "auto")!;
+  const ctx = { modelRegistry: registry };
+  const first = await auto.route(
+    { reason: "user", messages: [{ role: "user", content: "fix a typo in readme" }] },
+    ctx,
+  );
+  registry.removeRef("p/fast-1");
+  const continuation = await auto.route(
+    {
+      reason: "continuation",
+      previous: { model: { provider: "p", id: "fast-1" }, thinkingLevel: "max" },
+      state: first.state,
+      messages: [{ role: "user", content: "fix a typo in readme" }],
+    },
+    ctx,
+  );
+  assert.equal(continuation.model.id, "fast-2");
 });
 
 test("failure and reviewer rejection rotate within tier when escalation is disabled", async () => {
@@ -359,7 +467,7 @@ test("virtual model definitions expose conductor/auto and role aliases with stic
   const continuation = await auto.route(
     {
       reason: "continuation",
-      previous: { provider: "p", id: "fast-1", thinkingLevel: "max" },
+      previous: { model: { provider: "p", id: "fast-1" }, thinkingLevel: "max" },
       state: first.state,
       messages: [{ role: "user", content: "fix a typo in readme" }],
     },
@@ -371,7 +479,7 @@ test("virtual model definitions expose conductor/auto and role aliases with stic
   const retried = await auto.route(
     {
       reason: "retry",
-      failed: { provider: "p", id: "fast-1" },
+      failed: { model: { provider: "p", id: "fast-1" }, message: { errorMessage: "overloaded", stopReason: "error" } },
       state: first.state,
       messages: [{ role: "user", content: "fix a typo in readme" }],
     },

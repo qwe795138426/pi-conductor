@@ -1,0 +1,508 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+
+import { defaultConfig } from "../src/config.ts";
+import { createGoalRunId } from "../src/goal/store.ts";
+import type { GoalRunners } from "../src/goal/types.ts";
+import piConductor from "../src/index.ts";
+import { readRoutingLog, resolveRoutingLogPath } from "../src/orchestrator/observability.ts";
+import { createOrchestrator } from "../src/orchestrator/orchestrator.ts";
+import type { TeamTask } from "../src/team/types.ts";
+import type { ConductorConfig } from "../src/types.ts";
+import { FakeRegistry, fakeModel, makeTempDir } from "./helpers/fakes.ts";
+import { createTempGitRepo, git } from "./helpers/team-git.ts";
+
+function createFakePi() {
+  const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => unknown }>();
+  const tools = new Map<string, Record<string, unknown>>();
+  const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+  const virtualModels: Array<{ provider?: string; id?: string }> = [];
+  const pi = {
+    on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    registerCommand(name: string, definition: { description?: string; handler: (args: string, ctx: unknown) => unknown }) {
+      commands.set(name, definition);
+    },
+    registerTool(definition: Record<string, unknown>) {
+      tools.set(definition.name as string, definition);
+    },
+    registerVirtualModel(definition: unknown) {
+      virtualModels.push(definition as { provider?: string; id?: string });
+    },
+  };
+  return { pi, commands, tools, handlers, virtualModels };
+}
+
+type ToolExec = (...args: unknown[]) => Promise<{
+  content: Array<{ text: string }>;
+  details: Record<string, unknown>;
+  isError?: boolean;
+}>;
+
+const ENV_KEYS = [
+  "PASEO_AGENT_CWD",
+  "PASEO_AGENT_ID",
+  "PASEO_WORKSPACE_ID",
+  "PI_SESSION_FILE",
+  "PI_CODING_AGENT_DIR",
+] as const;
+
+type EnvSnapshot = Record<(typeof ENV_KEYS)[number], string | undefined>;
+
+function snapshotEnv(): EnvSnapshot {
+  return Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]])) as EnvSnapshot;
+}
+
+function restoreEnv(snapshot: EnvSnapshot): void {
+  for (const key of ENV_KEYS) {
+    const value = snapshot[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
+function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
+  const config = defaultConfig();
+  mutator(config);
+  return config;
+}
+
+test("Paseo headless extension load honors env cwd, config trust, and stable user config without UI", async () => {
+  const temp = makeTempDir();
+  const previousEnv = snapshotEnv();
+  try {
+    const paseoCwd = path.join(temp.dir, "工作 空间", "Paseo 项目");
+    const agentDir = path.join(temp.dir, "代理 目录", "agent");
+    const hostSessionFile = path.join(temp.dir, "host session.jsonl");
+    mkdirSync(path.join(paseoCwd, ".pi"), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(hostSessionFile, '{"host":"session"}\n', "utf8");
+    const userConfigPath = path.join(agentDir, "pi-conductor.json");
+    const userConfigText = JSON.stringify({
+      budgets: { maxIterations: 7 },
+      routing: { routingLogPath: "logs/routing.jsonl" },
+    });
+    writeFileSync(userConfigPath, userConfigText, "utf8");
+    const projectConfigPath = path.join(paseoCwd, ".pi", "pi-conductor.json");
+    writeFileSync(projectConfigPath, JSON.stringify({ budgets: { maxIterations: 99 } }), "utf8");
+
+    process.env.PASEO_AGENT_CWD = paseoCwd;
+    process.env.PASEO_AGENT_ID = "paseo-agent-1";
+    process.env.PASEO_WORKSPACE_ID = "paseo-workspace-1";
+    process.env.PI_SESSION_FILE = hostSessionFile;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    const orchestrator = createOrchestrator({
+      config: defaultConfig(),
+      cwd: path.join(temp.dir, "unrelated process cwd"),
+      agentDir,
+    });
+    const { pi, commands, tools, handlers, virtualModels } = createFakePi();
+    piConductor(pi as never, { orchestrator });
+    assert.ok(commands.has("conductor"));
+    for (const name of ["conductor_goal", "conductor_team", "conductor_status", "conductor_runs", "conductor_control"]) {
+      assert.ok(tools.has(name), `expected tool ${name}`);
+    }
+    const modelIds = virtualModels.map((model) => `${model.provider}/${model.id}`);
+    for (const id of ["conductor/auto", "conductor/planner", "conductor/worker", "conductor/reviewer", "conductor/arbiter"]) {
+      assert.ok(modelIds.includes(id), `expected virtual model ${id}`);
+    }
+
+    const sessionStart = handlers.get("session_start") ?? [];
+    const sessionShutdown = handlers.get("session_shutdown") ?? [];
+    assert.equal(sessionStart.length, 1);
+    assert.equal(sessionShutdown.length, 1);
+
+    // Headless RPC context: no ctx.cwd, no ctx.ui, no isProjectTrusted().
+    const headlessCtx = { mode: "rpc", hasUI: false };
+    await sessionStart[0]({}, headlessCtx);
+    assert.equal(orchestrator.cwd, path.resolve(paseoCwd), "extension should fall back to PASEO_AGENT_CWD");
+    assert.equal(orchestrator.getConfig().budgets.maxIterations, 7, "untrusted project config must be skipped");
+    assert.equal(orchestrator.getRoutingLogPath(), path.join(paseoCwd, "logs", "routing.jsonl"));
+
+    await assert.doesNotReject(() => Promise.resolve(commands.get("conductor")!.handler("status", headlessCtx)));
+    const statusTool = tools.get("conductor_status")!;
+    const statusResult = await (statusTool.execute as ToolExec)("status-1", {}, undefined, undefined, headlessCtx);
+    assert.match(statusResult.content[0].text, /pi-conductor status/);
+    assert.equal(statusResult.details.routingLogPath, path.join(paseoCwd, "logs", "routing.jsonl"));
+
+    // Trusted project config is honored without UI.
+    const trustedCtx = {
+      mode: "rpc",
+      hasUI: false,
+      cwd: paseoCwd,
+      isProjectTrusted: () => true,
+    };
+    await sessionStart[0]({}, trustedCtx);
+    assert.equal(orchestrator.getConfig().budgets.maxIterations, 99);
+
+    // Broken trusted project config falls back to stable user config.
+    writeFileSync(projectConfigPath, "{ broken json", "utf8");
+    await sessionStart[0]({}, trustedCtx);
+    assert.equal(orchestrator.getConfig().budgets.maxIterations, 7);
+    assert.equal(orchestrator.getRoutingLogPath(), path.join(paseoCwd, "logs", "routing.jsonl"));
+
+    // ctx.cwd wins over PASEO_AGENT_CWD for cwd and relative routing logs.
+    const otherCwd = path.join(temp.dir, "另一个 工作 区");
+    mkdirSync(otherCwd, { recursive: true });
+    const otherCtx = { mode: "rpc", hasUI: false, cwd: otherCwd, isProjectTrusted: () => false };
+    await sessionStart[0]({}, otherCtx);
+    assert.equal(orchestrator.cwd, path.resolve(otherCwd));
+    assert.equal(orchestrator.getRoutingLogPath(), path.join(otherCwd, "logs", "routing.jsonl"));
+
+    assert.equal(readFileSync(hostSessionFile, "utf8"), '{"host":"session"}\n');
+    assert.equal(readFileSync(userConfigPath, "utf8"), userConfigText);
+    assert.equal(process.env.PASEO_AGENT_CWD, paseoCwd);
+    assert.equal(process.env.PASEO_AGENT_ID, "paseo-agent-1");
+    assert.equal(process.env.PASEO_WORKSPACE_ID, "paseo-workspace-1");
+    assert.equal(process.env.PI_SESSION_FILE, hostSessionFile);
+    await sessionShutdown[0]({}, headlessCtx);
+  } finally {
+    restoreEnv(previousEnv);
+    temp.cleanup();
+  }
+});
+
+test("Paseo minimal goal/team flows run without UI from a linked worktree with spaces and Chinese paths", async () => {
+  const temp = makeTempDir();
+  const previousEnv = snapshotEnv();
+  const repo = createTempGitRepo();
+  try {
+    const linkedPath = path.join(repo.dir, "Paseo 工作 区", "linked worktree");
+    const agentDir = path.join(temp.dir, "代理 目录", "agent");
+    const hostSessionFile = path.join(temp.dir, "host session.jsonl");
+    mkdirSync(path.dirname(linkedPath), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(hostSessionFile, '{"host":"session"}\n', "utf8");
+    git(repo.repo, ["worktree", "add", "-q", "-b", "paseo-agent", linkedPath, repo.baseRef]);
+    const baseBranch = git(repo.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout;
+    const userConfigPath = path.join(agentDir, "pi-conductor.json");
+    const userConfigText = JSON.stringify({ budgets: { maxIterations: 5 } });
+    writeFileSync(userConfigPath, userConfigText, "utf8");
+
+    process.env.PASEO_AGENT_CWD = linkedPath;
+    process.env.PASEO_AGENT_ID = "paseo-agent-flow";
+    process.env.PASEO_WORKSPACE_ID = "paseo-workspace-flow";
+    process.env.PI_SESSION_FILE = hostSessionFile;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    const orchestrator = createOrchestrator({
+      config: defaultConfig(),
+      cwd: linkedPath,
+      agentDir,
+    });
+
+    let goalStartedResolve!: () => void;
+    const goalStarted = new Promise<void>((resolve) => {
+      goalStartedResolve = resolve;
+    });
+    let teamStartedResolve!: () => void;
+    const teamStarted = new Promise<void>((resolve) => {
+      teamStartedResolve = resolve;
+    });
+
+    const goalRunners = (): GoalRunners => ({
+      planner: async () => ({
+        tasks: [
+          {
+            id: "T1",
+            title: "实现 功能",
+            scope: "work in linked worktree",
+            acceptanceCriteria: ["feature works"],
+            dependencies: [],
+            risk: "low",
+            suggestedTier: "fast",
+            predictedFiles: [],
+            blastRadius: "small",
+            checks: [],
+          },
+        ],
+        notes: ["planned"],
+      }),
+      worker: async (request) => {
+        if (request.goal.includes("CANCEL_GOAL")) {
+          goalStartedResolve();
+          return await new Promise<never>(() => {});
+        }
+        return { status: "done", summary: "goal done", turns: 1 };
+      },
+      reviewer: async () => ({
+        status: "done",
+        data: {
+          decision: "pass",
+          summary: "verified",
+          criteria: [{ criterion: "feature works", passed: true, evidence: "checked" }],
+          requiredChanges: [],
+        },
+        turns: 1,
+      }),
+      goalReviewer: async () => ({
+        status: "done",
+        data: { decision: "complete", summary: "goal complete", remainingWork: [], replanScope: "targeted" },
+        turns: 1,
+      }),
+    });
+
+    const teamWorker = async (request: {
+      taskId: string;
+      runId: string;
+      cwd: string;
+      branch?: string;
+      worktreePath?: string;
+      signal?: AbortSignal;
+    }) => {
+      if (request.taskId === "TCANCEL") {
+        teamStartedResolve();
+        return await new Promise<never>(() => {});
+      }
+      writeFileSync(path.join(request.cwd, "team.txt"), `team ${request.runId}\n`, "utf8");
+      return { status: "done" as const, summary: "team done", turns: 1 };
+    };
+
+    // Use the real orchestrator + engines with fake runners; only model-backed runners are faked.
+    const originalRunGoal = orchestrator.runGoal.bind(orchestrator);
+    orchestrator.runGoal = (options) => originalRunGoal({ ...options, runners: goalRunners() });
+    const originalRunTeam = orchestrator.runTeam.bind(orchestrator);
+    orchestrator.runTeam = (options) =>
+      originalRunTeam({
+        ...options,
+        worktrees: options.worktrees ?? true,
+        worker: teamWorker as never,
+      });
+
+    const { pi, tools, handlers } = createFakePi();
+    piConductor(pi as never, { orchestrator });
+    const headlessCtx = {
+      cwd: linkedPath,
+      mode: "rpc",
+      hasUI: false,
+      isProjectTrusted: () => false,
+    };
+    const sessionStart = handlers.get("session_start") ?? [];
+    await sessionStart[0]({}, headlessCtx);
+    assert.equal(orchestrator.cwd, path.resolve(linkedPath));
+
+    const goalTool = tools.get("conductor_goal")!;
+    const goalUpdates: Array<{ content: Array<{ text: string }>; details: Record<string, unknown> }> = [];
+    const goalResult = await (goalTool.execute as ToolExec)(
+      "paseo-goal",
+      { goal: "minimal goal in linked worktree", runId: "paseo-goal-flow" },
+      undefined,
+      (update: unknown) => goalUpdates.push(update as { content: Array<{ text: string }>; details: Record<string, unknown> }),
+      headlessCtx,
+    );
+    assert.equal(goalResult.details.status, "complete");
+    assert.equal(goalResult.details.runId, "paseo-goal-flow");
+    const goalRunDir = String(goalResult.details.runDir);
+    assert.ok(goalRunDir.startsWith(path.join(linkedPath, "tmp", "pi-conductor")));
+    assert.equal(existsSync(String(goalResult.details.statePath)), true);
+    assert.equal(existsSync(String(goalResult.details.reportPath)), true);
+    assert.ok(goalUpdates.length > 0 && goalUpdates.length <= 4);
+    const goalState = JSON.parse(readFileSync(String(goalResult.details.statePath), "utf8"));
+    assert.equal(goalState.cwd, path.resolve(linkedPath));
+
+    const teamTool = tools.get("conductor_team")!;
+    const teamUpdates: Array<{ content: Array<{ text: string }>; details: Record<string, unknown> }> = [];
+    const teamResult = await (teamTool.execute as ToolExec)(
+      "paseo-team",
+      {
+        tasks: [
+          {
+            id: "T1",
+            title: "Team task",
+            acceptanceCriteria: ["team file exists"],
+            risk: "low",
+            suggestedTier: "fast",
+          },
+        ],
+        runId: "paseo-team-flow",
+        worktrees: true,
+      },
+      undefined,
+      (update: unknown) => teamUpdates.push(update as { content: Array<{ text: string }>; details: Record<string, unknown> }),
+      headlessCtx,
+    );
+    assert.equal(teamResult.details.status, "complete");
+    assert.equal(teamResult.details.runId, "paseo-team-flow");
+    assert.ok(String(teamResult.details.runDir).startsWith(path.join(linkedPath, "tmp", "pi-conductor")));
+    assert.equal(readFileSync(path.join(linkedPath, "team.txt"), "utf8"), "team paseo-team-flow\n");
+    assert.ok(teamUpdates.length > 0 && teamUpdates.length <= 4);
+    assert.equal(existsSync(path.join(linkedPath, "tmp", "pi-conductor", "worktrees", "paseo-team-flow")), false);
+    assert.equal(git(linkedPath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-agent");
+    assert.equal(git(repo.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, baseBranch);
+    assert.equal(git(repo.repo, ["branch", "--list", "conductor/paseo-team-flow/*"]).stdout, "");
+    assert.equal(git(linkedPath, ["status", "--porcelain", "--untracked-files=no"]).stdout, "");
+
+    // Run listing/status tools resolve artifacts from the Paseo ctx cwd.
+    const runsTool = tools.get("conductor_runs")!;
+    const runsResult = await (runsTool.execute as ToolExec)("paseo-runs", { limit: 10 }, undefined, undefined, headlessCtx);
+    const runs = runsResult.details.runs as Array<{ runId: string; runDir: string }>;
+    assert.ok(runs.some((run) => run.runId === "paseo-goal-flow"));
+    assert.ok(runs.some((run) => run.runId === "paseo-team-flow"));
+    assert.ok(runs.every((run) => run.runDir.startsWith(path.join(linkedPath, "tmp", "pi-conductor"))));
+
+    // Goal cancellation through the tool signal path with no UI.
+    const goalAbort = new AbortController();
+    const cancelUpdates: unknown[] = [];
+    const cancelPromise = (goalTool.execute as ToolExec)(
+      "paseo-goal-cancel",
+      { goal: "CANCEL_GOAL now", runId: "paseo-goal-cancel" },
+      goalAbort.signal,
+      (update: unknown) => cancelUpdates.push(update),
+      headlessCtx,
+    );
+    await goalStarted;
+    goalAbort.abort(new Error("paseo cancel goal"));
+    const cancelledGoal = await cancelPromise;
+    assert.equal(cancelledGoal.details.status, "cancelled");
+    assert.ok(cancelUpdates.length > 0);
+
+    // Team cancellation through the tool signal path with worktree cleanup.
+    const teamAbort = new AbortController();
+    const teamCancelUpdates: unknown[] = [];
+    const teamCancelPromise = (teamTool.execute as ToolExec)(
+      "paseo-team-cancel",
+      {
+        tasks: [
+          {
+            id: "TCANCEL",
+            title: "Cancel me",
+            acceptanceCriteria: ["never completes"],
+            risk: "low",
+            suggestedTier: "fast",
+          },
+        ],
+        runId: "paseo-team-cancel",
+        worktrees: true,
+      },
+      teamAbort.signal,
+      (update: unknown) => teamCancelUpdates.push(update),
+      headlessCtx,
+    );
+    await teamStarted;
+    teamAbort.abort(new Error("paseo cancel team"));
+    const cancelledTeam = await teamCancelPromise;
+    assert.equal(cancelledTeam.details.status, "cancelled");
+    assert.ok(teamCancelUpdates.length > 0);
+    assert.equal(existsSync(path.join(linkedPath, "tmp", "pi-conductor", "worktrees", "paseo-team-cancel")), false);
+    assert.equal(git(repo.repo, ["branch", "--list", "conductor/paseo-team-cancel/*"]).stdout, "");
+    assert.equal(existsSync(linkedPath), true, "Paseo linked worktree must remain intact");
+    assert.equal(git(linkedPath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-agent");
+
+    assert.equal(readFileSync(hostSessionFile, "utf8"), '{"host":"session"}\n');
+    assert.equal(readFileSync(userConfigPath, "utf8"), userConfigText);
+    assert.equal(process.env.PASEO_AGENT_CWD, linkedPath);
+    const sessionShutdown = handlers.get("session_shutdown") ?? [];
+    await sessionShutdown[0]({}, headlessCtx);
+  } finally {
+    restoreEnv(previousEnv);
+    repo.cleanup();
+    temp.cleanup();
+  }
+});
+
+test("concurrent Paseo agents isolate run ids, artifacts, routing logs, and worktree roots", async () => {
+  const temp = makeTempDir();
+  const repo = createTempGitRepo();
+  try {
+    const worktreeA = path.join(repo.dir, "Agent A 工作 区", "linked worktree");
+    const worktreeB = path.join(repo.dir, "Agent B 工作 区", "linked worktree");
+    const agentDir = path.join(temp.dir, "共享 代理", "agent");
+    mkdirSync(path.dirname(worktreeA), { recursive: true });
+    mkdirSync(path.dirname(worktreeB), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    git(repo.repo, ["worktree", "add", "-q", "-b", "paseo-a", worktreeA, repo.baseRef]);
+    git(repo.repo, ["worktree", "add", "-q", "-b", "paseo-b", worktreeB, repo.baseRef]);
+    const baseBranch = git(repo.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout;
+
+    const config = configWith((draft) => {
+      draft.team.worktrees = true;
+      draft.routing.recordDecisions = true;
+    });
+    const orchestratorA = createOrchestrator({ config, cwd: worktreeA, agentDir });
+    const orchestratorB = createOrchestrator({ config, cwd: worktreeB, agentDir });
+    assert.equal(orchestratorA.getRoutingLogPath(), orchestratorB.getRoutingLogPath());
+    const routingLogPath = resolveRoutingLogPath({ config, cwd: worktreeA, agentDir });
+    assert.equal(orchestratorA.getRoutingLogPath(), routingLogPath);
+
+    const registry = new FakeRegistry([fakeModel("fake", "fast"), fakeModel("fake", "strong")]);
+    orchestratorA.setRegistry(registry);
+    orchestratorB.setRegistry(registry);
+    await Promise.all([
+      orchestratorA.routeRole("worker", { description: "agent A routing decision" }),
+      orchestratorB.routeRole("reviewer", { description: "agent B routing decision" }),
+    ]);
+    const logEntries = readRoutingLog(routingLogPath, 20);
+    assert.ok(logEntries.length >= 2, "both concurrent agents should append to the shared routing log");
+    assert.equal(new Set(logEntries.map((entry) => String(entry.id ?? ""))).size >= 2, true);
+
+    const observed: Array<{ agent: string; runId: string; branch?: string; worktreePath?: string }> = [];
+    const tasks: TeamTask[] = [
+      {
+        id: "T1",
+        title: "Isolated task",
+        scope: "write agent-specific file",
+        acceptanceCriteria: ["file exists"],
+        dependencies: [],
+        risk: "low",
+        suggestedTier: "fast",
+        predictedFiles: [],
+        blastRadius: "small",
+        checks: [],
+      },
+    ];
+    const makeWorker = (agent: string) => async (request: {
+      runId: string;
+      cwd: string;
+      branch?: string;
+      worktreePath?: string;
+    }) => {
+      observed.push({ agent, runId: request.runId, branch: request.branch, worktreePath: request.worktreePath });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      writeFileSync(path.join(request.cwd, `${agent}.txt`), `${agent} ${request.runId}\n`, "utf8");
+      return { status: "done" as const, summary: `done ${agent}`, turns: 1 };
+    };
+    const [resultA, resultB] = await Promise.all([
+      orchestratorA.runTeam({ tasks, repoRoot: worktreeA, worker: makeWorker("agent-a") as never }),
+      orchestratorB.runTeam({ tasks, repoRoot: worktreeB, worker: makeWorker("agent-b") as never }),
+    ]);
+    assert.equal(resultA.state.status, "complete");
+    assert.equal(resultB.state.status, "complete");
+    assert.notEqual(resultA.state.runId, resultB.state.runId);
+    assert.notEqual(resultA.runDir, resultB.runDir);
+    assert.ok(resultA.runDir.startsWith(path.join(worktreeA, "tmp", "pi-conductor")));
+    assert.ok(resultB.runDir.startsWith(path.join(worktreeB, "tmp", "pi-conductor")));
+    assert.equal(existsSync(resultA.statePath), true);
+    assert.equal(existsSync(resultB.statePath), true);
+
+    const observationA = observed.find((item) => item.agent === "agent-a")!;
+    const observationB = observed.find((item) => item.agent === "agent-b")!;
+    assert.ok(observationA.branch?.includes(resultA.state.runId));
+    assert.ok(observationB.branch?.includes(resultB.state.runId));
+    assert.ok(observationA.worktreePath?.startsWith(path.join(worktreeA, "tmp", "pi-conductor", "worktrees", resultA.state.runId)));
+    assert.ok(observationB.worktreePath?.startsWith(path.join(worktreeB, "tmp", "pi-conductor", "worktrees", resultB.state.runId)));
+
+    assert.equal(readFileSync(path.join(worktreeA, "agent-a.txt"), "utf8"), `agent-a ${resultA.state.runId}\n`);
+    assert.equal(readFileSync(path.join(worktreeB, "agent-b.txt"), "utf8"), `agent-b ${resultB.state.runId}\n`);
+    assert.equal(existsSync(path.join(worktreeA, "agent-b.txt")), false);
+    assert.equal(existsSync(path.join(worktreeB, "agent-a.txt")), false);
+    assert.equal(git(worktreeA, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-a");
+    assert.equal(git(worktreeB, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-b");
+    assert.equal(git(repo.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, baseBranch);
+    assert.equal(existsSync(path.join(worktreeA, "tmp", "pi-conductor", "worktrees", resultA.state.runId)), false);
+    assert.equal(existsSync(path.join(worktreeB, "tmp", "pi-conductor", "worktrees", resultB.state.runId)), false);
+    assert.equal(git(repo.repo, ["branch", "--list", `conductor/${resultA.state.runId}/*`]).stdout, "");
+    assert.equal(git(repo.repo, ["branch", "--list", `conductor/${resultB.state.runId}/*`]).stdout, "");
+
+    const goalIds = new Set(Array.from({ length: 20 }, () => createGoalRunId()));
+    assert.equal(goalIds.size, 20);
+  } finally {
+    repo.cleanup();
+    temp.cleanup();
+  }
+});

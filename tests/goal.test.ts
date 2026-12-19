@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -10,20 +10,26 @@ import {
   GoalStore,
   InvalidGoalTransitionError,
   TaskGraphError,
+  allowedTransitionTypes,
   applyTransition,
   createGoalState,
   createSessionGoalRunners,
   createTaskState,
   eligibleTasks,
+  markBlockedDependents,
   mergeReplannedTasks,
+  normalizeGoalReviewResult,
   normalizePlannerResult,
+  normalizeReviewResult,
   normalizeTaskGraph,
+  parseTaskResultBlock,
   planGoal,
   resumeGoal,
   runGoal,
   runIndependentReview,
   runGoalReview,
   taskGraphWaves,
+  validateGoalRunId,
 } from "../src/goal/index.ts";
 import type {
   GoalReviewResult,
@@ -35,7 +41,7 @@ import type {
   ReviewResult,
   WorkerRequest,
 } from "../src/goal/index.ts";
-import type { ConductorConfig } from "../src/types.ts";
+import type { ConductorConfig, RunProgressUpdate } from "../src/types.ts";
 import { makeTempDir } from "./helpers/fakes.ts";
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
@@ -931,6 +937,528 @@ test("structured review/goal-review parsers and planner failure handling", async
     });
     assert.equal(failed.state.status, "failed");
     assert.match(failed.state.error ?? "", /non-empty task graph/);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("allowed transition types match state machine rules for review blocks, stops, and paused states", () => {
+  const config = defaultConfig();
+  let state = createGoalState({ config, goal: "transitions", cwd: "/tmp", runId: "allowed-test" });
+  state = applyTransition(state, { type: "plan_started" });
+  state = applyTransition(state, { type: "plan_completed", tasks: taskStates([task()], config) });
+  state = applyTransition(state, { type: "task_started", taskId: "T1" });
+  state = applyTransition(state, { type: "task_worker_done", taskId: "T1", summary: "done", status: "done" });
+  assert.equal(state.phase, "review");
+  assert.ok(allowedTransitionTypes(state).includes("task_blocked"));
+  assert.ok(allowedTransitionTypes(state).includes("blocked"));
+  const blocked = applyTransition(state, { type: "task_blocked", taskId: "T1", reason: "reviewer failed" });
+  assert.equal(blocked.tasks[0].status, "blocked");
+
+  const executeState = applyTransition(
+    applyTransition(createGoalState({ config, goal: "exec", cwd: "/tmp", runId: "allowed-exec" }), {
+      type: "plan_started",
+    }),
+    { type: "plan_completed", tasks: taskStates([task()], config) },
+  );
+  assert.ok(allowedTransitionTypes(executeState).includes("blocked"));
+  assert.equal(applyTransition(executeState, { type: "blocked", reason: "gate denied" }).status, "blocked");
+
+  const paused = applyTransition(createGoalState({ config, goal: "pause", cwd: "/tmp", runId: "allowed-pause" }), {
+    type: "paused",
+  });
+  assert.ok(allowedTransitionTypes(paused).includes("unmet"));
+  assert.ok(allowedTransitionTypes(paused).includes("blocked"));
+  assert.equal(applyTransition(paused, { type: "unmet", reason: "no work" }).status, "unmet");
+
+  let replan = createGoalState({ config, goal: "replan", cwd: "/tmp", runId: "allowed-replan" });
+  replan = applyTransition(replan, { type: "plan_started" });
+  replan = applyTransition(replan, { type: "plan_completed", tasks: taskStates([task()], config) });
+  replan = applyTransition(replan, { type: "task_started", taskId: "T1" });
+  replan = applyTransition(replan, { type: "task_worker_done", taskId: "T1", summary: "done", status: "done" });
+  replan = applyTransition(replan, { type: "task_review_passed", taskId: "T1", review: review("pass") });
+  replan = applyTransition(replan, { type: "all_tasks_settled" });
+  replan = applyTransition(replan, { type: "goal_review_incomplete", review: goalReview("incomplete") });
+  assert.equal(replan.phase, "replan");
+  assert.ok(allowedTransitionTypes(replan).includes("unmet"));
+  assert.equal(applyTransition(replan, { type: "unmet", reason: "limit" }).status, "unmet");
+});
+
+test("targeted replan accepts partial graphs depending on existing tasks and drops obsolete blocked tasks", async () => {
+  const config = defaultConfig();
+  const existing = taskStates(
+    [
+      task({ id: "T1", title: "First" }),
+      task({ id: "T2", title: "Blocked", acceptanceCriteria: ["blocked works"] }),
+      task({ id: "T3", title: "Pending", acceptanceCriteria: ["pending works"] }),
+    ],
+    config,
+  );
+  existing[0].status = "completed";
+  existing[1].status = "blocked";
+  existing[1].blockedReason = "failed earlier";
+  const merged = mergeReplannedTasks(
+    existing,
+    [task({ id: "T4", title: "Follow-up", dependencies: ["T1"], acceptanceCriteria: ["follow-up works"] })],
+    "targeted",
+    config,
+  );
+  assert.deepEqual(merged.map((item) => item.id).sort(), ["T1", "T3", "T4"]);
+  assert.equal(merged.find((item) => item.id === "T1")?.status, "completed");
+  assert.equal(merged.find((item) => item.id === "T4")?.dependencies[0], "T1");
+
+  assert.throws(
+    () =>
+      mergeReplannedTasks(
+        existing,
+        [task({ id: "T9", title: "Orphan", dependencies: ["T3"], acceptanceCriteria: ["x works"] })],
+        "full",
+        config,
+      ),
+    TaskGraphError,
+  );
+
+  const partialPlan = await planGoal(
+    {
+      role: "planner",
+      cwd: "/tmp",
+      runId: "r",
+      artifactDir: "/tmp/r",
+      goal: "g",
+      acceptanceCriteria: [],
+      steering: [],
+      timeoutMs: 1000,
+      prompt: "",
+      iteration: 2,
+      replanScope: "targeted",
+      feedback: ["finish follow-up"],
+      remainingWork: ["finish follow-up"],
+      previousTasks: [task({ id: "T1" })],
+    },
+    async () => ({
+      tasks: [task({ id: "T2", title: "Follow-up", dependencies: ["T1"], acceptanceCriteria: ["second works"] })],
+    }),
+  );
+  assert.deepEqual(partialPlan.tasks.map((item) => item.id), ["T2"]);
+
+  const temp = makeTempDir();
+  try {
+    const log: FakeRunnerLog = { planner: [], worker: [], reviewer: [], goalReviewer: [] };
+    let plannerCalls = 0;
+    let goalReviewCalls = 0;
+    const { runners } = fakeRunners({
+      log,
+      planner: async (request) => {
+        log.planner.push(request);
+        plannerCalls += 1;
+        if (plannerCalls === 1) return { tasks: [task({ id: "T1", title: "First" })] };
+        return {
+          tasks: [task({ id: "T2", title: "Follow-up", dependencies: ["T1"], acceptanceCriteria: ["second works"] })],
+        };
+      },
+      worker: async (request) => {
+        log.worker.push(request);
+        return { status: "done", summary: `did ${request.task.id}`, turns: 1 };
+      },
+      reviewer: async (request) => {
+        log.reviewer.push(request);
+        return { status: "done", data: review("pass") };
+      },
+      goalReviewer: async (request) => {
+        log.goalReviewer.push(request);
+        goalReviewCalls += 1;
+        if (goalReviewCalls === 1) {
+          return { status: "done", data: goalReview("incomplete", { remainingWork: ["follow-up task missing"] }) };
+        }
+        return { status: "done", data: goalReview("complete") };
+      },
+    });
+    const result = await runGoal({
+      config,
+      goal: "partial replan",
+      cwd: temp.dir,
+      runId: "run-partial-replan",
+      runners,
+    });
+    assert.equal(result.state.status, "complete");
+    assert.deepEqual(log.worker.map((item) => item.task.id), ["T1", "T2"]);
+    assert.equal(result.state.tasks.find((item) => item.id === "T1")?.status, "completed");
+    assert.equal(result.state.tasks.find((item) => item.id === "T2")?.status, "completed");
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("goal review cannot mark a goal complete while tasks remain blocked or failed", async () => {
+  assert.equal(
+    normalizeGoalReviewResult({
+      decision: "complete",
+      summary: "done",
+      remainingWork: ["still missing"],
+      replanScope: "targeted",
+    }).decision,
+    "incomplete",
+  );
+
+  const temp = makeTempDir();
+  try {
+    const config = configWith((draft) => {
+      draft.budgets.maxAttemptsPerTask = 1;
+    });
+    const log: FakeRunnerLog = { planner: [], worker: [], reviewer: [], goalReviewer: [] };
+    const { runners } = fakeRunners({
+      log,
+      planner: async (request) => {
+        log.planner.push(request);
+        return { tasks: [task({ id: "T1" })] };
+      },
+      worker: async (request) => {
+        log.worker.push(request);
+        return { status: "failed", summary: "cannot do it", error: "boom", turns: 1 };
+      },
+      goalReviewer: async (request) => {
+        log.goalReviewer.push(request);
+        return { status: "done", data: goalReview("complete", { summary: "looks done to me" }) };
+      },
+    });
+    const result = await runGoal({
+      config,
+      goal: "blocked cannot complete",
+      cwd: temp.dir,
+      runId: "run-guard-complete",
+      runners,
+    });
+    assert.equal(result.state.status, "blocked");
+    assert.equal(result.state.tasks[0].status, "blocked");
+    assert.match(result.state.completion?.reason ?? "", /not all completed/);
+    assert.equal(result.state.goalReview?.decision, "blocked");
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("reviewer pass without passed criteria evidence is downgraded to reject", async () => {
+  const taskDef = task();
+  const failedCriteria = normalizeReviewResult(
+    {
+      decision: "pass",
+      summary: "claims success",
+      criteria: [{ criterion: "feature works", passed: false, evidence: "not checked" }],
+      requiredChanges: [],
+    },
+    taskDef,
+  );
+  assert.equal(failedCriteria.decision, "reject");
+  assert.ok(failedCriteria.requiredChanges.some((item) => /failed criterion/.test(item)));
+
+  const missingCriteria = normalizeReviewResult(
+    {
+      decision: "pass",
+      summary: "claims success",
+      criteria: [],
+      requiredChanges: [],
+    },
+    taskDef,
+  );
+  assert.equal(missingCriteria.decision, "reject");
+  assert.ok(missingCriteria.requiredChanges.length > 0);
+
+  const parsed = await runIndependentReview(
+    {
+      role: "reviewer",
+      cwd: "/tmp",
+      runId: "r",
+      artifactDir: "/tmp/r",
+      goal: "g",
+      acceptanceCriteria: [],
+      steering: [],
+      timeoutMs: 1000,
+      prompt: "",
+      task: taskDef,
+      freshContext: true,
+      readOnly: true,
+      workerArtifactPaths: [],
+      allowedChecks: [],
+    },
+    async () => ({
+      status: "done",
+      text: '{"decision":"pass","summary":"ok","criteria":[{"criterion":"feature works","passed":false}]}',
+    }),
+  );
+  assert.equal(parsed.decision, "reject");
+});
+
+test("resumeGoal recovers interrupted tasks, retries incomplete failures, and skips completed tasks", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = configWith((draft) => {
+      draft.budgets.maxAttemptsPerTask = 2;
+    });
+    const runId = "run-resume-recovery";
+    let state = createGoalState({ config, goal: "resume recovery", cwd: temp.dir, runId });
+    state = applyTransition(state, { type: "plan_started" });
+    const tasks = taskStates(
+      [
+        task({ id: "T1", title: "Done" }),
+        task({ id: "T2", title: "Failed", dependencies: ["T1"], acceptanceCriteria: ["second works"] }),
+        task({ id: "T3", title: "Interrupted", dependencies: ["T1"], acceptanceCriteria: ["third works"] }),
+      ],
+      config,
+    );
+    state = applyTransition(state, { type: "plan_completed", tasks });
+    state.tasks[0].status = "completed";
+    state.tasks[1].status = "failed";
+    state.tasks[1].failureCount = 1;
+    state.tasks[1].workerAttempts = 1;
+    state.tasks[1].error = "transient";
+    state.tasks[2].status = "executing";
+    state.tasks[2].workerAttempts = 1;
+    state.phase = "escalate";
+    const store = new GoalStore({ cwd: temp.dir, runId, config });
+    store.saveAll(state);
+
+    const log: FakeRunnerLog = { planner: [], worker: [], reviewer: [], goalReviewer: [] };
+    const { runners } = fakeRunners({
+      log,
+      worker: async (request) => {
+        log.worker.push(request);
+        return { status: "done", summary: `recovered ${request.task.id}`, turns: 1 };
+      },
+      reviewer: async (request) => {
+        log.reviewer.push(request);
+        return { status: "done", data: review("pass") };
+      },
+      goalReviewer: async (request) => {
+        log.goalReviewer.push(request);
+        return { status: "done", data: goalReview("complete") };
+      },
+    });
+    const resumed = await resumeGoal({
+      config,
+      goal: "resume recovery",
+      cwd: temp.dir,
+      runId,
+      runDir: store.paths.runDir,
+      runners,
+      controller: new GoalController(),
+    });
+    assert.equal(resumed.state.status, "complete");
+    assert.equal(log.planner.length, 0);
+    assert.deepEqual(log.worker.map((req) => req.task.id), ["T2", "T3"]);
+    assert.equal(log.worker.some((req) => req.task.id === "T1"), false);
+    assert.equal(resumed.state.tasks.find((item) => item.id === "T1")?.status, "completed");
+    assert.equal(resumed.state.tasks.find((item) => item.id === "T2")?.status, "completed");
+    assert.equal(resumed.state.tasks.find((item) => item.id === "T3")?.status, "completed");
+    const events = readFileSync(resumed.eventsPath, "utf8");
+    assert.match(events, /task_recovered/);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("goal store rejects unsafe run ids, contains artifacts, and cleans temporary checkpoints", () => {
+  const config = defaultConfig();
+  assert.throws(() => validateGoalRunId("../escape"), GoalStateError);
+  assert.throws(() => validateGoalRunId("a/b"), GoalStateError);
+  assert.throws(() => validateGoalRunId(".."), GoalStateError);
+  assert.throws(() => validateGoalRunId("bad\0id"), GoalStateError);
+  assert.throws(
+    () => createGoalState({ config, goal: "unsafe", cwd: "/tmp", runId: "../escape" }),
+    GoalStateError,
+  );
+  assert.throws(() => new GoalStore({ cwd: "/tmp", runId: "a/b", config }), GoalStateError);
+  assert.equal(validateGoalRunId("goal 任务-1"), "goal 任务-1");
+
+  const temp = makeTempDir();
+  try {
+    const runId = "run-safe";
+    const store = new GoalStore({ cwd: temp.dir, runId, config });
+    const state = createGoalState({ config, goal: "safe", cwd: temp.dir, runId });
+    store.saveAll(state);
+    const artifact = store.writeTaskArtifact("..", "../escape.json", { ok: true });
+    const relative = path.relative(store.paths.tasksDir, artifact);
+    assert.equal(relative.startsWith(".."), false);
+    assert.equal(path.isAbsolute(relative), false);
+    assert.equal(existsSync(artifact), true);
+    const normal = store.writeTaskArtifact("T1", "review-1.json", { ok: true });
+    assert.equal(normal, path.join(store.paths.tasksDir, "T1", "review-1.json"));
+
+    const leftovers = readdirSync(store.paths.runDir).filter((name) => name.includes(".tmp-"));
+    assert.deepEqual(leftovers, []);
+
+    const inconsistent = JSON.parse(JSON.stringify(state)) as typeof state;
+    inconsistent.phase = "paused";
+    assert.throws(() => store.saveState(inconsistent), GoalStateError);
+
+    const failingStore = new GoalStore({ cwd: temp.dir, runId: "run-atomic-fail", config });
+    mkdirSync(failingStore.paths.statePath, { recursive: true });
+    const failingState = createGoalState({ config, goal: "atomic fail", cwd: temp.dir, runId: "run-atomic-fail" });
+    assert.throws(() => failingStore.saveState(failingState));
+    const afterFailure = readdirSync(failingStore.paths.runDir).filter((name) => name.includes(".tmp-"));
+    assert.deepEqual(afterFailure, []);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("TASK_RESULT parsing tolerates case, markdown formatting, CRLF, and multiple blocks", async () => {
+  assert.equal(parseTaskResultBlock(""), undefined);
+  assert.equal(parseTaskResultBlock("TASK_RESULT:\nsummary: no status"), undefined);
+  assert.deepEqual(
+    parseTaskResultBlock(
+      "TASK_RESULT:\nstatus: failed\nsummary: first\r\n\r\n## **task_result**:\r\n- **status:** done\r\n- **summary:** fixed the bug**\r\n",
+    ),
+    { status: "done", summary: "fixed the bug" },
+  );
+  assert.deepEqual(
+    parseTaskResultBlock("task result\n`status` : `blocked`\n`summary` : waiting on input"),
+    { status: "blocked", summary: "waiting on input" },
+  );
+});
+
+test("blocked dependency cascades and signal cancellation reasons are explicit", async () => {
+  const config = defaultConfig();
+  const tasks = taskStates(
+    [
+      task({ id: "T1" }),
+      task({ id: "T2", dependencies: ["T1"], acceptanceCriteria: ["second works"] }),
+      task({ id: "T3", dependencies: ["T2"], acceptanceCriteria: ["third works"] }),
+    ],
+    config,
+  );
+  tasks[0].status = "blocked";
+  tasks[0].blockedReason = "worker failed";
+  const blocked = markBlockedDependents(tasks);
+  assert.deepEqual(blocked.map((item) => item.id), ["T2", "T3"]);
+  assert.deepEqual(eligibleTasks(tasks), []);
+
+  const temp = makeTempDir();
+  try {
+    const abort = new AbortController();
+    abort.abort(new Error("paseo cancelled goal"));
+    const log: FakeRunnerLog = { planner: [], worker: [], reviewer: [], goalReviewer: [] };
+    const { runners } = fakeRunners({ log });
+    const result = await runGoal({
+      config,
+      goal: "cancel by signal",
+      cwd: temp.dir,
+      runId: "run-signal-cancel",
+      runners,
+      signal: abort.signal,
+    });
+    assert.equal(result.state.status, "cancelled");
+    assert.equal(result.state.completion?.reason, "paseo cancelled goal");
+    assert.equal(log.planner.length, 0);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("goal progress updates are bounded, omit sensitive content, and survive callback errors", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = defaultConfig();
+    const updates: RunProgressUpdate[] = [];
+    const { runners } = fakeRunners({
+      worker: async () => ({ status: "done", summary: "worker secret password=hunter2", turns: 1 }),
+    });
+    const result = await runGoal({
+      config,
+      goal: "TOP SECRET goal token=goalsecret",
+      cwd: temp.dir,
+      runId: "run-progress",
+      runners,
+      onProgress: (update) => updates.push(update),
+    });
+    assert.equal(result.state.status, "complete");
+    const types = updates.map((item) => item.type);
+    for (const expected of [
+      "plan_started",
+      "plan_completed",
+      "task_started",
+      "task_worker_done",
+      "task_review_passed",
+      "goal_complete",
+    ]) {
+      assert.ok(types.includes(expected), `expected progress event ${expected}`);
+    }
+    assert.ok(updates.length < 50, `expected bounded update count, got ${updates.length}`);
+    for (const update of updates) {
+      assert.equal(update.mode, "goal");
+      assert.equal(update.runId, "run-progress");
+      assert.ok(update.message.length <= 200, `expected bounded message, got ${update.message.length}`);
+      assert.ok((update.completedTasks ?? 0) <= (update.totalTasks ?? 0));
+    }
+    const serialized = JSON.stringify(updates);
+    assert.doesNotMatch(serialized, /TOP SECRET|goalsecret|hunter2/);
+    assert.equal(updates.at(-1)?.status, "complete");
+    assert.equal(updates.at(-1)?.completedTasks, 1);
+    assert.equal(updates.at(-1)?.totalTasks, 1);
+
+    const throwing = await runGoal({
+      config,
+      goal: "callback throws",
+      cwd: temp.dir,
+      runId: "run-progress-throw",
+      runners: fakeRunners().runners,
+      onProgress: () => {
+        throw new Error("ui disconnected");
+      },
+    });
+    assert.equal(throwing.state.status, "complete");
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("signal cancellation during an in-flight goal worker returns promptly and persists cancelled state", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = defaultConfig();
+    const abort = new AbortController();
+    const updates: RunProgressUpdate[] = [];
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    let reviewerCalls = 0;
+    let observedSignal: AbortSignal | undefined;
+    const runPromise = runGoal({
+      config,
+      goal: "slow goal that must cancel",
+      cwd: temp.dir,
+      runId: "run-signal-mid",
+      taskTimeoutMs: 500,
+      signal: abort.signal,
+      onProgress: (update) => updates.push(update),
+      runners: {
+        planner: async () => ({ tasks: [task()], notes: ["planned"] }),
+        worker: async (request) => {
+          observedSignal = request.signal;
+          startedResolve();
+          return await new Promise(() => {});
+        },
+        reviewer: async (request) => {
+          reviewerCalls += 1;
+          return { status: "done", data: review("pass") };
+        },
+        goalReviewer: async () => ({ status: "done", data: goalReview("complete") }),
+      },
+    });
+    await started;
+    const abortStartedAt = Date.now();
+    abort.abort(new Error("paseo cancelled mid-goal"));
+    const result = await runPromise;
+    assert.equal(observedSignal, abort.signal, "worker request should receive the tool signal");
+    assert.equal(result.state.status, "cancelled");
+    assert.match(result.state.completion?.reason ?? "", /paseo cancelled mid-goal/);
+    assert.equal(reviewerCalls, 0);
+    assert.equal(result.state.tasks[0].status, "pending", "aborted task must not stay stuck executing");
+    assert.ok(Date.now() - abortStartedAt < 400, "abort must not wait for the task timeout");
+    assert.ok(updates.some((item) => item.type === "goal_cancelled"));
+    const persisted = JSON.parse(readFileSync(result.statePath, "utf8"));
+    assert.equal(persisted.status, "cancelled");
+    assert.equal(persisted.tasks[0].status, "pending");
   } finally {
     temp.cleanup();
   }

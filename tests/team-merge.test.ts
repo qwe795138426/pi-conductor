@@ -135,6 +135,7 @@ test("overlapping generated files are regenerated instead of semantically merged
     assert.deepEqual(report.results.map((result) => result.method), ["fast-forward", "regenerated"]);
     assert.equal(regenerateCalls.length, 1);
     assert.deepEqual(regenerateCalls[0].files, ["gen/out.txt"]);
+    assert.ok(regenerateCalls[0].tasks.some((task) => task.taskId === "T2" && task.branch === b.branch));
     assert.equal(repo.read("gen/out.txt"), "regenerated A+B\n");
     assert.equal(repo.read("a.txt"), "A\n");
     assert.equal(repo.read("b.txt"), "B\n");
@@ -267,6 +268,101 @@ test("missing arbiter and mergeStrategy=ff escalate instead of corrupting the re
     assert.equal(repo.git(["status", "--porcelain"]).stdout, "");
     manager.cleanupWorktree(c);
     manager.cleanupWorktree(d);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("human escalation that resolves overlapping edits commits the result and leaves the repo clean", async () => {
+  const repo = createTempGitRepo();
+  try {
+    repo.write("shared.txt", "base\n");
+    const base = repo.commitAll("add shared file");
+    const manager = managerFor(repo, "merge-human-resolved");
+    const a = createTaskBranch(repo, manager, {
+      waveIndex: 0,
+      taskId: "T1",
+      baseRef: base,
+      files: { "shared.txt": "A\n" },
+    });
+    const b = createTaskBranch(repo, manager, {
+      waveIndex: 0,
+      taskId: "T2",
+      baseRef: base,
+      files: { "shared.txt": "B\n" },
+    });
+    const events: string[] = [];
+    const report = await mergeTaskBranches({
+      repoRoot: repo.repo,
+      baseRef: base,
+      tasks: [
+        { taskId: "T1", branch: a.branch, baseRef: base },
+        { taskId: "T2", branch: b.branch, baseRef: base },
+      ],
+      escalate: async () => {
+        writeFileSync(path.join(repo.repo, "shared.txt"), "A+B resolved\n", "utf8");
+        return { decision: "resolved", summary: "human combined edits" };
+      },
+      onEvent: (event) => events.push(event.type),
+    });
+    assert.equal(report.status, "merged");
+    assert.equal(report.results[1].status, "merged");
+    assert.equal(report.results[1].method, "escalated");
+    assert.ok(report.results[1].commit);
+    assert.equal(repo.read("shared.txt"), "A+B resolved\n");
+    assert.equal(repo.git(["status", "--porcelain"]).stdout, "");
+    assert.equal(repo.git(["rev-parse", "--verify", "-q", "MERGE_HEAD"], true).status, 1);
+    assert.notEqual(report.finalRef, base);
+    assert.ok(events.includes("merge_escalation_resolved"));
+    manager.cleanupWorktree(a);
+    manager.cleanupWorktree(b);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("human escalation leaving conflict markers is rejected and rolled back cleanly", async () => {
+  const repo = createTempGitRepo();
+  try {
+    repo.write("shared.txt", "base\n");
+    const base = repo.commitAll("add shared file");
+    const manager = managerFor(repo, "merge-human-markers");
+    const a = createTaskBranch(repo, manager, {
+      waveIndex: 0,
+      taskId: "T1",
+      baseRef: base,
+      files: { "shared.txt": "A\n" },
+    });
+    const b = createTaskBranch(repo, manager, {
+      waveIndex: 0,
+      taskId: "T2",
+      baseRef: base,
+      files: { "shared.txt": "B\n" },
+    });
+    const report = await mergeTaskBranches({
+      repoRoot: repo.repo,
+      baseRef: base,
+      tasks: [
+        { taskId: "T1", branch: a.branch, baseRef: base },
+        { taskId: "T2", branch: b.branch, baseRef: base },
+      ],
+      escalate: async () => {
+        writeFileSync(
+          path.join(repo.repo, "shared.txt"),
+          "<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> task\n",
+          "utf8",
+        );
+        return { decision: "resolved", summary: "claimed resolved with markers" };
+      },
+    });
+    assert.equal(report.status, "escalated");
+    assert.equal(report.results[1].status, "escalated");
+    assert.match(report.results[1].reason ?? "", /unresolved files/);
+    assert.equal(repo.read("shared.txt"), "A\n");
+    assert.equal(repo.git(["status", "--porcelain"]).stdout, "");
+    assert.equal(repo.git(["rev-parse", "--verify", "-q", "MERGE_HEAD"], true).status, 1);
+    manager.cleanupWorktree(a);
+    manager.cleanupWorktree(b);
   } finally {
     repo.cleanup();
   }

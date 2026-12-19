@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -14,6 +14,7 @@ import {
   resolveWorktreeChild,
   validatePathSegment,
 } from "../src/team/worktree.ts";
+import { TeamStore, TeamStoreError, validateTeamRunId } from "../src/team/store.ts";
 import { createTempGitRepo, git } from "./helpers/team-git.ts";
 
 test("WorktreeManager creates and cleans up a safe branch from the wave base", () => {
@@ -25,7 +26,7 @@ test("WorktreeManager creates and cleans up a safe branch from the wave base", (
       runId: "worktree-basic",
     });
     const info = manager.createWorktree({ waveIndex: 0, taskId: "T1", baseRef: repo.baseRef });
-    assert.equal(info.path, path.join(repo.worktreeRoot, "wave-0", "T1"));
+    assert.equal(info.path, path.join(repo.worktreeRoot, "worktree-basic", "wave-0", "T1"));
     assert.equal(info.branch, "conductor/worktree-basic/w0/T1");
     assert.equal(existsSync(info.path), true);
     assert.equal(git(info.path, ["rev-parse", "HEAD"]).stdout, repo.baseRef);
@@ -131,13 +132,119 @@ test("cleanup rejects paths outside the configured root and symlink escapes", ()
     assert.throws(() => manager.cleanupWorktree(outside), WorktreePathError);
     assert.equal(existsSync(outsideFile), true);
 
+    // Broken symlinks are not silently pruned or followed during cleanup.
+    mkdirSync(manager.root, { recursive: true });
+    const broken = path.join(manager.root, "wave-1", "broken");
+    mkdirSync(path.dirname(broken), { recursive: true });
+    symlinkSync(path.join(outside, "missing-target"), broken);
+    assert.throws(() => manager.cleanupWorktree(broken), WorktreePathError);
+
     // A symlinked wave directory pointing outside the root must be rejected on create.
-    symlinkSync(outside, path.join(repo.worktreeRoot, "wave-0"));
+    mkdirSync(manager.root, { recursive: true });
+    symlinkSync(outside, path.join(manager.root, "wave-0"));
     assert.throws(
       () => manager.createWorktree({ waveIndex: 0, taskId: "T1", baseRef: repo.baseRef }),
       WorktreePathError,
     );
     assert.equal(existsSync(path.join(outside, "T1")), false);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("WorktreeManager isolates concurrent runs and sanitized unicode task names", () => {
+  const repo = createTempGitRepo();
+  try {
+    const sharedRoot = path.join(repo.dir, "shared worktrees");
+    const first = new WorktreeManager({ repoRoot: repo.repo, worktreeRoot: sharedRoot, runId: "run-a" });
+    const second = new WorktreeManager({ repoRoot: repo.repo, worktreeRoot: sharedRoot, runId: "run-b" });
+    const a = first.createWorktree({ waveIndex: 0, taskId: "T1", baseRef: repo.baseRef });
+    const b = second.createWorktree({ waveIndex: 0, taskId: "T1", baseRef: repo.baseRef });
+    assert.notEqual(a.path, b.path);
+    assert.notEqual(a.branch, b.branch);
+    assert.equal(existsSync(a.path), true);
+    assert.equal(existsSync(b.path), true);
+
+    const unicodeOne = first.createWorktree({ waveIndex: 0, taskId: "任务", baseRef: repo.baseRef });
+    const unicodeTwo = first.createWorktree({ waveIndex: 0, taskId: "工作", baseRef: repo.baseRef });
+    assert.notEqual(unicodeOne.path, unicodeTwo.path);
+    assert.notEqual(unicodeOne.branch, unicodeTwo.branch);
+    assert.equal(git(repo.repo, ["rev-parse", "--verify", `${unicodeOne.branch}^{commit}`]).status, 0);
+    assert.equal(git(repo.repo, ["rev-parse", "--verify", `${unicodeTwo.branch}^{commit}`]).status, 0);
+
+    first.cleanupWorktree(a);
+    first.cleanupWorktree(unicodeOne);
+    first.cleanupWorktree(unicodeTwo);
+    assert.equal(existsSync(a.path), false);
+    assert.equal(existsSync(unicodeOne.path), false);
+    assert.equal(existsSync(b.path), true, "cleaning one run must not disturb another run's worktree");
+    assert.equal(git(repo.repo, ["rev-parse", "--verify", `${b.branch}^{commit}`]).status, 0);
+    second.cleanupWorktree(b);
+    assert.equal(existsSync(b.path), false);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("WorktreeManager works from a linked Paseo worktree without disturbing the parent worktree", () => {
+  const repo = createTempGitRepo();
+  try {
+    const parentPath = path.join(repo.dir, "paseo agent", "linked worktree");
+    mkdirSync(path.dirname(parentPath), { recursive: true });
+    git(repo.repo, ["worktree", "add", "-q", "-b", "paseo-agent", parentPath, repo.baseRef]);
+    assert.equal(existsSync(parentPath), true);
+    assert.equal(git(parentPath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-agent");
+
+    const manager = new WorktreeManager({
+      repoRoot: parentPath,
+      worktreeRoot: path.join(parentPath, "tmp", "pi-conductor", "worktrees"),
+      runId: "linked-run",
+    });
+    const child = manager.createWorktree({ waveIndex: 0, taskId: "任务 1", baseRef: repo.baseRef });
+    writeFileSync(path.join(child.path, "linked-child.txt"), "child\n", "utf8");
+    const committed = commitWorktreeChanges(child.path, "conductor: linked child");
+    assert.equal(committed.changed, true);
+    assert.equal(existsSync(child.path), true);
+
+    manager.cleanupWorktree(child);
+    assert.equal(existsSync(child.path), false);
+    assert.equal(existsSync(parentPath), true, "parent Paseo worktree must remain intact");
+    assert.equal(git(parentPath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-agent");
+    assert.equal(manager.isWorktreeRegistered(parentPath), true);
+    assert.equal(manager.isWorktreeRegistered(child.path), false);
+    assert.equal(git(parentPath, ["status", "--porcelain"]).stdout, "");
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("TeamStore rejects unsafe run ids, contains artifacts, and cleans temporary writes", () => {
+  assert.throws(() => validateTeamRunId("../escape"), TeamStoreError);
+  assert.throws(() => validateTeamRunId("a/b"), TeamStoreError);
+  assert.throws(() => validateTeamRunId(".."), TeamStoreError);
+  assert.throws(() => validateTeamRunId("bad\0id"), TeamStoreError);
+  assert.equal(validateTeamRunId("team 任务-1"), "team 任务-1");
+
+  const repo = createTempGitRepo();
+  try {
+    assert.throws(() => new TeamStore({ repoRoot: repo.repo, runId: "../escape" }), TeamStoreError);
+    const store = new TeamStore({ repoRoot: repo.repo, runId: "team 任务-1" });
+    assert.equal(store.runId, "team 任务-1");
+    const artifact = store.writeTaskArtifact("任务", "../escape.json", { ok: true });
+    const relative = path.relative(store.tasksDir, artifact);
+    assert.equal(relative.startsWith(".."), false);
+    assert.equal(path.isAbsolute(relative), false);
+    assert.equal(existsSync(artifact), true);
+    const normal = store.writeTaskArtifact("T1", "worker.json", { ok: true });
+    assert.equal(normal, path.join(store.tasksDir, "T1", "worker.json"));
+
+    const failing = new TeamStore({ repoRoot: repo.repo, runId: "team-atomic-fail" });
+    mkdirSync(failing.statePath, { recursive: true });
+    assert.throws(() => failing.saveState({} as never));
+    assert.deepEqual(
+      readdirSync(failing.runDir).filter((name) => name.includes(".tmp-")),
+      [],
+    );
   } finally {
     repo.cleanup();
   }

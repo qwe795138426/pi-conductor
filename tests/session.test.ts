@@ -4,6 +4,8 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { defaultConfig } from "../src/config.ts";
+import { createSessionGoalRunners } from "../src/goal/session-runners.ts";
+import { createSessionTeamWorker } from "../src/team/session-runners.ts";
 import {
   buildRecursiveExcludeTools,
   buildWorkerSystemPrompt,
@@ -57,6 +59,20 @@ test("read-only enforcement strips mutating tools even when configured", () => {
   });
   assert.equal(grants.readOnly, true);
   assert.deepEqual(grants.directTools, ["read", "grep", "web_fetch"]);
+
+  const forced = resolveCapabilityGrants(config, "reviewer", {
+    overrides: { readOnly: false, tools: ["read", "write_file", "delete_file", "apply_patch", "str_replace_editor"] },
+  });
+  assert.equal(forced.readOnly, true);
+  assert.deepEqual(forced.directTools, ["read"]);
+
+  const configOverride = configWith((draft) => {
+    draft.roles.planner.readOnly = false;
+    draft.roles.planner.tools = ["read", "bash", "edit", "write"];
+  });
+  const planner = resolveCapabilityGrants(configOverride, "planner");
+  assert.equal(planner.readOnly, true);
+  assert.deepEqual(planner.directTools, ["read"]);
 });
 
 test("recursive orchestration, subagent, and goal tools are excluded unless explicitly granted", () => {
@@ -70,10 +86,26 @@ test("recursive orchestration, subagent, and goal tools are excluded unless expl
 
   const wildcard = resolveCapabilityGrants(config, "worker", {
     overrides: { tools: ["*"], network: true },
-    availableTools: ["read", "pi_long_task", "subagent", "conductor_goal", "web_fetch"],
+    availableTools: [
+      "read",
+      "pi_long_task",
+      "subagent",
+      "conductor_goal",
+      "conductor_status",
+      "conductor_runs",
+      "conductor_control",
+      "web_fetch",
+    ],
   });
   assert.deepEqual(wildcard.directTools, ["read", "web_fetch"]);
-  assert.deepEqual(wildcard.recursiveToolsExcluded.sort(), ["conductor_goal", "pi_long_task", "subagent"]);
+  assert.deepEqual(wildcard.recursiveToolsExcluded.sort(), [
+    "conductor_control",
+    "conductor_goal",
+    "conductor_runs",
+    "conductor_status",
+    "pi_long_task",
+    "subagent",
+  ]);
 
   const explicit = resolveCapabilityGrants(config, "worker", {
     overrides: { tools: ["read", "pi_long_task"] },
@@ -91,7 +123,13 @@ test("network and MCP grants are opt-in and recorded in effective capabilities",
   const config = defaultConfig();
   assert.equal(isNetworkToolName("web_fetch"), true);
   assert.equal(isNetworkToolName("web_search"), true);
+  assert.equal(isNetworkToolName("url_fetch"), true);
+  assert.equal(isNetworkToolName("search_web"), true);
+  assert.equal(isNetworkToolName("network_request"), true);
+  assert.equal(isNetworkToolName("download_file"), true);
+  assert.equal(isNetworkToolName("http_request"), true);
   assert.equal(isNetworkToolName("read"), false);
+  assert.equal(isNetworkToolName("research"), false);
 
   const noNetwork = resolveCapabilityGrants(config, "worker", {
     overrides: { tools: ["read", "web_fetch", "web_search"], network: false, mcp: [] },
@@ -118,6 +156,28 @@ test("network and MCP grants are opt-in and recorded in effective capabilities",
     overrides: { tools: ["read"], mcp: ["*"] },
   });
   assert.deepEqual(wildcardMcp.mcpToolPatterns, ["mcp__*"]);
+
+  const namespaceMcp = resolveCapabilityGrants(config, "worker", {
+    overrides: { tools: ["read"], mcp: ["mcp__docs", "mcp__my-server__get-issue", "mcp__docs__", "mcp__"] },
+  });
+  assert.deepEqual(namespaceMcp.mcpServers, ["docs", "my_server"]);
+  assert.deepEqual(namespaceMcp.mcpToolPatterns, ["mcp__docs__*", "mcp__my_server__get_issue"]);
+
+  const wildcardServerMcp = resolveCapabilityGrants(config, "worker", {
+    overrides: { tools: ["read"], mcp: ["mcp__*__get_issue"] },
+  });
+  assert.deepEqual(wildcardServerMcp.mcpToolPatterns, ["mcp__*__get_issue"]);
+
+  const sanitized = resolveCapabilityGrants(config, "worker", {
+    overrides: { tools: ["read"], mcp: ["docs;rm -rf", "mcp__bad server__get?tool", "???"] },
+  });
+  for (const pattern of sanitized.mcpToolPatterns) {
+    assert.match(pattern, /^mcp__[A-Za-z0-9_*]+$/);
+  }
+  for (const server of sanitized.mcpServers) {
+    assert.match(server, /^[A-Za-z0-9_*]+$/);
+  }
+  assert.equal(JSON.stringify(sanitized).includes("rm -rf"), false);
 });
 
 test("worker session reuses host ModelRuntime and isolates session state, cwd, and prompt", async () => {
@@ -248,6 +308,111 @@ test("worker session supports legacy AuthStorage/ModelRegistry fallback", async 
   }
 });
 
+test("worker session preserves both host modelRegistry and authStorage and accepts raw ModelRuntime", async () => {
+  const temp = makeTempDir();
+  try {
+    const fake = createFakeSdk({ agentDir: path.join(temp.dir, "agent") });
+    const config = defaultConfig();
+    const hostAuth = { kind: "host-auth" };
+    const legacyRegistry = { find: () => undefined };
+    const both = await createIsolatedWorkerSession({
+      config,
+      role: "worker",
+      cwd: temp.dir,
+      sdk: fake.sdk,
+      modelRegistry: legacyRegistry,
+      authStorage: hostAuth,
+      model: fakeModel("p", "one"),
+    });
+    assert.equal(both.runtimeSource, "host");
+    assert.equal(fake.calls.createAgentSession[0].modelRegistry, legacyRegistry);
+    assert.equal(fake.calls.createAgentSession[0].authStorage, hostAuth);
+
+    const rawRuntime = {
+      getModel: () => fakeModel("p", "one"),
+      streamSimple: () => undefined,
+    };
+    const raw = await createIsolatedWorkerSession({
+      config,
+      role: "worker",
+      cwd: temp.dir,
+      sdk: fake.sdk,
+      modelRegistry: rawRuntime,
+      model: fakeModel("p", "one"),
+    });
+    assert.equal(raw.runtimeSource, "host");
+    assert.equal(fake.calls.createAgentSession[1].modelRuntime, rawRuntime);
+    assert.equal(fake.calls.createAgentSession[1].modelRegistry, undefined);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("worker sessions default project trust to false and preserve Paseo paths with spaces and Chinese", async () => {
+  const temp = makeTempDir();
+  try {
+    const fake = createFakeSdk({ agentDir: path.join(temp.dir, "agent") });
+    const cwd = path.join(temp.dir, "工作 空间", "linked worktree");
+    const artifactDir = path.join(temp.dir, "产物 目录", "run-1");
+    const result = await createIsolatedWorkerSession({
+      config: defaultConfig(),
+      role: "worker",
+      cwd,
+      taskId: "任务 1",
+      artifactDir,
+      sdk: fake.sdk,
+      modelRuntime: { kind: "host-runtime" },
+      model: fakeModel("p", "one"),
+    });
+    assert.equal(fake.calls.settingsManagerInMemory[0].options?.projectTrusted, false);
+    assert.equal(fake.calls.sessionManagerInMemory[0].cwd, cwd);
+    assert.equal(fake.calls.createAgentSession[0].cwd, cwd);
+    assert.equal(fake.calls.resourceLoaders[0].options.cwd, cwd);
+    assert.ok(result.capabilitiesPath);
+    assert.equal(existsSync(result.capabilitiesPath!), true);
+    assert.ok(result.capabilitiesPath!.startsWith(artifactDir));
+    assert.equal(result.capabilities.cwd, cwd);
+
+    await createIsolatedWorkerSession({
+      config: defaultConfig(),
+      role: "worker",
+      cwd,
+      sdk: fake.sdk,
+      modelRuntime: { kind: "host-runtime" },
+      model: fakeModel("p", "one"),
+      projectTrusted: true,
+    });
+    assert.equal(fake.calls.settingsManagerInMemory[1].options?.projectTrusted, true);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("worker session is disposed when post-create capability setup fails", async () => {
+  const temp = makeTempDir();
+  try {
+    const fake = createFakeSdk({ agentDir: path.join(temp.dir, "agent") });
+    await assert.rejects(
+      () =>
+        createIsolatedWorkerSession({
+          config: defaultConfig(),
+          role: "worker",
+          cwd: temp.dir,
+          sdk: fake.sdk,
+          modelRuntime: { kind: "host-runtime" },
+          model: fakeModel("p", "one"),
+          onCapabilities: () => {
+            throw new Error("capability hook failed");
+          },
+        }),
+      /capability hook failed/,
+    );
+    assert.equal(fake.sessions[0].disposed, true);
+  } finally {
+    temp.cleanup();
+  }
+});
+
 test("persisted session mode and artifact capability recording", async () => {
   const temp = makeTempDir();
   try {
@@ -346,6 +511,114 @@ test("MCP and selected extension grants load the MCP extension and bind extensio
     assert.deepEqual(fake.calls.resourceLoaders[2].options.additionalExtensionPaths, ["builtin:example"]);
     assert.equal(extensionSession.capabilities.extensions[0], "builtin:example");
     assert.equal(fake.calls.bindExtensions.length, 2);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("goal and team session runners abort in-flight prompts on signal and dispose sessions", async () => {
+  const temp = makeTempDir();
+  try {
+    const makeHangingSdk = () => {
+      const bundle = createFakeSdk({ agentDir: path.join(temp.dir, "agent") });
+      let promptStartedResolve!: () => void;
+      const promptStarted = new Promise<void>((resolve) => {
+        promptStartedResolve = resolve;
+      });
+      let disposed = false;
+      bundle.sdk.createAgentSession = async (options) => ({
+        session: {
+          sessionId: "hanging-session",
+          sessionFile: undefined,
+          cwd: options.cwd as string,
+          dispose: () => {
+            disposed = true;
+          },
+          bindExtensions: async () => undefined,
+          getActiveToolNames: () => [],
+          setActiveTools: () => {},
+          prompt: async () => {
+            promptStartedResolve();
+            await new Promise<never>(() => {});
+          },
+          subscribe: () => () => {},
+        },
+        modelFallbackMessage: undefined,
+        extensionsResult: { errors: [] },
+      });
+      return { sdk: bundle.sdk, promptStarted, wasDisposed: () => disposed };
+    };
+    const task = {
+      id: "T1",
+      title: "Task",
+      scope: "Scope",
+      acceptanceCriteria: ["ok"],
+      dependencies: [],
+      risk: "low" as const,
+      suggestedTier: "fast" as const,
+      predictedFiles: [],
+      blastRadius: "small" as const,
+      checks: [],
+    };
+    const config = defaultConfig();
+
+    const goalSetup = makeHangingSdk();
+    const goalRunners = createSessionGoalRunners({ config, sdk: goalSetup.sdk });
+    const goalAbort = new AbortController();
+    const goalPromise = goalRunners.worker({
+      role: "worker",
+      cwd: temp.dir,
+      runId: "run-session-abort",
+      artifactDir: path.join(temp.dir, "goal-artifacts"),
+      goal: "abort session",
+      acceptanceCriteria: ["ok"],
+      steering: [],
+      timeoutMs: 5_000,
+      signal: goalAbort.signal,
+      prompt: "work",
+      task,
+      attempt: 1,
+      workerAttempt: 1,
+      reworkAttempt: 0,
+      feedback: [],
+    });
+    await goalSetup.promptStarted;
+    const goalAbortAt = Date.now();
+    goalAbort.abort(new Error("stop goal session"));
+    const goalResult = await goalPromise;
+    assert.equal(goalResult.status, "failed");
+    assert.equal(goalResult.error, "cancelled");
+    assert.equal(goalSetup.wasDisposed(), true);
+    assert.ok(Date.now() - goalAbortAt < 400, "goal session runner should abort without waiting for timeout");
+
+    const teamSetup = makeHangingSdk();
+    const teamWorker = createSessionTeamWorker({ config, sdk: teamSetup.sdk });
+    const teamAbort = new AbortController();
+    const teamPromise = teamWorker({
+      role: "worker",
+      task,
+      taskId: "T1",
+      waveIndex: 0,
+      cwd: temp.dir,
+      repoRoot: temp.dir,
+      runId: "team-session-abort",
+      artifactDir: path.join(temp.dir, "team-artifacts"),
+      attempt: 1,
+      timeoutMs: 5_000,
+      steering: [],
+      drainSteering: () => [],
+      capabilities: resolveCapabilityGrants(config, "worker"),
+      signal: teamAbort.signal,
+      prompt: "work",
+    });
+    await teamSetup.promptStarted;
+    const teamAbortAt = Date.now();
+    teamAbort.abort(new Error("stop team session"));
+    const teamResult = await teamPromise;
+    assert.equal(teamResult.status, "failed");
+    assert.equal(teamResult.error, "cancelled");
+    assert.equal(teamSetup.wasDisposed(), true);
+    assert.ok(Date.now() - teamAbortAt < 400, "team session runner should abort without waiting for timeout");
   } finally {
     temp.cleanup();
   }
