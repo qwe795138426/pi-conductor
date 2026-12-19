@@ -229,7 +229,7 @@ export function messageFilePath(runDir: string): string {
 
 export function formatMessageForPrompt(message: AgentMessage): string {
   const reply = message.requiresReply ? " [reply requested]" : "";
-  return `[${message.kind}/${message.priority}${reply}] from ${message.from} to ${message.to}: ${message.subject} — ${message.body}`;
+  return `[${message.kind}/${message.priority}${reply} id=${message.id} thread=${message.threadId}] from ${message.from} to ${message.to}: ${message.subject} — ${message.body}`;
 }
 
 export interface MessageMatch {
@@ -356,7 +356,8 @@ export class MessageBus {
     if (message.deliveredTo?.includes(recipient)) return;
     const matching = [...entries].filter((entry) => this.matches(message, recipient, entry.match));
     if (matching.length === 0) return;
-    this.store.markDelivered([message.id], recipient);
+    // markDelivered is the linearization point: concurrent route/flush must not double-deliver.
+    if (this.store.markDelivered([message.id], recipient) === 0) return;
     for (const entry of matching) {
       try { await entry.handler(message); } catch { /* A failed subscriber must not break the bus. */ }
     }

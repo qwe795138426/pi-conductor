@@ -524,13 +524,16 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
         kind: Type.Optional(Type.String({ description: "memo | request | response | escalation | decision | broadcast" })),
         priority: Type.Optional(Type.String({ description: "routine | urgent | critical" })),
         cc: Type.Optional(Type.Array(Type.String({ description: "CC recipient" }))),
+        replyTo: Type.Optional(Type.String({ description: "Message id being replied to" })),
+        threadId: Type.Optional(Type.String({ description: "Thread id to keep the conversation together" })),
       }),
       async execute(_id: string, params: Record<string, unknown>) {
         const body = typeof params.body === "string" ? params.body.trim() : "";
         if (!body) return { content: [{ type: "text", text: "body is required" }], details: { isError: true } };
         const kinds = ["memo", "request", "response", "escalation", "decision", "broadcast"] as const;
+        const replyTo = typeof params.replyTo === "string" && params.replyTo.trim() ? params.replyTo.trim() : undefined;
         const kind = typeof params.kind === "string" && (kinds as readonly string[]).includes(params.kind)
-          ? params.kind as AgentMessageKind : "memo";
+          ? params.kind as AgentMessageKind : replyTo ? "response" : "memo";
         const message = bus.send({
           from: sender,
           to: typeof params.to === "string" && params.to.trim() ? params.to.trim() : "orchestrator",
@@ -542,6 +545,8 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
           taskId,
           phase: "execute",
           requiresReply: kind === "request" || kind === "escalation",
+          ...(replyTo ? { replyTo } : {}),
+          ...(typeof params.threadId === "string" && params.threadId.trim() ? { threadId: params.threadId.trim() } : {}),
         });
         return {
           content: [{ type: "text", text: `Message queued (${message.id}, thread ${message.threadId}) to ${message.to}.` }],
