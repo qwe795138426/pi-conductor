@@ -124,6 +124,8 @@ export interface RoutingConfig {
   priority: string[];
   /** Global model/provider deny patterns; denied models are never auto-selected. */
   exclude: string[];
+  /** Cooldown after a transient model failure before retrying that model. */
+  modelCooldownMs: number;
 }
 
 export interface ArtifactsConfig {
@@ -311,6 +313,7 @@ export interface RoutingOutcome {
   reviewFail?: boolean;
   thinkingLevel?: string;
   error?: string;
+  errorCode?: string;
   taskId?: string;
   quotaExhausted?: boolean;
 }

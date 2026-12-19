@@ -28,6 +28,7 @@ export interface SessionGoalRunnerOptions {
   sdk?: PiSdkLike;
   rateLimiter?: import("../types.ts").RateLimiterLike;
   onActivity?: (event: import("../types.ts").RunActivityEvent) => void;
+  onOutcome?: (outcome: import("../types.ts").RoutingOutcome) => void;
   /** Optional orchestrator role/mode/phase overrides applied to sessions. */
   roleOverrides?:
     | Partial<Record<RunnerRole, Partial<RoleConfig>>>
@@ -131,6 +132,13 @@ async function runSession(
   });
 
   const output = new SessionOutput((event) => options.onActivity?.(event));
+  const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
+  const recordRoleFailure = (failure: ReturnType<typeof classifyFailure>) => {
+    if (role === "worker") return;
+    const ref = sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined);
+    if (!ref) return;
+    options.onOutcome?.({ modelRef: ref, sessionId, failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
+  };
   let unsubscribe: (() => void) | undefined;
   try {
     unsubscribe = sessionResult.session.subscribe?.(output.receive);
@@ -185,6 +193,7 @@ async function runSession(
     if (timedOut) {
       await sessionResult.dispose();
       const failure = classifyFailure(`${role} session timed out ${output.describeFailure()}`, true);
+      recordRoleFailure(failure);
       return {
         status: "failed",
         summary: `${role} session timed out`,
@@ -193,6 +202,8 @@ async function runSession(
         timedOut: true,
         error: `${role} session timed out after ${request.timeoutMs}ms${output.describeFailure() ? " (" + output.describeFailure() + ")" : ""}`,
         errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
+        model: sessionResult.capabilities.model?.ref,
+        thinkingLevel: sessionResult.capabilities.thinkingLevel,
         startedAt,
         endedAt: new Date().toISOString(),
       };
@@ -211,6 +222,7 @@ async function runSession(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const failure = classifyFailure(message);
+    recordRoleFailure(failure);
     return {
       status: "failed",
       summary: message,

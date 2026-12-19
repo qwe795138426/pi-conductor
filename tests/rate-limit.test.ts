@@ -55,5 +55,5 @@ test("quota exhaustion is distinguished from transient RPM and rotates models wi
   router.recordOutcome({ modelRef: "p/a", quotaExhausted: true });
   assert.equal((await router.resolveModelForTier("fast")).id, "b");
   router.recordOutcome({ modelRef: "p/b", quotaExhausted: true });
-  await assert.rejects(router.resolveModelForTier("fast"), /quota cooldown/);
+  await assert.rejects(router.resolveModelForTier("fast"), /cooldown/);
 });

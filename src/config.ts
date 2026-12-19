@@ -55,6 +55,7 @@ const TIER_CONFIG_KEYS = [
   "requireReasoning",
   "capabilities",
   "exclude",
+  "modelCooldownMs",
 ] as const;
 const ROLE_CONFIG_KEYS = ["tier", "thinking", "tools", "mcp", "network", "readOnly", "extensions"] as const;
 const BUDGET_KEYS = ["maxIterations", "maxWaves", "maxTurnsPerTask", "maxAttemptsPerTask"] as const;
@@ -70,6 +71,7 @@ const ROUTING_KEYS = [
   "routingLogPath",
   "priority",
   "exclude",
+  "modelCooldownMs",
 ] as const;
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
 const RATE_LIMIT_KEYS = ["default", "providers", "models"] as const;
@@ -189,6 +191,7 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   recordDecisions: true,
   priority: [],
   exclude: [],
+  modelCooldownMs: 60000,
 };
 
 export const DEFAULT_RETRY: RetryConfig = {
@@ -459,6 +462,7 @@ export function validateConfigObject(
       }
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
       if ("exclude" in value.routing) checkStringArray(value.routing.exclude, "routing.exclude", issues);
+      if ("modelCooldownMs" in value.routing) checkPositiveInteger(value.routing.modelCooldownMs, "routing.modelCooldownMs", issues, true);
     }
   }
 

@@ -333,6 +333,7 @@ export class Orchestrator {
         modelRegistry: this.modelRegistry ?? this.registry,
         rateLimiter: this.rateLimiter,
         onActivity: (event) => this.recordActivity(runId, event),
+        onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
         sdk: this.sdk,
         roleOverrides: (role) => {
           const policy = this.resolvePolicy(role, { mode: "goal", phase: PHASE_BY_ROLE[role] ?? "handoff" });

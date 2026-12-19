@@ -146,7 +146,8 @@
     "contextRotationThresholdPercent": 85,
     "recordDecisions": true,
     "priority": [],
-    "exclude": []
+    "exclude": [],
+    "modelCooldownMs": 60000
   },
   "rateLimits": {
     "providers": {},
