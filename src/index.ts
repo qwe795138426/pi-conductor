@@ -5,7 +5,7 @@ import { Type } from "typebox";
 
 import { defaultConfig, loadConfig } from "./config.ts";
 import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
-import { createToolProgressReporter } from "./progress.ts";
+import { createToolProgressReporter, startHeartbeat } from "./progress.ts";
 import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
 import { formatRoutingEntries, formatRunList, resolveRoutingLogPath } from "./orchestrator/observability.ts";
 import type { OrchestratorGoalOptions, OrchestratorTeamOptions } from "./orchestrator/types.ts";
@@ -18,7 +18,7 @@ import {
   snapshotFromTeamState,
   type TuiSnapshot,
 } from "./tui.ts";
-import type { ConductorConfig, LoadedConfig } from "./types.ts";
+import type { ConductorConfig, LoadedConfig, RunProgressUpdate } from "./types.ts";
 import type { GoalState } from "./goal/types.ts";
 import type { TeamState, TeamTask } from "./team/types.ts";
 
@@ -145,6 +145,8 @@ function resolveContextCwd(ctx?: ExtensionContextLike): string {
 export interface ConductorExtensionOptions {
   /** Optional orchestrator override used by tests; production uses a fresh instance. */
   orchestrator?: Orchestrator;
+  /** Tool progress heartbeat interval; defaults to 5000ms. */
+  heartbeatIntervalMs?: number;
 }
 
 export default function piConductor(pi: ExtensionApiLike, extensionOptions: ConductorExtensionOptions = {}): void {
@@ -590,6 +592,21 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         const progress = createToolProgressReporter({ onUpdate });
+        let lastProgress: RunProgressUpdate | undefined;
+        const reportProgress = (update: RunProgressUpdate) => {
+          lastProgress = update;
+          progress.onProgress(update);
+        };
+        const stopHeartbeat = typeof onUpdate === "function"
+          ? startHeartbeat({
+              intervalMs: extensionOptions.heartbeatIntervalMs,
+              getStatus: () => {
+                const active = orchestrator.getActiveRun();
+                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress } : undefined;
+              },
+              onUpdate: reportProgress,
+            })
+          : () => {};
         try {
           const goal = typeof params.goal === "string" ? params.goal.trim() : "";
           if (!goal) return errorResult("goal is required");
@@ -604,7 +621,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             maxDurationMs: parseNumberOption(params.maxDurationMs),
             taskTimeoutMs: parseNumberOption(params.taskTimeoutMs),
             signal,
-            onProgress: typeof onUpdate === "function" ? progress.onProgress : undefined,
+            onProgress: typeof onUpdate === "function" ? reportProgress : undefined,
           };
           const result = await orchestrator.runGoal(options);
           const snapshot = snapshotFromGoalState(result.state);
@@ -629,6 +646,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         } catch (error) {
           return errorResult(error);
         } finally {
+          stopHeartbeat();
           progress.flush();
           progress.dispose();
         }
@@ -657,6 +675,21 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         const progress = createToolProgressReporter({ onUpdate });
+        let lastProgress: RunProgressUpdate | undefined;
+        const reportProgress = (update: RunProgressUpdate) => {
+          lastProgress = update;
+          progress.onProgress(update);
+        };
+        const stopHeartbeat = typeof onUpdate === "function"
+          ? startHeartbeat({
+              intervalMs: extensionOptions.heartbeatIntervalMs,
+              getStatus: () => {
+                const active = orchestrator.getActiveRun();
+                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress } : undefined;
+              },
+              onUpdate: reportProgress,
+            })
+          : () => {};
         try {
           if (!Array.isArray(params.tasks)) return errorResult("tasks must be an array");
           const options: OrchestratorTeamOptions = {
@@ -670,7 +703,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             autoCommit: typeof params.autoCommit === "boolean" ? params.autoCommit : undefined,
             taskTimeoutMs: parseNumberOption(params.taskTimeoutMs),
             signal,
-            onProgress: typeof onUpdate === "function" ? progress.onProgress : undefined,
+            onProgress: typeof onUpdate === "function" ? reportProgress : undefined,
           };
           const result = await orchestrator.runTeam(options);
           const snapshot = snapshotFromTeamState(result.state);
@@ -693,6 +726,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         } catch (error) {
           return errorResult(error);
         } finally {
+          stopHeartbeat();
           progress.flush();
           progress.dispose();
         }
@@ -843,6 +877,21 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
+
+  // While a conductor run is active, plain user messages are injected as steering
+  // instead of waiting behind the long-running tool call.
+  pi.on("input", (event, ctx) => {
+    const active = orchestrator.getActiveRun();
+    if (!active) return { action: "continue" };
+    const record = (event ?? {}) as { text?: unknown; source?: unknown };
+    if (record.source === "extension") return { action: "continue" };
+    const text = typeof record.text === "string" ? record.text.trim() : "";
+    if (!text || text.startsWith("/")) return { action: "continue" };
+    orchestrator.steerRun(text, active.runId);
+    const ui = ctx?.ui ?? activeCtx?.ui;
+    ui?.notify?.(`pi-conductor: steering queued for ${active.runId}`, "info");
+    return { action: "handled" };
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     setActiveContext(ctx);

@@ -1,5 +1,5 @@
 import { taskCategory } from "../model-router.ts";
-import { computeRetryDelayMs, isRateLimitError, sleepWithAbort } from "../retry.ts";
+import { classifyFailure, computeRetryDelayMs, sleepWithAbort } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -311,13 +311,17 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   }
   const iteration = isReplan ? ctx.state.iterations + 1 : 1;
   const base = baseRequest(ctx, "planner");
+  const failedTaskFeedback = ctx.state.tasks
+    .filter((task) => task.status === "blocked" || task.status === "failed")
+    .map((task) => `${task.id} (${task.status}): ${task.error ?? task.blockedReason ?? "failed"}`);
+  const replanFeedback = isReplan ? [...(ctx.state.goalReview?.remainingWork ?? []), ...failedTaskFeedback] : [];
   const request: PlannerRequest = {
     ...base,
     role: "planner",
     iteration,
     replanScope: scope,
-    feedback: isReplan ? [...(ctx.state.goalReview?.remainingWork ?? [])] : [],
-    remainingWork: isReplan ? [...(ctx.state.goalReview?.remainingWork ?? [])] : [],
+    feedback: replanFeedback,
+    remainingWork: replanFeedback,
     previousTasks: isReplan ? ctx.state.tasks.map(stripTaskState) : [],
     prompt: "",
   };
@@ -583,15 +587,16 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
       error: workerResult.error ?? workerResult.summary ?? `worker returned ${workerResult.status}`,
     });
     task = getTask(ctx.state, taskId);
+    const failure = classifyFailure(task.error, workerResult.timedOut);
     recordEvent(ctx, {
       type: "task_worker_failed",
       message: `task ${task.id} worker failed: ${task.error ?? workerResult.status}`,
       taskId: task.id,
-      details: { status: workerResult.status, timedOut: workerResult.timedOut },
+      details: { status: workerResult.status, timedOut: workerResult.timedOut, errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs },
     });
     persist(ctx);
     if (task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
-      if (isRateLimitError(task.error)) {
+      if (failure.code === "rate_limit") {
         const delayMs = computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error);
         recordEvent(ctx, {
           type: "task_retry_backoff",

@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { defaultConfig } from "../src/config.ts";
 import { createGoalState } from "../src/goal/store.ts";
+import { GoalController } from "../src/goal/types.ts";
 import piConductor from "../src/index.ts";
 import { createOrchestrator } from "../src/orchestrator/orchestrator.ts";
 import type { OrchestratorGoalOptions, OrchestratorTeamOptions } from "../src/orchestrator/types.ts";
@@ -204,6 +205,29 @@ test("extension entry registers virtual models, commands, tools and loads headle
   } finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    temp.cleanup();
+  }
+});
+
+test("active conductor runs accept mid-run user input as steering", async () => {
+  const temp = makeTempDir();
+  try {
+    const orchestrator = createOrchestrator({ cwd: temp.dir, config: defaultConfig(), agentDir: temp.dir });
+    const { pi, handlers } = createFakePi();
+    piConductor(pi as never, { orchestrator });
+    const input = handlers.get("input")?.[0];
+    assert.ok(input);
+    const controller = new GoalController();
+    orchestrator.trackRun({ runId: "run-steer", mode: "goal", controller, cwd: temp.dir });
+    const calls: FakeUiCall[] = [];
+    const ctx = createFakeCtx(temp.dir, calls);
+    assert.deepEqual(input({ text: "追加需求：保留 API 兼容", source: "interactive" }, ctx), { action: "handled" });
+    assert.deepEqual(controller.drainSteering(), ["追加需求：保留 API 兼容"]);
+    assert.ok(calls.some((call) => /steering queued/.test(call.message ?? "")));
+    assert.deepEqual(input({ text: "/conductor status", source: "interactive" }, ctx), { action: "continue" });
+    orchestrator.untrackRun("run-steer");
+    assert.deepEqual(input({ text: "普通聊天", source: "interactive" }, ctx), { action: "continue" });
+  } finally {
     temp.cleanup();
   }
 });

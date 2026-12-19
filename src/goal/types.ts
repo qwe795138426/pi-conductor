@@ -231,6 +231,9 @@ export interface RunnerResult {
   model?: string;
   thinkingLevel?: string;
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
   timedOut?: boolean;
   startedAt?: string;
   endedAt?: string;

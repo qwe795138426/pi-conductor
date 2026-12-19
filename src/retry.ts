@@ -1,5 +1,22 @@
 import type { RetryConfig } from "./types.ts";
 
+export interface FailureClassification {
+  code: "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
+  retryable: boolean;
+  retryAfterMs?: number;
+}
+
+export function classifyFailure(message?: string, timedOut = false): FailureClassification {
+  const text = message ?? "";
+  const retryAfterMs = extractRetryAfterMs(text);
+  if (/cancel(?:led|ed)|abort(?:ed)?/i.test(text)) return { code: "cancelled", retryable: false };
+  if (isRateLimitError(text)) return { code: "rate_limit", retryable: true, retryAfterMs };
+  if (timedOut || /timed?\s*out|timeout/i.test(text)) return { code: "timeout", retryable: true, retryAfterMs };
+  if (/empty response|empty output/i.test(text)) return { code: "empty_response", retryable: true };
+  if (/error|failed|unavailable|overloaded|5\d\d|ECONN|ENOTFOUND|EAI_AGAIN/i.test(text)) return { code: "provider_error", retryable: true };
+  return { code: "unknown", retryable: false };
+}
+
 export function isRateLimitError(message?: string): boolean {
   if (!message) return false;
   return /(?:\b429\b|rate.?limit|too many requests|throttl|quota exceeded|usage limit|retry[- ]after)/i.test(message);

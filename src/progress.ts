@@ -91,6 +91,40 @@ function progressDetails(update: RunProgressUpdate): Record<string, unknown> {
   return { progress };
 }
 
+export interface HeartbeatOptions {
+  intervalMs?: number;
+  now?: () => number;
+  getStatus: () => { runId: string; mode: "goal" | "team"; startedAt: string; lastUpdate?: RunProgressUpdate } | undefined;
+  onUpdate: (update: RunProgressUpdate) => void;
+}
+
+/** Periodic "still alive" updates while a worker/model call has no lifecycle events. */
+export function startHeartbeat(options: HeartbeatOptions): () => void {
+  const interval = Math.max(10, Math.floor(options.intervalMs ?? 5000));
+  const now = options.now ?? (() => Date.now());
+  const timer = setInterval(() => {
+    const status = options.getStatus();
+    if (!status) return;
+    const started = Date.parse(status.startedAt);
+    const elapsed = Number.isFinite(started) ? Math.max(0, Math.round((now() - started) / 1000)) : 0;
+    const last = status.lastUpdate;
+    const detail = last?.message ? sanitizeProgressText(last.message, 120) : "waiting for model response";
+    options.onUpdate({
+      type: "heartbeat",
+      runId: status.runId,
+      mode: status.mode,
+      phase: last?.phase,
+      status: last?.status,
+      taskId: last?.taskId,
+      completedTasks: last?.completedTasks,
+      totalTasks: last?.totalTasks,
+      message: `running ${elapsed}s · ${detail}`,
+    });
+  }, interval);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return () => clearInterval(timer);
+}
+
 export interface ToolProgressReporterOptions {
   onUpdate?: (update: unknown) => void;
   /** Minimum interval between emitted updates; the first update is always emitted. */

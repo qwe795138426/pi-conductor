@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   createToolProgressReporter,
+  startHeartbeat,
   formatProgressMessage,
   formatProgressUpdate,
   sanitizeProgressText,
@@ -94,6 +95,29 @@ test("progress reporter coalesces updates, flushes the latest, and ignores throw
     throwing.flush();
     throwing.dispose();
   });
+});
+
+test("heartbeat reports elapsed time and latest progress while waiting", async () => {
+  const updates: RunProgressUpdate[] = [];
+  let clock = Date.parse("2026-01-01T00:00:00.000Z") + 15000;
+  const stop = startHeartbeat({
+    intervalMs: 10,
+    now: () => clock,
+    getStatus: () => ({
+      runId: "run-hb",
+      mode: "goal",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      lastUpdate: update({ message: "task started · task T1" }),
+    }),
+    onUpdate: (item) => updates.push(item),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  stop();
+  assert.ok(updates.length >= 1);
+  assert.equal(updates[0].type, "heartbeat");
+  assert.equal(updates[0].runId, "run-hb");
+  assert.match(updates[0].message, /running 15s/);
+  assert.match(updates[0].message, /task T1/);
 });
 
 test("progress reporter supports async trailing emissions across the throttle interval", async () => {

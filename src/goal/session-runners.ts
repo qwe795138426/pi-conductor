@@ -1,3 +1,4 @@
+import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
 import { createIsolatedWorkerSession } from "../session.ts";
@@ -179,6 +180,7 @@ async function runSession(
     }
     if (timedOut) {
       await sessionResult.dispose();
+      const failure = classifyFailure(`${role} session timed out ${output.describeFailure()}`, true);
       return {
         status: "failed",
         summary: `${role} session timed out`,
@@ -186,6 +188,7 @@ async function runSession(
         turns: output.turns || 1,
         timedOut: true,
         error: `${role} session timed out after ${request.timeoutMs}ms${output.describeFailure() ? " (" + output.describeFailure() + ")" : ""}`,
+        errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
         startedAt,
         endedAt: new Date().toISOString(),
       };
@@ -202,12 +205,15 @@ async function runSession(
       endedAt: new Date().toISOString(),
     };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const failure = classifyFailure(message);
     return {
       status: "failed",
-      summary: error instanceof Error ? error.message : String(error),
+      summary: message,
       text: output.text,
       turns: output.turns || 1,
-      error: error instanceof Error ? error.message : String(error),
+      error: message,
+      errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
       model: sessionResult.capabilities.model?.ref,
       thinkingLevel: sessionResult.capabilities.thinkingLevel,
       startedAt,

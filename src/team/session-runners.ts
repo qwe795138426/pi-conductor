@@ -1,3 +1,4 @@
+import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
 import { createIsolatedWorkerSession } from "../session.ts";
@@ -174,6 +175,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         };
       }
       if (timedOut) {
+        const failure = classifyFailure(`task ${request.task.id} timed out ${collector.describeFailure()}`, true);
         return {
           status: "failed",
           summary: `task ${request.task.id} timed out`,
@@ -181,6 +183,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
           turns: collector.getTurns() || 1,
           timedOut: true,
           error: `worker session timed out after ${request.timeoutMs}ms${collector.describeFailure() ? " (" + collector.describeFailure() + ")" : ""}`,
+          errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
           model: created.capabilities.model?.ref,
           thinkingLevel: created.capabilities.thinkingLevel,
           startedAt,
@@ -200,10 +203,13 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         endedAt: new Date().toISOString(),
       };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failure = classifyFailure(message);
       return {
         status: "failed",
-        summary: error instanceof Error ? error.message : String(error),
-        error: error instanceof Error ? error.message : String(error),
+        summary: message,
+        error: message,
+        errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
         turns: collector.getTurns() || 1,
         model: created.capabilities.model?.ref,
         thinkingLevel: created.capabilities.thinkingLevel,

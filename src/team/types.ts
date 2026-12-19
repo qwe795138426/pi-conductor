@@ -167,6 +167,9 @@ export interface TeamWorkerResult {
   text?: string;
   turns?: number;
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
   timedOut?: boolean;
   model?: string;
   thinkingLevel?: string;
