@@ -1,4 +1,5 @@
 import { taskCategory } from "../model-router.ts";
+import { MessageStore, messageFilePath, formatMessageForPrompt } from "../messaging.ts";
 import { classifyFailure, computeRetryDelayMs, sleepWithAbort } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
@@ -252,6 +253,18 @@ async function runWithTimeout<T>(ctx: EngineContext, promise: Promise<T>, label:
   } finally {
     if (timer) clearTimeout(timer);
     removeAbort?.();
+  }
+}
+
+function drainMessagesFor(ctx: EngineContext, recipient: string): string[] {
+  try {
+    const store = new MessageStore(messageFilePath(ctx.state.runDir), { now: ctx.now });
+    const messages = store.inbox(recipient, { unreadOnly: true });
+    if (messages.length === 0) return [];
+    store.markDelivered(messages.map((message) => message.id), recipient);
+    return messages.map(formatMessageForPrompt);
+  } catch {
+    return [];
   }
 }
 
@@ -554,6 +567,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     feedback: [...task.reviewerFeedback],
     previousSummary: task.lastWorkerSummary,
     tier: task.tier,
+    steering: [...base.steering, ...drainMessagesFor(ctx, `worker:${taskId}`)],
     prompt: "",
   };
 

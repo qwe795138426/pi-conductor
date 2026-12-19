@@ -3,6 +3,7 @@ import { taskCategory } from "../model-router.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 
 import { formatProgressMessage } from "../progress.ts";
+import { MessageStore, messageFilePath, formatMessageForPrompt } from "../messaging.ts";
 import { resolveCapabilityGrants } from "../session.ts";
 import type { RoleGrants, RunProgressUpdate } from "../types.ts";
 import { mergeTaskBranches } from "./merge.ts";
@@ -441,7 +442,18 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       return;
     }
 
-    const initialSteering = mailbox.drainForTask(task.id, waveIndex);
+    let peerMessages: string[] = [];
+    try {
+      const messageStore = new MessageStore(messageFilePath(store.runDir), { now });
+      const incoming = messageStore.inbox(`worker:${task.id}`, { unreadOnly: true });
+      if (incoming.length > 0) {
+        messageStore.markDelivered(incoming.map((message) => message.id), `worker:${task.id}`);
+        peerMessages = incoming.map(formatMessageForPrompt);
+      }
+    } catch {
+      // Mailroom failures must not block task execution.
+    }
+    const initialSteering = [...mailbox.drainForTask(task.id, waveIndex), ...peerMessages];
     const capabilities = taskCapabilities(options);
     const request: TeamWorkerRequest = {
       role: "worker",

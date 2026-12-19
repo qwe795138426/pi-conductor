@@ -67,6 +67,16 @@ pi install ./pi-conductor
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
+### 模型间通信与向上协调
+
+跨模型通信采用“公文流转/邮箱”模型，而不是模型私聊：每个 run 有一个持久化信箱 `messages.jsonl`，消息包含 `id`、`threadId`、`replyTo`、`from`、`to`、`cc`、`kind`、`priority`、`subject`、`body`、`requiresReply`、`status` 和时间戳。
+
+- Worker 默认获得协调工具：`request_help`（向上请求帮助/决策/升级）、`send_message`（给 peer worker/task、planner、reviewer、orchestrator 发正式 memo）、`check_messages`（读取并确认本 worker/task 的消息）。
+- 路由约定：`worker:<taskId>` 表示任务 worker；`task:<taskId>` 是 peer 目标别名；`planner` / `orchestrator` / `reviewer` / `user` 是向上收件人；`all` 是广播。`request_help` 默认发往 `orchestrator` 并抄送 `planner`。
+- 消息按 `critical > urgent > routine` 排序；`request`/`escalation` 默认需要回复；回复通过 `replyTo`/`threadId` 保持线程。
+- Goal 在 worker 启动前会把 `worker:<taskId>` 的未读消息注入 prompt，在 replan 时把 `planner` 收件箱（包括 worker 的求助）注入 planner feedback；Team 在任务启动前同样注入 `worker:<taskId>` 消息并保留 steering mailbox 的 task/wave/broadcast 目标。
+- 所有消息写入 run 目录，可用于审计和后续任务/重试读取；目前还没有独立的实时“打断当前模型请求”通道，worker 需要回复时可在工具调用之间调用 `check_messages`。
+
 ### 长任务进度与取消
 
 `conductor_goal` / `conductor_team` 的 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：

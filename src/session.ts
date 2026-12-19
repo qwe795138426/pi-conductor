@@ -1,10 +1,12 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Type } from "typebox";
 
 import { loadFilteredMcpConfig } from "./mcp-config.ts";
 import { parseRetryAfterHeader } from "./rate-limit.ts";
 import { DEFAULT_RETRY, READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
+import { MessageStore, messageFilePath, formatMessageForPrompt, type AgentMessageKind, type AgentMessagePriority } from "./messaging.ts";
 import { modelRef, resolveThinkingForModel } from "./model-router.ts";
 import {
   type ConductorConfig,
@@ -472,6 +474,104 @@ function sanitizeFilePart(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "session";
 }
 
+function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?: string) {
+  return (pi: { registerTool?(definition: Record<string, unknown>): unknown }) => {
+    if (typeof pi.registerTool !== "function") return;
+    const store = new MessageStore(messageFilePath(artifactDir));
+    const sender = taskId ? `${role}:${taskId}` : role;
+    const priorities = ["routine", "urgent", "critical"] as const;
+    const normalizePriority = (value: unknown): AgentMessagePriority =>
+      typeof value === "string" && (priorities as readonly string[]).includes(value) ? value as AgentMessagePriority : "routine";
+    pi.registerTool({
+      name: "request_help",
+      label: "Request Help",
+      description: "Send a formal upward request for help or coordination to the orchestrator/planner. Returns a message id and thread id; use check_messages for replies.",
+      parameters: Type.Object({
+        question: Type.String({ description: "What help or decision is needed" }),
+        to: Type.Optional(Type.String({ description: "Recipient: orchestrator (default), planner, user, or task:<id>" })),
+        category: Type.Optional(Type.String({ description: "clarification | blocker | permission | escalation | coordination" })),
+        priority: Type.Optional(Type.String({ description: "routine | urgent | critical" })),
+      }),
+      async execute(_id: string, params: Record<string, unknown>) {
+        const body = typeof params.question === "string" ? params.question.trim() : "";
+        if (!body) return { content: [{ type: "text", text: "question is required" }], details: { isError: true } };
+        const message = store.send({
+          from: sender,
+          to: typeof params.to === "string" && params.to.trim() ? params.to.trim() : "orchestrator",
+          cc: ["planner"],
+          kind: params.category === "escalation" ? "escalation" : "request",
+          priority: normalizePriority(params.priority),
+          subject: `Help request from ${sender}`,
+          body,
+          taskId,
+          phase: "execute",
+          requiresReply: true,
+          metadata: { category: typeof params.category === "string" ? params.category : "clarification" },
+        });
+        return {
+          content: [{ type: "text", text: `Request queued (${message.id}, thread ${message.threadId}) to ${message.to}. Continue your task or call check_messages for replies.` }],
+          details: { messageId: message.id, threadId: message.threadId, status: message.status, to: message.to },
+        };
+      },
+    });
+    pi.registerTool({
+      name: "send_message",
+      label: "Send Agent Message",
+      description: "Send a formal memo to a peer worker/task, planner, reviewer, or orchestrator. Messages are persisted in the run mailroom with thread/audit metadata.",
+      parameters: Type.Object({
+        to: Type.String({ description: "Recipient, e.g. task:T2, worker:T2, planner, reviewer, orchestrator, all" }),
+        body: Type.String({ description: "Message body" }),
+        subject: Type.Optional(Type.String({ description: "Short subject" })),
+        kind: Type.Optional(Type.String({ description: "memo | request | response | escalation | decision | broadcast" })),
+        priority: Type.Optional(Type.String({ description: "routine | urgent | critical" })),
+        cc: Type.Optional(Type.Array(Type.String({ description: "CC recipient" }))),
+      }),
+      async execute(_id: string, params: Record<string, unknown>) {
+        const body = typeof params.body === "string" ? params.body.trim() : "";
+        if (!body) return { content: [{ type: "text", text: "body is required" }], details: { isError: true } };
+        const kinds = ["memo", "request", "response", "escalation", "decision", "broadcast"] as const;
+        const kind = typeof params.kind === "string" && (kinds as readonly string[]).includes(params.kind)
+          ? params.kind as AgentMessageKind : "memo";
+        const message = store.send({
+          from: sender,
+          to: typeof params.to === "string" && params.to.trim() ? params.to.trim() : "orchestrator",
+          cc: Array.isArray(params.cc) ? params.cc.filter((item): item is string => typeof item === "string") : [],
+          kind,
+          priority: normalizePriority(params.priority),
+          subject: typeof params.subject === "string" ? params.subject : undefined,
+          body,
+          taskId,
+          phase: "execute",
+          requiresReply: kind === "request" || kind === "escalation",
+        });
+        return {
+          content: [{ type: "text", text: `Message queued (${message.id}, thread ${message.threadId}) to ${message.to}.` }],
+          details: { messageId: message.id, threadId: message.threadId, status: message.status, to: message.to },
+        };
+      },
+    });
+    pi.registerTool({
+      name: "check_messages",
+      label: "Check Messages",
+      description: "Read messages addressed to this worker/task from the run mailroom. Marks returned messages as delivered.",
+      parameters: Type.Object({
+        unreadOnly: Type.Optional(Type.Boolean({ description: "Only queued messages (default true)" })),
+        threadId: Type.Optional(Type.String({ description: "Filter by thread id" })),
+      }),
+      async execute(_id: string, params: Record<string, unknown>) {
+        const messages = store.inbox(sender, { unreadOnly: params.unreadOnly !== false }).filter((message) =>
+          !(typeof params.threadId === "string" && params.threadId.trim() && message.threadId !== params.threadId.trim())
+        );
+        if (messages.length > 0) store.markDelivered(messages.map((message) => message.id), sender);
+        return {
+          content: [{ type: "text", text: messages.length > 0 ? messages.map(formatMessageForPrompt).join("\n") : "No messages." }],
+          details: { messages: messages.map((message) => ({ id: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind, priority: message.priority, subject: message.subject, body: message.body, requiresReply: message.requiresReply })) },
+        };
+      },
+    });
+  };
+}
+
 export async function createIsolatedWorkerSession(options: WorkerSessionOptions): Promise<CreatedWorkerSession> {
   const sdk = options.sdk ?? ((await import("@earendil-works/pi-coding-agent")) as unknown as PiSdkLike);
   if (typeof sdk.createAgentSession !== "function") {
@@ -540,6 +640,11 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     thinkingLevel = resolveThinkingForModel(model, tier, config, role).effective;
   }
 
+  const messagingTools = options.artifactDir ? ["request_help", "send_message", "check_messages"] : [];
+  if (messagingTools.length > 0) {
+    grants.tools = dedupe([...grants.tools, ...messagingTools]);
+    grants.directTools = dedupe([...grants.directTools, ...messagingTools]);
+  }
   const modelCapabilities: EffectiveCapabilities = {
     ...grants,
     role,
@@ -550,12 +655,19 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     cwd,
     systemPromptSource: options.systemPrompt ? "provided" : "generated",
   };
-  const systemPrompt = options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities);
+  const baseSystemPrompt = options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities);
+  const systemPrompt = messagingTools.length > 0
+    ? baseSystemPrompt + "\nCoordination tools: request_help, send_message, check_messages. Use request_help for upward help/escalation, send_message for peer coordination, check_messages to read replies."
+    : baseSystemPrompt;
 
   let resourceLoader = options.resourceLoader as ResourceLoaderLike | undefined;
+  let hasInlineExtensions = false;
   if (!resourceLoader) {
     if (sdk.DefaultResourceLoader) {
       const extensionFactories: unknown[] = [];
+      if (messagingTools.length > 0 && options.artifactDir) {
+        extensionFactories.push(createWorkerMessagingFactory(options.artifactDir, role, options.taskId));
+      }
       if (grants.mcpToolPatterns.length > 0 && typeof sdk.createMcpExtension === "function") {
         extensionFactories.push(sdk.createMcpExtension({
           loadConfig: () => loadFilteredMcpConfig({ agentDir, cwd, projectTrusted: options.projectTrusted === true, grants }),
@@ -580,6 +692,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
           });
         });
       }
+      hasInlineExtensions = extensionFactories.length > 0;
       const hasGrantedExtensions = grants.extensions.length > 0 || extensionFactories.length > 0;
       const loaderOptions: Record<string, unknown> = {
         cwd,
@@ -617,7 +730,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   const diagnostics = extractDiagnostics(result.extensionsResult);
   let capabilitiesPath: string | undefined;
   try {
-    if ((grants.mcpToolPatterns.length > 0 || grants.extensions.length > 0) && typeof result.session.bindExtensions === "function") {
+    if ((grants.mcpToolPatterns.length > 0 || grants.extensions.length > 0 || hasInlineExtensions) && typeof result.session.bindExtensions === "function") {
       try {
         await result.session.bindExtensions({});
       } catch (error) {
