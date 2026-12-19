@@ -57,6 +57,7 @@ const TIER_CONFIG_KEYS = [
   "exclude",
   "include",
   "modelThinking",
+  "providerInclude",
   "modelCooldownMs",
 ] as const;
 const ROLE_CONFIG_KEYS = ["tier", "thinking", "tools", "mcp", "network", "readOnly", "extensions"] as const;
@@ -75,6 +76,7 @@ const ROUTING_KEYS = [
   "exclude",
   "include",
   "modelThinking",
+  "providerInclude",
   "modelCooldownMs",
 ] as const;
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
@@ -196,6 +198,7 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   priority: [],
   exclude: [],
   modelThinking: {},
+  providerInclude: {},
   modelCooldownMs: 300000,
 };
 
@@ -468,6 +471,16 @@ export function validateConfigObject(
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
       if ("exclude" in value.routing) checkStringArray(value.routing.exclude, "routing.exclude", issues);
       if ("include" in value.routing) checkStringArray(value.routing.include, "routing.include", issues);
+      if ("providerInclude" in value.routing) {
+        if (!isPlainObject(value.routing.providerInclude)) {
+          issues.push("routing.providerInclude: expected an object");
+        } else {
+          for (const [provider, models] of Object.entries(value.routing.providerInclude)) {
+            if (!provider.trim()) issues.push("routing.providerInclude: provider key must be non-empty");
+            checkStringArray(models, `routing.providerInclude.${provider}`, issues);
+          }
+        }
+      }
       if ("modelThinking" in value.routing) {
         if (!isPlainObject(value.routing.modelThinking)) {
           issues.push("routing.modelThinking: expected an object");

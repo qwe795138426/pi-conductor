@@ -111,3 +111,19 @@ test("modelThinking overrides tier defaults per model", async () => {
   config.tiers.strong.thinking = "max";
   assert.equal(resolveThinkingForModel(other, "strong", config, "worker").effective, "max");
 });
+
+test("providerInclude restricts models only for the configured provider", async () => {
+  const { AdaptiveModelRouter } = await import("../src/model-router.ts");
+  const { FakeRegistry, fakeModel } = await import("./helpers/fakes.ts");
+  const config = defaultConfig();
+  config.routing.providerInclude = { sub2api: ["gpt-6.3-astra"] };
+  const registry = new FakeRegistry([
+    fakeModel("sub2api", "gpt-6.2-astra"),
+    fakeModel("sub2api", "gpt-6.3-astra"),
+    fakeModel("other", "any-model"),
+  ]);
+  const router = new AdaptiveModelRouter({ config, registry });
+  const selected = await Promise.all(["fast", "standard", "strong"].map((tier) => router.resolveModelForTier(tier as "fast" | "standard" | "strong")));
+  assert.ok(selected.every((model) => `${model.provider}/${model.id}` === "sub2api/gpt-6.3-astra" || `${model.provider}/${model.id}` === "other/any-model"));
+  assert.ok(selected.some((model) => `${model.provider}/${model.id}` === "sub2api/gpt-6.3-astra"));
+});

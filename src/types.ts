@@ -128,6 +128,8 @@ export interface RoutingConfig {
   include?: string[];
   /** Per-model thinking overrides keyed by provider/model, model id, provider, or glob. */
   modelThinking?: Record<string, ThinkingLevel>;
+  /** Optional per-provider allow-list of model patterns; providers not listed keep default access. */
+  providerInclude?: Record<string, string[]>;
   /** Cooldown after a transient model failure before retrying that model. */
   modelCooldownMs: number;
 }

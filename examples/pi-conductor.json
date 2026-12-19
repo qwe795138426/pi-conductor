@@ -149,6 +149,7 @@
     "exclude": [],
     "include": [],
     "modelThinking": {},
+    "providerInclude": {},
     "modelCooldownMs": 300000
   },
   "rateLimits": {

@@ -120,7 +120,12 @@ export function isModelExcluded(model: Pick<ModelDescriptor, "provider" | "id">,
 
 export function isModelAllowed(model: Pick<ModelDescriptor, "provider" | "id">, config: ConductorConfig): boolean {
   const include = config.routing.include ?? [];
-  return include.length === 0 || include.some((pattern) => matchesModelPattern(model, pattern));
+  if (include.length > 0 && !include.some((pattern) => matchesModelPattern(model, pattern))) return false;
+  const providerInclude = config.routing.providerInclude?.[model.provider];
+  if (providerInclude && providerInclude.length > 0) {
+    return providerInclude.some((pattern) => matchesModelPattern(model, pattern) || matchesModelPattern(model, `${model.provider}/${pattern}`));
+  }
+  return true;
 }
 
 export function meetsTierRequirements(
