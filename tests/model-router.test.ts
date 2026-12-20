@@ -499,6 +499,17 @@ test("virtual model definitions expose conductor/auto and role aliases with stic
   assert.equal(review.state?.tier, "standard");
 });
 
+test("model tier overrides beat family names across providers without replacing preferences", async () => {
+  const config = defaultConfig();
+  config.routing.modelTiers = {"*/qwen3.8-max":"standard", "*/qwen-3.8-max":"standard", "*/gpt-6.2-sol":"standard"};
+  for (const id of ["qwen3.8-max", "Qwen-3.8-Max", "gpt-6.2-sol"]) {
+    const registry = new FakeRegistry([fakeModel("a",id,{tags:["strong"]}),fakeModel("z","astra")]);
+    const router = new AdaptiveModelRouter({config,registry});
+    assert.equal((await router.resolveModelForTier("strong")).id,"astra");
+    assert.equal((await router.resolveModelForTier("standard")).id,id);
+  }
+});
+
 test("model metadata never leaks pricing into routing decisions", async () => {
   const config = defaultConfig();
   const registry = new FakeRegistry([

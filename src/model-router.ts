@@ -413,7 +413,14 @@ function compareRank(a: number, b: number): number {
 }
 
 // Explicit preferences win. Unknown families start in the middle pool.
-function inferredTier(model: ModelDescriptor): TierName {
+function inferredTier(model: ModelDescriptor, config: ConductorConfig): TierName {
+  const overrides = config.routing.modelTiers ?? {};
+  for (const key of [modelRef(model), model.id]) {
+    if (Object.hasOwn(overrides,key)) return overrides[key];
+  }
+  for (const [pattern,tier] of Object.entries(overrides)) {
+    if (matchesAccess(model,pattern,true)) return tier;
+  }
   const tags = (model.tags ?? []).map(tag => tag.toLowerCase());
   for (const tier of TIER_NAMES) if (tags.includes(tier)) return tier;
   const words = (model.id + " " + (model.name ?? "")).toLowerCase().split(/[^a-z0-9]+/);
@@ -456,7 +463,7 @@ export function rankModelsForTier(
       requirementsReasons: requirement.reasons,
     });
   }
-  const distance = (model: ModelDescriptor) => Math.abs(TIER_INDEX[inferredTier(model)] - TIER_INDEX[tier]);
+  const distance = (model: ModelDescriptor) => Math.abs(TIER_INDEX[inferredTier(model, config)] - TIER_INDEX[tier]);
   ranked.sort((a, b) => {
     return (
       compareRank(a.preferRank, b.preferRank) ||
@@ -863,9 +870,9 @@ export class AdaptiveModelRouter {
           ? available.find(other => other.model.id !== first.model.id &&
               other.availabilityRank === first.availabilityRank && other.priorityRank === first.priorityRank &&
               other.preferRank === first.preferRank &&
-              Math.abs(TIER_INDEX[inferredTier(other.model)] - TIER_INDEX[candidateTier]) ===
-              Math.abs(TIER_INDEX[inferredTier(first.model)] - TIER_INDEX[candidateTier]) &&
-              TIER_INDEX[inferredTier(other.model)] >= TIER_INDEX[inferredTier(first.model)])
+              Math.abs(TIER_INDEX[inferredTier(other.model, this.config)] - TIER_INDEX[candidateTier]) ===
+              Math.abs(TIER_INDEX[inferredTier(first.model, this.config)] - TIER_INDEX[candidateTier]) &&
+              TIER_INDEX[inferredTier(other.model, this.config)] >= TIER_INDEX[inferredTier(first.model, this.config)])
           : undefined;
         return { model: (peer ?? first).model, tier: candidateTier };
       }

@@ -72,6 +72,7 @@ const ROUTING_KEYS = [
   "exclude",
   "include",
   "modelThinking",
+  "modelTiers",
   "providerInclude",
   "modelCooldownMs",
 ] as const;
@@ -194,6 +195,7 @@ export const DEFAULT_ROUTING: RoutingConfig = {
   priority: [],
   exclude: [],
   modelThinking: {},
+  modelTiers: {},
   providerInclude: {},
   modelCooldownMs: 300000,
 };
@@ -474,6 +476,14 @@ export function validateConfigObject(
           for (const [provider, models] of Object.entries(value.routing.providerInclude)) {
             if (!provider.trim()) issues.push("routing.providerInclude: provider key must be non-empty");
             checkStringArray(models, `routing.providerInclude.${provider}`, issues);
+          }
+        }
+      }
+      if ("modelTiers" in value.routing) {
+        if (!isPlainObject(value.routing.modelTiers)) issues.push("routing.modelTiers: expected an object");
+        else for (const [pattern,tier] of Object.entries(value.routing.modelTiers)) {
+          if (!pattern.trim() || !TIER_NAMES.includes(tier as typeof TIER_NAMES[number])) {
+            issues.push(`routing.modelTiers.${pattern}: expected non-empty pattern and fast, standard or strong`);
           }
         }
       }
