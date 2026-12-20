@@ -69,6 +69,14 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
       if (failFirst) runner.steerRun("Keep API v2", event.runId);
       else runner.replyToRequest(event.runId, event.message.match(/msg-[a-f0-9-]+/)![0], "Keep API v2");
     }});
+    const work = readFileSync(path.join(result.runDir,"work.log"),"utf8");
+    assert.match(work,/worker · 请求模型/);
+    assert.match(work,/worker · 调用 · write/);
+    assert.match(work,/worker · 调用 · request_help/);
+    assert.match(work,/worker · 完成 · request_help/);
+    assert.match(work,/worker · 完成 · write/);
+    assert.match(work,/reviewer · 模型已回复/);
+    assert.doesNotMatch(work,/Which API version|Keep API v2|running \d+s|wrote file/);
     assert.equal(questions.length,1);
     assert.match(questions[0],/Which API version/);
     assert.equal(prompts[failFirst ? 3 : 2].split("Keep API v2").length,2);

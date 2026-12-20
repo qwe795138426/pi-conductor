@@ -12,7 +12,7 @@ export async function verifyRpc(root, extension) {
   const agent = path.join(cwd, 'agent');
   mkdirSync(agent, {recursive:true});
   const replies = [
-    ['conductor_goal', {goal:'write result.txt',taskTimeoutMs:8000,maxDurationMs:20000}],
+    ['conductor_goal', {goal:'write result.txt',taskTimeoutMs:16000,maxDurationMs:25000}],
     JSON.stringify({ tasks:[{id:'test',title:'write result',acceptanceCriteria:['result exists'],risk:'low',predictedFiles:['result.txt']}] }),
     ['write', {path:'result.txt',content:'passed'}],
     'TASK_RESULT:\nstatus: done\nsummary: wrote result',
@@ -26,6 +26,8 @@ export async function verifyRpc(root, extension) {
     for await (const chunk of request) raw += chunk;
     const input = JSON.parse(raw);
     const reply = replies[count++] ?? 'unexpected request';
+    // Keep a real worker waiting across two successive heartbeat ticks.
+    if (count === 4) await new Promise(resolve => setTimeout(resolve, 10800));
     const tool = Array.isArray(reply);
     const delta = tool ? {tool_calls:[{index:0,id:'call_'+count,type:'function',function:{name:reply[0],arguments:JSON.stringify(reply[1])}}]} : {content:reply};
     response.writeHead(200, {'Content-Type':'text/event-stream'});
@@ -53,9 +55,21 @@ export async function verifyRpc(root, extension) {
     try {
       pi.stdin.write(JSON.stringify({id:'qa',type:'prompt',message:'Run local smoke test'})+'\n');
       let status;
+      let ticks = 0;
       for await (const line of createInterface({input:pi.stdout})) {
         const event = JSON.parse(line);
         if (event.type === 'response') assert.ok(event.success,event.error);
+        if (event.type === 'tool_execution_update' && event.toolName === 'conductor_goal') {
+          const partial = event.partialResult;
+          if (partial?.details?.progress?.type === 'heartbeat') {
+            ticks++;
+            const text = partial.content[0].text;
+            assert.equal(text.match(/running \d+s/g)?.length,1,text);
+            assert.match(text,/worker.*完成.*write/);
+            assert.ok(partial.details.recentWork.length <= 5);
+            assert.doesNotMatch(text,/passed|write result.txt/);
+          }
+        }
         if (event.type === 'tool_execution_end' && event.toolName === 'conductor_goal') {
           assert.ok(!event.isError,JSON.stringify(event.result?.content));
           status = event.result?.details?.status;
@@ -63,6 +77,7 @@ export async function verifyRpc(root, extension) {
         if (event.type === 'agent_end') break;
       }
       assert.equal(status,'complete');
+      assert.ok(ticks >= 2, 'expected two live heartbeats, received ' + ticks);
       assert.equal(count,replies.length);
       assert.equal(readFileSync(path.join(cwd,'result.txt'),'utf8'),'passed');
       console.log('RPC goal verified with local provider, write tool and independent review');

@@ -170,7 +170,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       sdk: options.sdk,
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.`,
     });
-    const collector = collectSessionText(created.session, options.onActivity, request.remainingTurns ?? options.config.budgets.maxTurnsPerTask);
+    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"worker", taskId:request.task.id}), request.remainingTurns ?? options.config.budgets.maxTurnsPerTask);
     const messageBus = request.artifactDir && typeof created.session.steer === "function"
       ? getMessageBus(messageFilePath(request.artifactDir))
       : undefined;
@@ -281,7 +281,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       systemPrompt:
         "You are a pi-conductor semantic merge arbiter. Resolve overlapping edits in the git working tree, preserve both intents, stage resolved files, and leave no unmerged paths. Do not create unrelated changes.",
     });
-    const collector = collectSessionText(created.session, options.onActivity);
+    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"arbiter", taskId:request.taskId}));
     try {
       const { timedOut, aborted } = await promptSession(
         created.session,

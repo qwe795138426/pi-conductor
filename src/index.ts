@@ -164,6 +164,25 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       cwd: initialCwd,
     });
   const router: AdaptiveModelRouter = orchestrator.getRouter();
+
+  function liveProgress(onUpdate?: (value: unknown) => void) {
+    const progress = createToolProgressReporter({ onUpdate });
+    let lastProgress: RunProgressUpdate | undefined;
+    const reportProgress = (update: RunProgressUpdate) => {
+      if (!["heartbeat", "help_requested", "agent_message"].includes(update.type)) lastProgress = update;
+      progress.onProgress(update);
+    };
+    const stopHeartbeat = onUpdate ? startHeartbeat({
+      intervalMs: extensionOptions.heartbeatIntervalMs,
+      getStatus: () => {
+        const active = lastProgress?.runId ? orchestrator.getActiveRun(lastProgress.runId) : undefined;
+        return active && {runId:active.runId, mode:active.mode, startedAt:active.startedAt,
+          lastUpdate:lastProgress, activity:orchestrator.getActiveRunActivity(active.runId)};
+      },
+      onUpdate: progress.onProgress,
+    }) : () => {};
+    return {progress, reportProgress, stopHeartbeat};
+  }
   let virtualModels = registerVirtualModels(pi, config, router);
   let activeCtx: ExtensionContextLike | undefined;
   let widget: { update: (snapshot: TuiSnapshot) => void; close: () => void } | undefined;
@@ -525,7 +544,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
 
       // status (default)
       refreshWidget();
+      const selectedRun = orchestrator.getActiveRun(rest || undefined);
       const lines = [
+        ...(selectedRun ? [selectedRun.runId, ...orchestrator.getRecentWork(selectedRun.runId)] : []),
         `pi-conductor config: user=${loadedState.loaded.sources.user} project=${loadedState.loaded.sources.project}`,
         `virtual models: ${virtualModels.registered.join(", ") || "none"}`,
         ...orchestrator.formatStatusLines({ runLimit: 5, routingLimit: 5 }),
@@ -622,22 +643,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       }),
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
-        const progress = createToolProgressReporter({ onUpdate });
-        let lastProgress: RunProgressUpdate | undefined;
-        const reportProgress = (update: RunProgressUpdate) => {
-          lastProgress = update;
-          progress.onProgress(update);
-        };
-        const stopHeartbeat = typeof onUpdate === "function"
-          ? startHeartbeat({
-              intervalMs: extensionOptions.heartbeatIntervalMs,
-              getStatus: () => {
-                const active = lastProgress?.runId ? orchestrator.getActiveRun(lastProgress.runId) : undefined;
-                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress, activity: orchestrator.getActiveRunActivity(active.runId) } : undefined;
-              },
-              onUpdate: reportProgress,
-            })
-          : () => {};
+        const { progress, reportProgress, stopHeartbeat } = liveProgress(onUpdate);
         try {
           const goal = typeof params.goal === "string" ? params.goal.trim() : "";
           if (!goal) return errorResult("goal is required");
@@ -705,22 +711,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       }),
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
-        const progress = createToolProgressReporter({ onUpdate });
-        let lastProgress: RunProgressUpdate | undefined;
-        const reportProgress = (update: RunProgressUpdate) => {
-          lastProgress = update;
-          progress.onProgress(update);
-        };
-        const stopHeartbeat = typeof onUpdate === "function"
-          ? startHeartbeat({
-              intervalMs: extensionOptions.heartbeatIntervalMs,
-              getStatus: () => {
-                const active = lastProgress?.runId ? orchestrator.getActiveRun(lastProgress.runId) : undefined;
-                return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress, activity: orchestrator.getActiveRunActivity(active.runId) } : undefined;
-              },
-              onUpdate: reportProgress,
-            })
-          : () => {};
+        const { progress, reportProgress, stopHeartbeat } = liveProgress(onUpdate);
         try {
           if (!Array.isArray(params.tasks)) return errorResult("tasks must be an array");
           const options: OrchestratorTeamOptions = {
@@ -778,7 +769,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           refreshWidget();
           const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
           const active = orchestrator.getActiveRun(runId);
+          const recentWork = active ? orchestrator.getRecentWork(active.runId) : [];
           const lines = [
+            ...recentWork,
             ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5 }),
             ...(active ? [`active run: ${active.runId} mode=${active.mode} paused=${active.controller.isPaused()} cancelled=${active.controller.isCancelled()}`] : []),
             ...(dashboard ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
@@ -786,6 +779,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           return {
             content: [{ type: "text", text: lines.join("\n") }],
             details: {
+              recentWork,
               activeRuns: orchestrator.listActiveRuns().map((run) => ({ runId: run.runId, mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() })),
               recentRuns: orchestrator.listRuns(8).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
               usage: orchestrator.getUsage().summary(),
@@ -859,10 +853,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           else if (action === "resume") {
             run = orchestrator.resumeRun(runId);
             if (!run && runId) {
-              const progress = createToolProgressReporter({ onUpdate: _onUpdate });
+              const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
               try {
                 const result = await orchestrator.resumePausedGoal(runId, {
-                  cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? progress.onProgress : undefined, commit: params.commit === true,
+                  cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
                 });
                 refreshWidget();
                 return {
@@ -870,16 +864,17 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
                   details: { ok: result.state.status === "complete", action, runId, mode: "goal", status: result.state.status, reportPath: result.reportPath },
                 };
               } finally {
+                stopHeartbeat();
                 progress.flush();
                 progress.dispose();
               }
             }
           }
           else if (action === "continue") {
-            const progress = createToolProgressReporter({ onUpdate: _onUpdate });
+            const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
             try {
               const result = await orchestrator.continueGoal(runId, {
-                cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? progress.onProgress : undefined, commit: params.commit === true,
+                cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
               });
               refreshWidget();
               return {
@@ -887,6 +882,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
                 details: { ok: result.state.status === "complete", action, runId: result.state.runId, mode: "goal", status: result.state.status, reportPath: result.reportPath, statePath: result.statePath },
               };
             } finally {
+              stopHeartbeat();
               progress.flush();
               progress.dispose();
             }

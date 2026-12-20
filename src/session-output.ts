@@ -85,9 +85,11 @@ export class SessionOutput {
       }
       return;
     }
+    if (record.type === "turn_start") this.activity("turn_start");
     if (record.type === "turn_end") this.turns++;
     if (record.type === "tool_execution_start" || record.type === "tool_execution_end") {
-      this.activity("tool", typeof record.toolName === "string" ? record.toolName : undefined);
+      const kind = record.type === "tool_execution_start" ? "tool_start" : record.isError ? "tool_failed" : "tool_end";
+      this.activity(kind, typeof record.toolName === "string" ? record.toolName : undefined);
       return;
     }
     if (record.type === "message_update") {

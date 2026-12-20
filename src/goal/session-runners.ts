@@ -134,7 +134,7 @@ async function runSession(
     systemPrompt: `You are the pi-conductor ${role}. Follow the requested output contract precisely. Work in ${request.cwd}.`,
   });
 
-  const output = new SessionOutput((event) => options.onActivity?.(event));
+  const output = new SessionOutput(event => options.onActivity?.({...event, role, taskId}));
   const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
   const recipient = taskId ? `${role}:${taskId}` : role;
   const messageBus = request.artifactDir && typeof sessionResult.session.steer === "function"

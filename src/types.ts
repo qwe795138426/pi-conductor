@@ -271,12 +271,15 @@ export interface RoutingDecision {
 
 /** Bounded, non-sensitive progress update emitted by goal/team engines. */
 export interface RunActivityEvent {
+  role?: string;
+  taskId?: string;
   kind: string;
   at?: string;
   detail?: string;
 }
 
 export interface RunProgressUpdate {
+  recentWork?: string[];
   type: string;
   message: string;
   runId: string;

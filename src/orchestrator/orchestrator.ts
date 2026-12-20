@@ -1,4 +1,5 @@
-import { realpathSync, writeFileSync } from "node:fs";
+import { sanitizeProgressText } from "../progress.ts";
+import { appendFileSync, constants, openSync, closeSync, realpathSync, writeFileSync } from "node:fs";
 import { lockCheckpoint } from "../checkout-lock.ts";
 import path from "node:path";
 
@@ -232,6 +233,8 @@ export class Orchestrator {
     if (!entry) return;
     this.activeRuns.delete(runId);
     this.runActivity.delete(runId);
+    this.workFeeds.delete(runId);
+    this.recentWork.delete(runId);
     this.emit({ type: "run_finished", runId, mode: entry.mode, message: `${entry.mode} run ${runId} finished` });
   }
 
@@ -244,6 +247,9 @@ export class Orchestrator {
     if (event.phase) current.phase = event.phase;
     if (event.taskId) current.taskId = event.taskId;
     if (event.message) current.message = event.message;
+    if (event.kind && event.kind !== "model_activity" && event.kind !== "progress") {
+      this.workFeeds.get(runId)?.({...event, kind:event.kind});
+    }
   }
 
   getActiveRunActivity(runId?: string): RunActivity | undefined {
@@ -285,6 +291,46 @@ export class Orchestrator {
     run.controller.cancel(reason);
     this.emit({ type: "run_cancelled", runId: run.runId, mode: run.mode, message: reason ?? `cancelled ${run.runId}` });
     return run;
+  }
+
+  private readonly workFeeds = new Map<string, (event: import("../types.ts").RunActivityEvent) => void>();
+  private readonly recentWork = new Map<string, string[]>();
+
+  getRecentWork(runId: string): string[] {
+    return [...(this.recentWork.get(runId) ?? [])];
+  }
+
+  private workReporter(runId: string, mode: "goal" | "team", dir: string, callback?: (update: RunProgressUpdate) => void) {
+    const recent: string[] = [];
+    this.recentWork.set(runId, recent);
+    let latest: RunProgressUpdate | undefined;
+    const publish = (update: RunProgressUpdate) => {
+      const at = this.now().toISOString();
+      const message = sanitizeProgressText(update.message, 100);
+      const line = at.slice(11,19) + " " + message;
+      recent.push(line);
+      if (recent.length > 5) recent.shift();
+      try {
+        const fd = openSync(path.join(dir,"work.log"), constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+        try { appendFileSync(fd, at + " " + message + "\n"); } finally { closeSync(fd); }
+      } catch { /* Logging must not interrupt the run. */ }
+      const snapshot = {...update, recentWork:[...recent]};
+      try { callback?.(snapshot); } catch { /* UI disconnected */ }
+      this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
+    };
+    const actions: Record<string,string> = {tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_response:"模型已回复", turn_start:"请求模型"};
+    this.workFeeds.set(runId, event => {
+      const action = actions[event.kind];
+      if (!action) return;
+      const tool = event.kind.startsWith("tool_") ? event.detail : undefined;
+      const message = [event.taskId,event.role,action,tool].filter(Boolean).join(" · ");
+      publish({...latest,runId,mode,taskId:event.taskId,type:event.kind,message:sanitizeProgressText(message)});
+    });
+    return (update: RunProgressUpdate) => {
+      this.recordActivity(runId,{kind:"progress",phase:update.phase,taskId:update.taskId,message:update.message});
+      latest = update;
+      publish(update);
+    };
   }
 
   private readonly runBuses = new Map<string, MessageBus>();
@@ -423,28 +469,12 @@ export class Orchestrator {
           };
         },
       });
-    const progressCallback = options.onProgress;
-    const onProgress = progressCallback
-      ? (update: RunProgressUpdate): void => {
-          this.recordActivity(runId, { kind: "progress", at: this.now().toISOString(), phase: update.phase, taskId: update.taskId, message: update.message });
-          try {
-            progressCallback(update);
-          } catch {
-            // Progress listeners must not break orchestration.
-          }
-          this.emit({
-            type: "run_progress",
-            runId,
-            mode: "goal",
-            message: update.message,
-            details: { ...update },
-          });
-        }
-      : undefined;
+    const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
+      runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
-    const disconnect = this.connectRun(runId, "goal", resolveGoalRunDir({ cwd, runId, config: this.config,
-      runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot }), onProgress);
+    const disconnect = this.connectRun(runId, "goal", runDir, options.onProgress);
+    const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress);
     this.trackRun({ runId, mode: "goal", controller, cwd });
     try {
       const runOptions = {
@@ -616,28 +646,12 @@ export class Orchestrator {
       worker ??= runners.worker;
       arbiter ??= runners.arbiter;
     }
-    const progressCallback = options.onProgress;
-    const onProgress = progressCallback
-      ? (update: RunProgressUpdate): void => {
-          this.recordActivity(runId, { kind: "progress", at: this.now().toISOString(), phase: update.phase, taskId: update.taskId, message: update.message });
-          try {
-            progressCallback(update);
-          } catch {
-            // Progress listeners must not break orchestration.
-          }
-          this.emit({
-            type: "run_progress",
-            runId,
-            mode: "team",
-            message: update.message,
-            details: { ...update },
-          });
-        }
-      : undefined;
+    const runDir = resolveTeamRunDir({ repoRoot, runId, config: this.config,
+      runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
-    const disconnect = this.connectRun(runId, "team", resolveTeamRunDir({ repoRoot, runId, config: this.config,
-      runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot }), onProgress);
+    const disconnect = this.connectRun(runId, "team", runDir, options.onProgress);
+    const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
       const result = await runTeam({
