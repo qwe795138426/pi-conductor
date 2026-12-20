@@ -1,15 +1,20 @@
 import type { RetryConfig } from "./types.ts";
 
 export interface FailureClassification {
-  code: "auth_failed" | "quota_exhausted" | "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
+  code: "tool_protocol" | "auth_failed" | "quota_exhausted" | "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
   retryable: boolean;
   retryAfterMs?: number;
+}
+
+export function isToolProtocolFailure(message?: string): boolean {
+  return /could not execute tool call(?:\(s\)|s)?:\s*the reply used a tool-call format this model channel does not support|unsupported[_ -]tool[_ -]call[_ -]format|malformed_function_call/i.test(message ?? "");
 }
 
 export function classifyFailure(message?: string, timedOut = false): FailureClassification {
   const text = message ?? "";
   const retryAfterMs = extractRetryAfterMs(text);
   if (/cancel(?:led|ed)|abort(?:ed)?/i.test(text)) return { code: "cancelled", retryable: false };
+  if (isToolProtocolFailure(text)) return {code:"tool_protocol",retryable:true};
   if (isQuotaExhausted(text)) return { code: "quota_exhausted", retryable: true };
   if (isAuthFailure(text)) return { code: "auth_failed", retryable: true };
   if (isRateLimitError(text)) return { code: "rate_limit", retryable: true, retryAfterMs };

@@ -1,3 +1,4 @@
+import { ResourceScheduler } from "./resources.ts";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
@@ -715,6 +716,7 @@ export class AdaptiveModelRouter {
   private readonly sessions: Map<string, RouterSessionState>;
   private readonly decisions: RoutingDecision[] = [];
   private readonly modelCooldowns = new Map<string, number>();
+  private previewOnly = false;
   private readonly modelHealth = new Map<string, ModelHealthEntry>();
   private healthPath?: string;
 
@@ -874,7 +876,12 @@ export class AdaptiveModelRouter {
               Math.abs(TIER_INDEX[inferredTier(first.model, this.config)] - TIER_INDEX[candidateTier]) &&
               TIER_INDEX[inferredTier(other.model, this.config)] >= TIER_INDEX[inferredTier(first.model, this.config)])
           : undefined;
-        return { model: (peer ?? first).model, tier: candidateTier };
+        const preferred = peer ?? first;
+        const peers = available.filter(other =>
+          other.availabilityRank === preferred.availabilityRank && other.priorityRank === preferred.priorityRank &&
+          other.preferRank === preferred.preferRank && (!peer || other.model.id !== first.model.id) &&
+          inferredTier(other.model,this.config) === inferredTier(preferred.model,this.config));
+        return {model:this.previewOnly ? preferred.model : ResourceScheduler.choose(peers).model,tier:candidateTier};
       }
       tried.push(`${candidateTier}:${available.length}`);
     }
@@ -1325,6 +1332,7 @@ export class AdaptiveModelRouter {
       registry: this.registry, metrics: this.metrics, now: this.now,
       config: { ...this.config, routing: { ...this.config.routing, recordDecisions: false } },
     });
+    isolated.previewOnly = true;
     for (const [ref, until] of this.modelCooldowns) isolated.modelCooldowns.set(ref, until);
     return isolated.route(input);
   }

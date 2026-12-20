@@ -1,4 +1,4 @@
-import { classifyFailure, isAuthFailure, isConcurrencyLimit, isQuotaExhausted } from "./retry.ts";
+import { classifyFailure, isAuthFailure, isConcurrencyLimit, isQuotaExhausted, isToolProtocolFailure } from "./retry.ts";
 
 function stopBackoff(error?: string): boolean {
   return isQuotaExhausted(error) || isAuthFailure(error);
@@ -7,7 +7,7 @@ function stopBackoff(error?: string): boolean {
 function safeFailure(error?: string): string {
   const status = error?.match(/\b(?:401|403|429|5\d\d)\b/)?.[0];
   const code = classifyFailure(error).code;
-  const label = isConcurrencyLimit(error) ? "并发受限" : code === "quota_exhausted" ? "额度耗尽" : code === "auth_failed" ? "认证失败" :
+  const label = code === "tool_protocol" ? "工具调用格式不兼容" : isConcurrencyLimit(error) ? "并发受限" : code === "quota_exhausted" ? "额度耗尽" : code === "auth_failed" ? "认证失败" :
     code === "rate_limit" ? "请求限流" : code === "timeout" ? "超时" : code;
   return [status,label].filter(Boolean).join(" ");
 }
@@ -124,6 +124,12 @@ export class SessionOutput {
     if (message?.role !== "assistant") return;
     if (typeof message.stopReason === "string") this.lastStopReason = message.stopReason;
     this.failed = message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "length";
+    const warning = typeof message.content === "string" ? message.content : Array.isArray(message.content)
+      ? message.content.filter(b=>b?.type === "text").map(b=>b.text).join("") : "";
+    if (!this.failed && /^(?:⚠️?\s*)?could not execute tool call/i.test(warning.trim()) && isToolProtocolFailure(warning)) {
+      this.failed = true;
+      this.lastError = "unsupported_tool_call_format";
+    }
     if (this.failed) {
       const messageError = typeof message.errorMessage === "string" && message.errorMessage.trim() ? message.errorMessage : undefined;
       this.lastError = messageError ?? this.lastError ?? "assistant turn ended with " + (this.lastStopReason ?? "error");

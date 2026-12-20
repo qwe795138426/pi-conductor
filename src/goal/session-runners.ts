@@ -116,8 +116,11 @@ async function runSession(
   const selected = await selectModel(options, role, { ...request, prompt: promptText }, taskId, reworkAttempt);
   const readOnlyRole = role === "planner" || role === "reviewer" || role === "goal-reviewer";
   const roleOverride = roleOverrideFor(options, role);
-  const capabilityOverrides: Partial<RoleConfig> | undefined =
-    readOnlyRole || roleOverride
+  const inspectOnly = (role === "worker" || role === "reviewer") && (request as WorkerRequest).task.readOnly;
+  const capabilityOverrides: Partial<RoleConfig> | undefined = inspectOnly ? {
+    ...roleOverride, readOnly:true, network:false, mcp:[], extensions:[],
+    tools:(roleOverride?.tools ?? request.capabilities?.tools ?? options.config.roles[role].tools ?? []).filter(t=>["read","grep","find","ls"].includes(t)),
+  } : readOnlyRole || roleOverride
       ? { ...(roleOverride ?? {}), ...(readOnlyRole ? { readOnly: true } : {}) }
       : undefined;
   const sessionResult = await createIsolatedWorkerSession({
@@ -245,8 +248,9 @@ async function runSession(
     const message = error instanceof Error ? error.message : String(error);
     const failure = classifyFailure(message);
     recordRoleFailure(failure);
+    const unsafeReplay = role === "worker" && failure.code === "tool_protocol" && output.toolStarted && !sessionResult.capabilities.readOnly;
     return {
-      status: "failed",
+      status: unsafeReplay ? "blocked" : "failed",
       summary: message,
       text: output.text,
       turns: output.turns || 1,

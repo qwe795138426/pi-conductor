@@ -36,6 +36,13 @@ test("quota errors interrupt SDK backoff and preserve the original failure", asy
   assert.throws(() => output.answer(), /WEEKLY_LIMIT_EXCEEDED/);
 });
 
+test("unsupported tool warning in a normal stop is a protocol failure, not success",()=>{
+  const output=new SessionOutput();
+  output.receive({type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:"⚠ Could not execute tool call(s): the reply used a tool-call format this model channel does not support."}]}});
+  assert.throws(()=>output.answer(),/unsupported_tool_call_format/);
+  assert.equal(classifyFailure(output.describeFailure()).code,"tool_protocol");
+});
+
 test("provider refusals never look like replies or replay the provider message",async()=>{
   for (const [errorMessage,code] of [["429 Daily usage quota exhausted for this platform", "quota_exhausted"],["401 Invalid token", "auth_failed"]]) {
     const events:{kind:string;detail?:string}[]=[];

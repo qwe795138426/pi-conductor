@@ -1,4 +1,5 @@
 import type { RateLimitRule, RateLimiterLike, RateLimitsConfig } from "./types.ts";
+import type { ResourceScheduler } from "./resources.ts";
 import { sleepWithAbort } from "./retry.ts";
 
 interface ProviderGate {
@@ -48,7 +49,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   async enterProvider(provider: string, signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted();
     const gate = this.gate(provider);
-    return new Promise((resolve,reject) => {
+    const local = await new Promise<() => void>((resolve,reject) => {
       const cancel = () => {
         const i = gate.queue.indexOf(grant);
         if (i >= 0) gate.queue.splice(i,1);
@@ -70,6 +71,15 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
       gate.queue.push(grant);
       this.drain(gate);
     });
+    try {
+      const global = await this.resources?.providerSlot(provider, this.config.maxConcurrentPerProvider ?? 2, signal);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try { global?.(); } finally { local(); }
+      };
+    } catch (error) { local(); throw error; }
   }
 
   onConcurrencyLimit(provider: string, retryAfterMs = 0): void {
@@ -95,7 +105,9 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   }
   private readonly now: () => number;
 
-  constructor(config: RateLimitsConfig = {}, now: () => number = () => Date.now()) {
+  private readonly resources?: ResourceScheduler;
+  constructor(config: RateLimitsConfig = {}, now: () => number = () => Date.now(), resources?: ResourceScheduler) {
+    this.resources = resources;
     this.config = config;
     this.now = now;
   }

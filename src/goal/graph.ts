@@ -42,6 +42,10 @@ function normalizeOneTask(raw: unknown, index: number): GoalTask {
     throw new TaskGraphError(`task ${id}: at least one acceptance criterion is required`);
   }
   const dependencies = stringArray(raw.dependencies ?? raw.dependsOn, "dependencies", id);
+  if (raw.readOnly !== undefined && typeof raw.readOnly !== "boolean") throw new TaskGraphError(`task ${id}: readOnly must be boolean`);
+  const after = stringArray(raw.after, "after", id);
+  const before = stringArray(raw.before, "before", id);
+  if (raw.final !== undefined && typeof raw.final !== "boolean") throw new TaskGraphError(`task ${id}: final must be boolean`);
   const risk = (typeof raw.risk === "string" ? raw.risk.toLowerCase() : "medium") as GoalTaskRisk;
   if (!["low", "medium", "high"].includes(risk)) {
     throw new TaskGraphError(`task ${id}: risk must be low, medium, or high`);
@@ -61,7 +65,11 @@ function normalizeOneTask(raw: unknown, index: number): GoalTask {
     title,
     scope,
     acceptanceCriteria,
-    dependencies: [...new Set(dependencies)],
+    dependencies: [...new Set([...dependencies,...after])],
+    ...(after.length ? {after} : {}),
+    ...(before.length ? {before} : {}),
+    ...(raw.final ? {final:true} : {}),
+    ...(raw.readOnly ? {readOnly:true} : {}),
     risk,
     suggestedTier: rawTier as TierName | "auto",
     predictedFiles,
@@ -124,8 +132,23 @@ export function normalizeTaskGraph(input: unknown, options: TaskGraphValidationO
     throw new TaskGraphError("planner must produce a non-empty task graph");
   }
   const tasks = rawTasks.map((raw, index) => normalizeOneTask(raw, index));
+  compileOrdering(tasks);
   validateTaskGraph(tasks, options);
   return tasks;
+}
+
+// Compile ordering into ordinary checkpointed edges. Never infer order from array position.
+function compileOrdering(tasks: GoalTask[]): void {
+  const byId = new Map(tasks.map(t=>[t.id,t]));
+  const ordinary = tasks.filter(t=>!t.final).map(t=>t.id);
+  for (const task of tasks) {
+    for (const id of task.before ?? []) {
+      const target = byId.get(id);
+      if (!target) throw new TaskGraphError(`task ${task.id} before unknown task ${id}`);
+      if (!target.dependencies.includes(task.id)) target.dependencies.push(task.id);
+    }
+    if (task.final) task.dependencies = [...new Set([...task.dependencies,...ordinary])];
+  }
 }
 
 export function taskGraphWaves(tasks: readonly GoalTask[]): GoalTask[][] {
@@ -290,6 +313,12 @@ export function mergeReplannedTasks(
         result.push(task);
         seen.add(task.id);
       }
+    }
+  }
+  // A targeted replan may retain pending work absent from the new graph.
+  for (const task of result) {
+    if (task.final && task.status !== "completed") {
+      task.dependencies = [...new Set([...task.dependencies,...result.filter(t=>!t.final).map(t=>t.id)])];
     }
   }
   validateTaskGraph(result);

@@ -1,3 +1,4 @@
+import { ResourceScheduler } from "../resources.ts";
 import { beginIntermediates } from "../intermediates.ts";
 import { sanitizeProgressText } from "../progress.ts";
 import { appendFileSync, constants, openSync, closeSync, realpathSync, writeFileSync } from "node:fs";
@@ -61,6 +62,7 @@ export class Orchestrator {
   private readonly modelRegistry?: unknown;
   private readonly sdk?: OrchestratorOptions["sdk"];
   private readonly router: AdaptiveModelRouter;
+  readonly resources: ResourceScheduler;
   private readonly rateLimiter: AdaptiveRateLimiter;
   private readonly gates: ApprovalGateManager;
   private readonly usage: UsageLedger;
@@ -83,7 +85,8 @@ export class Orchestrator {
     this.overrides = options.overrides ?? {};
     this.now = options.now ?? (() => new Date());
     this.routingLogPath = options.routingLogPath ?? resolveRoutingLogPath({ config: this.config, cwd: this.cwd, agentDir: this.agentDir });
-    this.rateLimiter = new AdaptiveRateLimiter(this.config.rateLimits, () => this.now().getTime());
+    this.resources = new ResourceScheduler(this.agentDir,this.config.rateLimits);
+    this.rateLimiter = new AdaptiveRateLimiter(this.config.rateLimits, () => this.now().getTime(),this.resources);
     this.router =
       options.router ??
       new AdaptiveModelRouter({
@@ -127,6 +130,7 @@ export class Orchestrator {
     this.trustedMcpRoot = trustedRoot ? path.resolve(trustedRoot) : undefined;
     this.config = config;
     this.router.setConfig(config);
+    this.resources.configure(config.rateLimits);
     this.rateLimiter.setConfig(config.rateLimits);
     this.gates.applyConfig(config.orchestrator.gates);
     this.setRoutingLogPath(undefined);
@@ -455,7 +459,7 @@ export class Orchestrator {
     const cwd = path.resolve(options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(cwd);
-    const runners =
+    const raw =
       options.runners ??
       createSessionGoalRunners({
         trustedMcpRoot: this.trustedMcpRoot === cwd ? cwd : undefined,
@@ -498,7 +502,12 @@ export class Orchestrator {
         runId,
         runDir: options.runDir,
         artifactRoot: options.artifactRoot ?? this.artifactRoot,
-        runners,
+        runners: {
+          planner: request => this.resources.run("worker",runId,request.signal,()=>raw.planner(request)),
+          worker: request => this.resources.run("worker",runId,request.signal,()=>raw.worker(request)),
+          reviewer: request => this.resources.run("reviewer",runId,request.signal,()=>raw.reviewer(request)),
+          goalReviewer: request => this.resources.run("reviewer",runId,request.signal,()=>raw.goalReviewer(request)),
+        } as import("../goal/types.ts").GoalRunners,
         controller,
         approvalGate: this.gates.hook(),
         commit: options.commit,
@@ -671,16 +680,7 @@ export class Orchestrator {
     const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
-      const result = await runTeam({
-        config: runConfig,
-        tasks: options.tasks,
-        repoRoot,
-        cwd: options.cwd ?? repoRoot,
-        runId,
-        runDir: options.runDir,
-        artifactRoot: options.artifactRoot ?? this.artifactRoot,
-        worker,
-        reviewer: options.reviewer ?? (!options.worker && this.config.review.requireIndependentReview
+      const review = options.reviewer ?? (!options.worker && this.config.review.requireIndependentReview
           ? createSessionGoalRunners({config:runConfig,router:this.router,registry:this.registry,
               trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
               modelRuntime:this.modelRuntime,modelRegistry:this.modelRegistry ?? this.registry,sdk:this.sdk,
@@ -693,8 +693,18 @@ export class Orchestrator {
                 return {tier:policy.tier,thinking:policy.thinking,tools:[...policy.grants.directTools],
                   mcp:[...policy.grants.mcpToolPatterns],network:policy.network,readOnly:true,extensions:[...policy.extensions]};
               },
-              onOutcome:outcome=>this.router.recordOutcome(outcome)}).reviewer : undefined),
-        arbiter,
+              onOutcome:outcome=>this.router.recordOutcome(outcome)}).reviewer : undefined);
+      const result = await runTeam({
+        config: runConfig,
+        tasks: options.tasks,
+        repoRoot,
+        cwd: options.cwd ?? repoRoot,
+        runId,
+        runDir: options.runDir,
+        artifactRoot: options.artifactRoot ?? this.artifactRoot,
+        worker: request => this.resources.run("worker",runId,request.signal,()=>worker!(request)),
+        reviewer: review ? request => this.resources.run("reviewer",runId,request.signal,()=>review(request)) : undefined,
+        arbiter: arbiter ? request => this.resources.run("reviewer",runId,request.signal,()=>arbiter!(request)) : undefined,
         escalate: options.escalate,
         regenerateGeneratedFiles: options.regenerateGeneratedFiles,
         generatedFilePatterns: options.generatedFilePatterns,

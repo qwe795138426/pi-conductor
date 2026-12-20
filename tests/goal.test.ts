@@ -1309,6 +1309,49 @@ for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes r
   } finally {temp.cleanup();}
 });
 
+test("incompatible reviewer is rotated without replaying the worker and prior turns count",async()=>{
+  const temp=makeTempDir();
+  try {
+    let workers=0, reviews=0;
+    const config=configWith(c=>{c.retry.enabled=true;c.retry.maxRetries=2;c.budgets.maxTurnsPerTask=8;});
+    const result=await runGoal({goal:"recover review",cwd:temp.dir,config,runners:{
+      planner:async()=>({tasks:[task()]}),worker:async()=>{workers++;return {status:"done",turns:2,summary:"result"};},
+      reviewer:async r=>{
+        if(++reviews===1) return review("failed",{summary:"⚠ Could not execute tool call(s): the reply used a tool-call format this model channel does not support.",error:"invalid JSON",turns:3});
+        assert.ok(r.previousFailure);assert.equal(r.remainingTurns,3);return verifiedReview(r);
+      },goalReviewer:async()=>goalReview("complete"),
+    }});
+    assert.equal(result.state.status,"complete",result.state.error);
+    assert.deepEqual([workers,reviews],[1,2]);
+  } finally {temp.cleanup();}
+});
+
+test("parallel Goal readers respect before/after, independent review and final writer barrier",{timeout:4000},async()=>{
+  const temp=makeTempDir();
+  try {
+    const started:string[]=[],passed:string[]=[];
+    let release!:()=>void;
+    const wait=new Promise<void>(r=>release=r);
+    const result=await runGoal({cwd:temp.dir,goal:"inspect",config:defaultConfig(),taskTimeoutMs:1800,runners:{
+      planner:async()=>({tasks:[task({id:"finish",final:true}),task({id:"A",readOnly:true,before:["C"]}),
+        task({id:"B",readOnly:true}),task({id:"C",readOnly:true,after:["A"]})]}),
+      worker:async req=>{
+        const id=req.task.id;
+        started.push(id);
+        if(id!=="finish") {assert.ok(req.capabilities?.readOnly);assert.ok(!req.capabilities.tools.includes("bash"));}
+        if(id==="B") await wait;
+        if(id==="C") {assert.deepEqual(passed,["A"]);release();}
+        if(id==="finish") assert.deepEqual([...passed].sort(),["A","B","C"]);
+        return {status:"done",summary:id};
+      },
+      reviewer:async req=>{passed.push(req.task.id);return verifiedReview(req);},
+      goalReviewer:async()=>goalReview("complete"),
+    }});
+    assert.equal(result.state.status,"complete",result.state.error);
+    assert.deepEqual(started,["A","B","C","finish"]);
+  } finally {temp.cleanup();}
+});
+
 test("planner suggestions yield to task risk and independent review floors", async () => {
   const {baseTierForTask,reviewTierForTask}=await import("../src/goal/graph.ts");
   const config=configWith(()=>{});

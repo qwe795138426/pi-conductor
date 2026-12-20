@@ -770,7 +770,10 @@ async function integrateBranches(options: MergeOptions): Promise<MergeReport> {
     }
     let result: TaskMergeResult;
     try {
-      result = await mergeOne(ctx, task, ctx.results.filter((item) => item.status === "merged").map((item) => item.taskId));
+      result = await mergeOne(ctx, task, [
+        ...(options.alreadyMergedTaskIds ?? []),
+        ...ctx.results.filter(item => item.status === "merged").map(item => item.taskId),
+      ]);
     } catch (error) {
       abortMerge(ctx);
       result = {

@@ -153,6 +153,9 @@
     "modelCooldownMs": 300000
   },
   "rateLimits": {
+    "maxWorkers": 5,
+    "maxReviewers": 2,
+    "maxConcurrentPerProvider": 2,
     "providers": {},
     "models": {}
   },

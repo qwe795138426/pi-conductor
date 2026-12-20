@@ -73,6 +73,61 @@ test("dependency waves are layered deterministically and invalid graphs are reje
   );
 });
 
+test("ready successor sees its merged predecessor while an unrelated branch is still running",{timeout:6000},async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot});
+    let release!:()=>void;
+    const slow=new Promise<void>(r=>release=r);
+    const started:string[]=[];
+    const result=await runTeam({config,repoRoot:repo.repo,maxConcurrency:2,taskTimeoutMs:2500,
+      tasks:[task("publish",[],{final:true}),task("A",[],{before:["C"]}),task("B"),task("C",[],{after:["A"]})],
+      worker:async r=>{
+        started.push(r.taskId);
+        if(r.taskId==="B") await slow;
+        if(r.taskId==="C") {assert.ok(existsSync(path.join(r.cwd,"A.txt")));release();}
+        if(r.taskId==="publish") for(const id of ["A","B","C"])assert.ok(existsSync(path.join(r.cwd,id+".txt")));
+        writeFileSync(path.join(r.cwd,r.taskId+".txt"),"ok");
+        return {status:"done",summary:"ok"};
+      }});
+    assert.equal(result.state.status,"complete",result.state.error);
+    assert.deepEqual(started,["A","B","C","publish"]);
+    assert.throws(()=>normalizeTeamTasks([task("F",[],{final:true,before:["A"]}),task("A")]),/cycle/);
+    assert.throws(()=>normalizeTeamTasks([task("F",[],{before:["unknown"]})]),/unknown/);
+  } finally {repo.cleanup();}
+});
+
+test("a pending review releases the Team worker slot for independent inspection",{timeout:4000},async()=>{
+  const repo=createTempGitRepo();
+  try {
+    let release!:()=>void;
+    const wait=new Promise<void>(resolve=>release=resolve);
+    const events:string[]=[];
+    const result=await runTeam({config:defaultConfig(),repoRoot:repo.repo,readOnly:true,maxConcurrency:1,taskTimeoutMs:1500,
+      tasks:[task("A"),task("B")],
+      worker:async r=>{events.push(r.taskId);if(r.taskId==="B") release();return {status:"done",summary:"ok"};},
+      reviewer:async r=>{
+        if(r.task.id==="A") {await wait;events.push("A reviewed");}
+        return {data:{decision:"pass",summary:"ok",criteria:r.task.acceptanceCriteria.map(criterion=>({criterion,passed:true,evidence:"checked"}))}};
+      }});
+    assert.equal(result.state.status,"complete",result.state.error);
+    assert.deepEqual(events,["A","B","A reviewed"]);
+  } finally {repo.cleanup();}
+});
+
+test("failure blocks successors and final barrier, not an independent chain",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const seen:string[]=[];
+    const result=await runTeam({config:configWith(()=>{}),repoRoot:repo.repo,readOnly:true,
+      tasks:[task("X"),task("Y"),task("Z",["Y"]),task("never",["X"]),task("final",[],{final:true})],
+      worker:async req=>{seen.push(req.taskId);return {status:req.taskId==="X"?"failed":"done"};}});
+    assert.equal(result.state.status,"failed");
+    assert.deepEqual(seen.sort(),["X","Y","Z"]);
+    assert.equal(result.state.tasks.at(-1)?.status,"blocked");
+  } finally {repo.cleanup();}
+});
+
 test("runTeam enforces maxConcurrency, wave order, worktree cleanup, and merges waves", async () => {
   const repo = createTempGitRepo();
   try {
@@ -113,7 +168,7 @@ test("runTeam enforces maxConcurrency, wave order, worktree cleanup, and merges 
     assert.deepEqual(result.state.waves.map((wave) => wave.status), ["completed", "completed"]);
     assert.deepEqual(result.state.waves.map((wave) => wave.taskIds), [["T1", "T2"], ["T3", "T4"]]);
 
-    // Wave 0 must fully finish before wave 1 starts.
+    // Topological levels are reported even when independent chains overlap.
     const lastWave0Finish = Math.max(
       ...finished.filter((item) => item.waveIndex === 0).map((item) => finished.findIndex((f) => f.id === item.id)),
     );

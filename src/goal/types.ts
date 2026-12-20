@@ -44,6 +44,10 @@ export interface GoalTask {
   scope: string;
   acceptanceCriteria: string[];
   dependencies: string[];
+  after?: string[];
+  before?: string[];
+  final?: boolean;
+  readOnly?: boolean;
   risk: GoalTaskRisk;
   suggestedTier: TierName | "auto";
   predictedFiles: string[];
@@ -195,6 +199,7 @@ export interface PlannerRequest extends RunnerRequestBase {
 }
 
 export interface WorkerRequest extends RunnerRequestBase {
+  predecessorNotes?: string[];
   role: "worker";
   task: GoalTask;
   attempt: number;

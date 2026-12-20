@@ -266,6 +266,7 @@ export interface MergeOptions {
   repoRoot: string;
   baseRef: string;
   tasks: MergeTaskInput[];
+  alreadyMergedTaskIds?: string[];
   strategy?: TeamConfig["mergeStrategy"];
   arbiter?: ArbiterRunner;
   escalate?: HumanEscalationHandler;

@@ -1,5 +1,5 @@
 import { taskCategory } from "../model-router.ts";
-import { classifyFailure, computeRetryDelayMs, sleepWithAbort } from "../retry.ts";
+import { classifyFailure, computeRetryDelayMs, sleepWithAbort, isToolProtocolFailure } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
@@ -100,6 +100,7 @@ function stripTaskState(task: GoalTaskState): GoalTask {
     scope: task.scope,
     acceptanceCriteria: task.acceptanceCriteria,
     dependencies: task.dependencies,
+    before: task.before, after: task.after, final: task.final, readOnly: task.readOnly,
     risk: task.risk,
     suggestedTier: task.suggestedTier,
     predictedFiles: task.predictedFiles,
@@ -170,6 +171,11 @@ function persist(ctx: EngineContext): void {
 }
 
 function transition(ctx: EngineContext, next: GoalTransition): void {
+  if (ctx.state.status === "running" && "taskId" in next && getTask(ctx.state,next.taskId).readOnly) {
+    if (next.type === "task_started" || next.type === "task_worker_done" || next.type === "task_worker_failed") ctx.state.phase = "execute";
+    if (next.type === "task_review_passed" || next.type === "task_review_rejected") ctx.state.phase = "review";
+    if (next.type === "escalate_task" || next.type === "rework_started") ctx.state.phase = "escalate";
+  }
   ctx.state = applyTransition(ctx.state, next);
 }
 
@@ -305,6 +311,7 @@ function addTurns(ctx: EngineContext, task: GoalTaskState | undefined, turns: nu
 }
 
 function turnBudgetExceeded(ctx: EngineContext, task: GoalTaskState): boolean {
+  if (isTerminalGoalStatus(ctx.state.status)) return true;
   if (task.turns <= ctx.state.limits.maxTurnsPerTask) return false;
   stopWith(
     ctx,
@@ -456,6 +463,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
 async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<void> {
   if (!ctx.options.commit) return;
   const task = getTask(ctx.state, taskId);
+  if (task.readOnly) return;
   const hook = ctx.options.gitCommit ?? (() => defaultGitCommit(ctx, task));
   let outcome: { hash?: string; error?: string; skipped?: boolean };
   try {
@@ -515,9 +523,7 @@ function defaultGitCommit(ctx: EngineContext, task: GoalTaskState) {
   return { hash: gitOutput(cwd, "rev-parse", "HEAD").trim() };
 }
 
-async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void> {
-  let task = getTask(ctx.state, taskId);
-  task.tier = computeTierForTask(task);
+async function approveExecution(ctx: EngineContext, taskId: string): Promise<void> {
   if (!ctx.executionGateApproved && ctx.options.approvalGate) {
     const approve = ctx.options.approvalGate;
     const decision = await runWithTimeout(ctx, async signal => approve({
@@ -533,7 +539,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
         goal: ctx.state.goal,
         acceptanceCriteria: ctx.state.acceptanceCriteria,
         taskId,
-        taskTitle: task.title,
+        taskTitle: getTask(ctx.state,taskId).title,
         tasks: ctx.state.tasks.map((item) => ({ id: item.id, title: item.title, status: item.status })),
       },
     }), "execution approval").catch(error => {
@@ -558,7 +564,16 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     }
     ctx.executionGateApproved = true;
   }
-  if (ctx.options.commit && !ctx.options.gitCommit && ctx.commitBaseline?.taskId !== taskId) {
+}
+
+async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void> {
+  let task = getTask(ctx.state, taskId);
+  task.tier = computeTierForTask(task);
+  if (!ctx.executionGateApproved && ctx.options.approvalGate) {
+    await approveExecution(ctx, taskId);
+    if (ctx.state.status !== "running") return;
+  }
+  if (!task.readOnly && ctx.options.commit && !ctx.options.gitCommit && ctx.commitBaseline?.taskId !== taskId) {
     ctx.commitBaseline = undefined;
     if (!task.workerAttempts) {
       try {
@@ -579,11 +594,14 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   persist(ctx);
 
   const base = baseRequest(ctx, "worker");
+  if (task.readOnly) base.capabilities = {...base.capabilities, readOnly:true, network:false, mcp:[],
+    tools:base.capabilities.tools.filter(t=>["read","grep","find","ls"].includes(t))};
   const workerRequest: WorkerRequest = {
     ...base,
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "worker",
     task: stripTaskState(task),
+    predecessorNotes: task.dependencies.map(id => `${id}: ${getTask(ctx.state,id).lastWorkerSummary?.slice(0,700) ?? "completed"}`),
     attempt: task.workerAttempts,
     workerAttempt: task.workerAttempts,
     reworkAttempt: task.reworkCount,
@@ -679,7 +697,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
         });
         persist(ctx);
         if (!await waitForRetry(ctx, delayMs)) return;
-        if (checkControl(ctx, "retry backoff")) return;
+        if (!task.readOnly && checkControl(ctx, "retry backoff")) return;
       }
       if (ctx.config.routing.escalateOnFailure) applyEscalation(ctx, taskId, "worker failure");
       transition(ctx, { type: "escalate_task", taskId });
@@ -719,8 +737,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   persist(ctx);
 
   if (checkAbort(ctx, "before review")) {
-    const current = getTask(ctx.state, taskId);
-    if (current.status === "reviewing") current.status = "pending";
+    // Preserve the successful worker checkpoint so continuation only reviews.
     persist(ctx);
     return;
   }
@@ -759,7 +776,15 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
         signal => runIndependentReview({ ...reviewerRequest, signal }, ctx.options.runners.reviewer),
         "reviewer",
       );
-      if (review.decision === "failed" && attempt < maxRoleRetries && classifyFailure(review.error ?? review.summary).retryable) {
+      if (review.decision === "failed" && attempt < maxRoleRetries && ctx.config.retry.enabled &&
+          (isToolProtocolFailure(review.summary) || classifyFailure(review.error ?? review.summary).retryable)) {
+        const current = getTask(ctx.state,taskId);
+        addTurns(ctx,current,review.turns);
+        reviewerRequest.remainingTurns = ctx.state.limits.maxTurnsPerTask - current.turns;
+        if (reviewerRequest.remainingTurns <= 0) {
+          if (!checkAbort(ctx,"review retry")) stopWith(ctx,"budget_exhausted","turn budget exhausted before review retry for " + taskId);
+          return;
+        }
         reviewerRequest.previousFailure = true;
         recordEvent(ctx, { type: "reviewer_retry", message: `reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, taskId, details: { attempt, error: review.error ?? review.summary } });
         persist(ctx);
@@ -769,8 +794,6 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
     } catch (error) {
       if (error instanceof RunAbortedError) {
         checkAbort(ctx, `reviewer aborted for task ${taskId}`);
-        const current = getTask(ctx.state, taskId);
-        if (current.status === "reviewing") current.status = "pending";
         persist(ctx);
         return;
       }
@@ -815,8 +838,6 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   });
   if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
   if (checkAbort(ctx, "after review")) {
-    const current = getTask(ctx.state, taskId);
-    if (current.status === "reviewing") current.status = "pending";
     persist(ctx);
     return;
   }
@@ -991,6 +1012,31 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   persist(ctx);
 }
 
+// The workspace is shared: only explicitly restricted inspection tasks may overlap.
+// Each task transition is synchronous. Project its own phase before validation,
+// because the last checkpoint phase can describe a different reader.
+async function runReaders(ctx: EngineContext, firstId: string): Promise<void> {
+  await approveExecution(ctx,firstId);
+  const active = new Map<string,Promise<{id:string; error?:unknown}>>();
+  const attempted = new Set<string>();
+  try {
+    while (ctx.state.status === "running" && !ctx.controller?.isPaused() && !checkAbort(ctx,"readers")) {
+      for (const task of eligibleTasks(ctx.state.tasks)) {
+        if (active.size >= ctx.config.team.maxConcurrency) break;
+        if (!task.readOnly || attempted.has(task.id)) continue;
+        attempted.add(task.id);
+        active.set(task.id, executeOneTask(ctx,task.id).then(()=>({id:task.id}),error=>({id:task.id,error})));
+      }
+      if (!active.size) break;
+      const done = await Promise.race(active.values());
+      active.delete(done.id);
+      if ("error" in done) throw done.error;
+    }
+  } finally {
+    await Promise.allSettled(active.values());
+  }
+}
+
 async function runLoop(ctx: EngineContext): Promise<void> {
   if (ctx.state.phase === "init") {
     transition(ctx, { type: "plan_started" });
@@ -1078,7 +1124,8 @@ async function runLoop(ctx: EngineContext): Promise<void> {
         continue;
       }
       const next = eligible.find((task) => task.status === "rework") ?? eligible[0];
-      await executeOneTask(ctx, next.id);
+      if (next.readOnly) await runReaders(ctx,next.id);
+      else await executeOneTask(ctx, next.id);
       continue;
     }
     if (ctx.state.phase === "goal_review") {
@@ -1210,6 +1257,15 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     if (task.status === "completed") continue;
     const previous = task.status;
     if (previous === "reviewing" && task.lastWorkerStatus === "done") { task.turns = 0; continue; }
+    if (previous === "blocked" && task.lastWorkerStatus === "done" && task.lastReview?.decision === "failed" &&
+        (isToolProtocolFailure(task.lastReview.summary) || isToolProtocolFailure(task.lastReview.error))) {
+      task.status = "reviewing";
+      task.turns = 0;
+      task.blockedReason = undefined;
+      if (task.lastReview.model) options.onOutcome?.({modelRef:task.lastReview.model, failure:true, taskKind:"review", errorCode:"tool_protocol"});
+      recovered.push({taskId:task.id,message:"Retry incompatible review using saved worker output"});
+      continue;
+    }
     if (previous === "blocked" || previous === "failed" || previous === "executing" || previous === "reviewing") {
       task.status = "pending";
       task.failureCount = 0;

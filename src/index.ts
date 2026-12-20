@@ -591,7 +591,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     title: Type.String({ description: "Short task title" }),
     scope: Type.Optional(Type.String({ description: "Task scope/instructions" })),
     acceptanceCriteria: Type.Array(Type.String({ description: "Acceptance criterion" })),
-    dependencies: Type.Optional(Type.Array(Type.String({ description: "Dependency task id" }))),
+    dependencies: Type.Optional(Type.Array(Type.String({ description: "Required predecessors; empty means independent" }))),
+    after: Type.Optional(Type.Array(Type.String({description:"Run after these task IDs succeed"}))),
+    before: Type.Optional(Type.Array(Type.String({description:"These task IDs must wait for this task"}))),
+    final: Type.Optional(Type.Boolean({description:"Wait for ALL non-final tasks to succeed; order final tasks with after/before"})),
     risk: Type.Optional(Type.String({ description: "low | medium | high" })),
     suggestedTier: Type.Optional(Type.String({ description: "fast | standard | strong | auto" })),
     predictedFiles: Type.Optional(Type.Array(Type.String({ description: "Expected touched file" }))),
@@ -626,6 +629,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           concurrency: orchestrator.getRateLimiter().concurrencySnapshot(),
+          resources: orchestrator.resources.snapshot(),
           providerConnectivity: "untested", mcpConnectivity: "untested",
         };
         return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };
@@ -722,11 +726,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       name: "conductor_team",
       label: "Conductor Team",
       description:
-        "Run pi-conductor team mode: schedule a task graph in dependency waves using isolated git worktrees, bounded concurrency, merge/arbiter handling, and steering.",
+        "Run pi-conductor team mode: dispatch ready tasks after successful dependencies using isolated git worktrees, bounded concurrency, merge/arbiter handling, and steering.",
       promptSnippet: "Run pi-conductor team mode to execute a dependency task graph in parallel isolated worktrees.",
       promptGuidelines: [
         "Use cwd to target another directory. For parallel inspection of current files (even with no initial commit), use readOnly:true. For shared serial writes use worktrees:false. Never create a Git repo or baseline commit as a workaround without user approval.",
-        "Provide explicit dependencies and acceptance criteria for every team task.",
+        "Declare only required ordering via dependencies/after/before; independent tasks may overlap. Use final:true for work that must wait for every non-final task. Provide acceptance criteria for every task.",
       ],
       parameters: Type.Object({
         cwd: workspaceDirectory,

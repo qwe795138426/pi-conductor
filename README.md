@@ -196,11 +196,13 @@ pi install ./pi-conductor
 - **独立评审**：reviewer 使用 fresh context 与只读工具，按验收标准检查文件/允许的检查命令；goal-reviewer 检查整体目标并决定 `targeted`/`full` replan。
 - **分级执行**：Planner 和最终验收默认使用 strong。Goal 和 Team 按任务自身风险与范围选择执行层级，规划器的 `suggestedTier` 是建议。低风险机械操作优先 fast，常规工作 standard，高风险或复杂跨模块任务 strong。独立评审默认至少 standard，高风险或 strong 任务使用 strong。同等可用性、优先级和能力层级下优先换一个模型评审。显式角色配置优先。
 - **执行与预算**：reviewer 拒绝触发有界 rework 和 `fast → standard → strong` 升级；worker 失败按 `maxAttemptsPerTask` 重试/升级；强制 `maxIterations`、`maxWaves`、`maxTurnsPerTask` 与时间限制。
+- **工具通道不兼容**：识别不支持的工具调用格式，独立评审可换模型重试，不将通道失败当作验收拒绝。旧 Goal 在 `continue` 时可以复用因该错误阻塞的成功 worker 产物。已调用工具的写入 worker 不因此自动重放。
 - **失败传播**：session runner 会把超时、限流、provider 错误、空响应分类为结构化 `errorCode`/`retryable`/`retryAfterMs`，写入 task artifact 和事件；planner 在 replan 时收到 blocked/failed 任务及错误详情，可据此拆分、调整依赖或重新定义任务，而不是盲重试。
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。
 - **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`、`retry.quotaCooldownMs`；planner/reviewer/goal-reviewer 的重试次数按 `retry.maxRetries`（上限 12）轮换不同模型；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
 - **额度耗尽**：`quota_exhausted` 与临时 `rate_limit` 分开处理；额度耗尽的模型会进入 `retry.quotaCooldownMs` 冷却（默认 5 分钟），自动路由/重试会切换到其他未被拒绝的模型；全部冷却时明确失败，不会反复请求已耗尽额度的模型。
-- **来源并发**：同一编排器内的 Goal 和 Team 共用来源队列。`rateLimits.maxConcurrentPerProvider` 默认 2，即使没有 RPM 配置也生效。生成结束释放名额，工具执行不占用。网关并发错误触发共享退避、并发减半（最低 1）和 Pi 原回合重试，连续成功 10 次后逐步恢复。`conductor_doctor` 的 `concurrency` 显示当前并发、队列与上限。独立 Pi 进程及主聊天请求不共享队列。
+- **来源并发**：同一编排器内的 Goal 和 Team 共用来源队列。`rateLimits.maxConcurrentPerProvider` 默认 2，即使没有 RPM 配置也生效。生成结束释放名额，工具执行不占用。网关并发错误触发共享退避、并发减半（最低 1）和 Pi 原回合重试，连续成功 10 次后逐步恢复。`conductor_doctor` 的 `concurrency` 显示当前并发、队列与上限。同一 Linux 用户且使用相同 agentDir 和上限的多个 Pi 进程通过内核文件锁共用并发名额；自适应退避和公平队列在各进程内，主聊天不参与。
+- **共享资源调度**：`rateLimits.maxWorkers` 默认 5（含规划），`rateLimits.maxReviewers` 默认 2（含目标验收、仲裁）。在本地队列优先服务较久未获调度的运行。Team 的隔离工作树和只读任务可以边评审边派发，串行写入不重叠。新会话在同等可用性、能力和偏好下优先使用负载较低的来源，不改变既有 sticky。`conductor_doctor` 显示本进程资源占用。Linux 的 `pi-conductor/slots/` 保存可复用锁文件，仅记录 PID 和来源摘要，崩溃后由内核释放锁。排队计入任务时限。
 - **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，命中 RPM 规则时关闭底层 provider 自动重试，等待中的请求会重新检查退避期限。
 - **模型能力分级**：`routing.modelTiers` 按 `provider/model`、模型 ID 或 glob 覆盖自动分级，例如 `{ "*/qwen3.8-max": "standard" }`。精确匹配优先，其次按配置顺序；不改变 `prefer` 首选顺序、白名单和故障回退策略。
 - **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；`routing.include` 是可选 allow-list，非空时只有匹配的模型可被自动选择；`routing.providerInclude` 可按 provider 限制模型（例如两个 sub2api 只允许 gpt-6.3-astra），不影响其他 provider；`routing.modelThinking` 可按 `provider/model`、模型 id、provider 或 glob 覆盖单个模型的 thinking（例如两个 gpt-6.3-astra 固定 `medium`，其余模型用 tier 的最高档）。命中的排除/未匹配白名单的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
@@ -222,9 +224,10 @@ pi install ./pi-conductor
 `src/team/` 实现：
 
 - **独立评审**由内置 Team worker 默认启用。独立只读会话在任务工作树中按验收项检查，拒绝时阻止提交和合并。可用 `review.requireIndependentReview` 控制 Team 的默认评审。通过 SDK 注入自定义 worker 且启用独立评审时，必须同时传入 `reviewer`，否则启动会失败。Goal 始终要求独立评审。
-- **依赖 wave 调度**：按任务图拓扑分层计算 wave，wave 内按 `maxConcurrency` 并发，且不跨 wave 重排；无 worktree 时强制单 writer（并发 1）。
+- **声明式顺序**：Goal 规划器和 Team 都支持 `dependencies` / `after`（前置成功）、`before`（反向声明）和 `final:true`（全部非收尾任务成功后执行）。无依赖即允许并行，数组顺序不代表依赖；多个收尾任务默认也可并行。例如 A、B 独立，C 写 `after:["A"]`，D 写 `final:true`：A 验收且安全集成后，C 不必等 B；D 必须等 A、B、C。所有边都要求成功，不是 systemd 的纯顺序边。循环、自依赖和未知 ID 会拒绝执行。
+- **动态调度**：Team 按就绪状态派发，wave 只表示拓扑层级及预算。每项独立评审后串行合并，失败阻塞相应后继，不阻止独立链。共享写入仍串行。Goal 的 `readOnly:true` 检查任务可在 `team.maxConcurrency` 内并行，禁用写入、Shell、网络、MCP 和外部扩展；普通 Goal 写入保留独占，后继可查看有长度限制的前置结果摘要。
 - **安全 worktree 隔离**：
-  - 每个 run 在配置的 `worktreeRoot/<runId>` 下隔离，每个 task 获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支（不安全/Unicode 名称会加短哈希避免碰撞），从当前 wave base 创建；支持从 Paseo 的 linked worktree 创建/清理子 worktree 而不破坏父 worktree；
+  - 每个 run 在配置的 `worktreeRoot/<runId>` 下隔离，每个 task 获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支（不安全/Unicode 名称会加短哈希避免碰撞），从派发时已集成的基线创建；支持从 Paseo 的 linked worktree 创建/清理子 worktree 而不破坏父 worktree；
   - 严格拒绝路径穿越（`..`、分隔符、绝对路径、NUL/控制字符、`-` 开头）、根目录外路径和 symlink 逃逸；
   - writer lease 保证一个 worktree 同时只有一个 writer；
   - Team 默认在任务工作树内提交改动。填写非空 `predictedFiles` 时，变更范围限于这些路径和 `generatedFiles`。留空时整个任务工作树都在提交范围内。`autoCommit: false` 时，未提交改动会阻止完成。含改动的工作树和未合并的分支会保留，恢复位置见 `worktree_retained` 和 `branch_retained` 事件。
@@ -244,7 +247,7 @@ pi install ./pi-conductor
 `src/orchestrator/` 提供：
 
 - **角色策略**：支持 `planner`、`worker`、`reviewer`、`merger`、`goal-reviewer`、`refactor`、`arbiter`，通过 `resolveRolePolicy` 解析 per-role / per-mode / per-phase 的 tier、thinking、工具、MCP、网络与只读策略，并复用 session 工厂的授权逻辑。
-- **审批 gates**：`ApprovalGateManager` 支持 `before_execution`、`before_merge` 与自定义 `requiredKinds`；决策有历史记录并写入事件与 `orchestrator.json`。Goal/team 引擎在首次执行前和每次 wave 合并前调用 gate hook。
+- **审批 gates**：`ApprovalGateManager` 支持 `before_execution`、`before_merge` 与自定义 `requiredKinds`；决策有历史记录并写入事件与 `orchestrator.json`。Goal/team 引擎在首次执行前和每次任务分支合并前调用 gate hook。
 - **Handoff artifacts**：`HandoffStore` 在 run 目录的 `handoffs/` 下写入带序号和索引（`index.json`）的阶段交接产物（planner → worker → reviewer/merger → orchestrator），包含 summary、决策、artifact 路径与结构化数据。
 - **Token/用量统计**：`UsageLedger` 按 run/role/model 汇总 input/output/cache tokens、turns、requests；支持从 Pi assistant message `usage` 提取 token（不使用 cost 做路由）。写入 run 目录 `usage.json`。
 - **运行元数据**：每个 goal/team run 写入 `orchestrator.json`，记录状态、角色策略、gate 历史、用量、handoff、路由决策和 artifact 路径。
