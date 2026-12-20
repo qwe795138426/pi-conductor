@@ -687,6 +687,9 @@ export class Orchestrator {
               rateLimiter:this.rateLimiter,onActivity:event=>this.recordActivity(runId,event),
               roleOverrides:role=>{
                 const policy=this.resolvePolicy(role,{mode:"team",phase:PHASE_BY_ROLE[role] ?? "handoff"});
+                if (options.readOnly) return {tier:policy.tier,thinking:policy.thinking,
+                  tools:policy.grants.directTools.filter(t=>["read","grep","find","ls"].includes(t)),
+                  mcp:[],network:false,readOnly:true,extensions:[]};
                 return {tier:policy.tier,thinking:policy.thinking,tools:[...policy.grants.directTools],
                   mcp:[...policy.grants.mcpToolPatterns],network:policy.network,readOnly:true,extensions:[...policy.extensions]};
               },
@@ -701,6 +704,7 @@ export class Orchestrator {
         maxConcurrency: options.maxConcurrency,
         maxWaves: options.maxWaves,
         worktrees: options.worktrees,
+        readOnly: options.readOnly,
         taskTimeoutMs: options.taskTimeoutMs,
         autoCommit: options.autoCommit,
         signal: options.signal,
@@ -825,8 +829,8 @@ export class Orchestrator {
   // Observability helpers
   // ---------------------------------------------------------------------------
 
-  listRuns(limit = 20, options: Omit<ListRunsOptions, "cwd" | "artifactRoot" | "limit"> = {}): RunSummary[] {
-    return listRuns({ ...options, cwd: this.cwd, artifactRoot: this.artifactRoot ?? this.config.artifacts.root, limit });
+  listRuns(limit = 20, options: Omit<ListRunsOptions, "artifactRoot" | "limit"> = {}): RunSummary[] {
+    return listRuns({ ...options, cwd: options.cwd ?? this.cwd, artifactRoot: this.artifactRoot ?? this.config.artifacts.root, limit });
   }
 
   getRecentRoutingDecisions(limit = 20): RoutingDecision[] {
@@ -837,14 +841,14 @@ export class Orchestrator {
     return readRoutingLog(this.routingLogPath, limit);
   }
 
-  formatStatusLines(options: { runLimit?: number; routingLimit?: number } = {}): string[] {
-    const runs = this.listRuns(options.runLimit ?? 5);
+  formatStatusLines(options: { runLimit?: number; routingLimit?: number; cwd?: string } = {}): string[] {
+    const runs = this.listRuns(options.runLimit ?? 5, {cwd:options.cwd});
     const decisions = this.getRecentRoutingDecisions(options.routingLimit ?? 5);
     const usage = this.usage.summary();
     const active = this.listActiveRuns();
     const lines = [
       `pi-conductor status`,
-      `cwd: ${this.cwd}`,
+      `cwd: ${options.cwd ?? this.cwd}`,
       `roles: ${Object.keys(this.config.roles).join(", ")}`,
       `gates: required=[${this.gates.requiredKindsList().join(", ") || "none"}] autoApprove=${this.config.orchestrator.gates.autoApprove}`,
       `active runs: ${active.length}`,

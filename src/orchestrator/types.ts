@@ -205,6 +205,7 @@ export interface OrchestratorTeamOptions {
   maxConcurrency?: number;
   maxWaves?: number;
   worktrees?: boolean;
+  readOnly?: boolean;
   taskTimeoutMs?: number;
   autoCommit?: boolean;
   signal?: AbortSignal;

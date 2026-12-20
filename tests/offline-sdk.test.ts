@@ -19,6 +19,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     const runtime = await ModelRuntime.create({authPath:path.join(cwd,"auth.json"),modelsPath:path.join(cwd,"models.json")});
     const calls: string[] = [];
     const prompts: string[] = [];
+    const exposed:string[][]=[];
     const questions: string[] = [];
     const cost = {input:0,output:0,cacheRead:0,cacheWrite:0};
     const replies = [
@@ -32,6 +33,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
       models:["mini","pro"].map(id=>({id,name:id,input:["text"],reasoning:true,contextWindow:64000,maxTokens:4096,cost})),
       streamSimple(model: Model<Api>, context: { messages: unknown[] }) {
         prompts.push(JSON.stringify(context.messages));
+        exposed.push(context.messages.flatMap(m => (m as {toolsAdded?:{name:string}[]}).toolsAdded?.map(t=>t.name) ?? []));
         const inject = failFirst && calls.length === 1;
         const index = calls.length - (failFirst && calls.length > 1 ? 1 : 0);
         calls.push(model.id);
@@ -106,6 +108,14 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           assert.equal(existsSync(path.join(team.runDir,"tasks","t","worker-result.json")),!passed);
           assert.equal(team.state.status==="complete",passed);
           if(!passed) assert.equal(readFileSync(path.join(team.state.tasks[0].worktreePath!,"result.txt"),"utf8"),"offline");
+        }
+        calls.length=2;
+        const inspect=await runner.runTeam({repoRoot:cwd,readOnly:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
+        assert.equal(inspect.state.status,"complete",inspect.state.error);
+        assert.equal(inspect.state.worktrees,false);
+        for(const tools of exposed.slice(-2)) {
+          assert.ok(tools.includes("read"),JSON.stringify(exposed.slice(-2)));
+          assert.deepEqual(tools.filter(t=>!["read","find","ls","grep","request_help","send_message"].includes(t)),[]);
         }
         calls.length=0;
         config.budgets.maxTurnsPerTask=1;

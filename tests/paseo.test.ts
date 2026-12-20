@@ -116,6 +116,55 @@ test("headless conductor_control resumes a saved Goal with progress after host r
   } finally { temp.cleanup(); }
 });
 
+test("explicit cwd targets an unborn checkout for five concurrent readers or one writer", async () => {
+  const host = makeTempDir();
+  try {
+    const target = path.join(host.dir,"内核 仓库");
+    mkdirSync(target);
+    git(target,["init","-q"]);
+    writeFileSync(path.join(target,"source.txt"),"original");
+    const o = createOrchestrator({cwd:host.dir,agentDir:host.dir,config:defaultConfig()});
+    const {pi,tools}=createFakePi();
+    piConductor(pi as never,{orchestrator:o});
+    const call=(name:string,args:Record<string,unknown>)=>(tools.get("conductor_"+name)!.execute as ToolExec)(name,args,undefined,undefined,{cwd:host.dir,mode:"rpc"});
+    const doctor=await call("doctor",{cwd:target});
+    assert.equal(doctor.details.git,true);
+    assert.equal(doctor.details.hasHead,false);
+    let peak=0,active=0;
+    const team=o.runTeam.bind(o);
+    o.runTeam=options=>team({...options,
+      worker:async r=>{
+        assert.equal(r.cwd,target);
+        assert.equal(r.capabilities.readOnly,!!options.readOnly);
+        if (options.readOnly) assert.deepEqual(r.capabilities.directTools.sort(),["find","grep","ls","read"]);
+        peak=Math.max(peak,++active);
+        await new Promise(resolve=>setTimeout(resolve,30));
+        active--;
+        return {status:"done",summary:"inspected"};
+      },reviewer:async()=>({data:{decision:"pass",summary:"ok",criteria:[{criterion:"ok",passed:true,evidence:"source"}]}}),
+    });
+    const tasks=Array.from({length:5},(_,i)=>({id:"t"+i,title:"inspect",scope:"inventory",acceptanceCriteria:["ok"],dependencies:[]}));
+    const args={cwd:path.basename(target),maxConcurrency:5,tasks};
+    const invalid=await call("team",{...args,cwd:"missing"});
+    assert.ok(invalid.isError || invalid.details.ok===false);
+    const isolated=await call("team",{...args,worktrees:true});
+    assert.match(isolated.content[0].text,/require a commit/);
+    assert.equal(peak,0);
+    for(const readOnly of [true,false]) {
+      peak=0;
+      const result=await call("team",{...args,...(readOnly?{readOnly}:{worktrees:false})});
+      assert.equal(result.details.status,"complete",result.content[0].text);
+      assert.equal(peak,readOnly?5:1);
+      assert.equal(result.details.cwd,target);
+      assert.ok(JSON.stringify((await call("runs",{cwd:target})).details).includes(String(result.details.runId)));
+    }
+    assert.equal(o.cwd,host.dir);
+    assert.equal(existsSync(path.join(host.dir,"tmp/pi-conductor")),false);
+    assert.equal(readFileSync(path.join(target,"source.txt"),"utf8"),"original");
+    assert.equal((await call("doctor",{cwd:target})).details.hasHead,false);
+  } finally {host.cleanup();}
+});
+
 test("Paseo doctor and preview read live pools without logging or starting sessions", async () => {
   const temp = makeTempDir();
   try {

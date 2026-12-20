@@ -211,6 +211,12 @@ pi install ./pi-conductor
 
 ## 团队并行模式（Team mode）
 
+工具 `conductor_goal`、`conductor_team`、`conductor_doctor`、`conductor_status`、`conductor_runs` 和 `conductor_control` 支持可选 `cwd`：已有目录的绝对路径，或相对 Pi 会话目录的路径。一次 shell 的 cd 不会改变后续工具目录。跨目录恢复时传入原 cwd 和 runId。不会切换宿主目录，也不会因指定路径而信任目标项目的 .pi 配置或 MCP。
+
+- 检查 `conductor_doctor({cwd})` 返回的 git 和 hasHead；没有 HEAD 时不需要初始化、复制仓库或创建基线提交。
+- 并行检查当前文件（包括未跟踪和未提交内容）：`conductor_team({cwd, readOnly:true, maxConcurrency:5, tasks})`。只读 worker 和 reviewer 的文件工具限 read/grep/find/ls，禁用 shell、MCP、外部扩展及联网，不创建工作树、不提交、不合并；运行记录仍写入目标目录的 artifacts 路径。工具授权不是操作系统沙箱。自定义 SDK runner 须自行遵守只读约定。
+- 需要写入又没有提交时，显式传 `worktrees:false`，串行修改原目录，无自动回滚。独立工作树并行写入仍要求有效提交，不会静默降级。
+
 `src/team/` 实现：
 
 - **独立评审**由内置 Team worker 默认启用。独立只读会话在任务工作树中按验收项检查，拒绝时阻止提交和合并。可用 `review.requireIndependentReview` 控制 Team 的默认评审。通过 SDK 注入自定义 worker 且启用独立评审时，必须同时传入 `reviewer`，否则启动会失败。Goal 始终要求独立评审。
@@ -260,7 +266,7 @@ pi install ./pi-conductor
 - 单元测试使用 fake registry / fake SDK / fake runners；**未在自动化测试中调用真实远端模型**。真实 provider/凭据下的端到端模型请求需用户在 Pi 中配置后验证；扩展已通过 `pi --offline -e` headless 加载冒烟（无模型调用）。
 - `network: false` 通过过滤网络工具和 MCP 授权实现，不是操作系统级网络沙箱；被授予 `bash` 的角色仍可能通过 shell 访问网络。
 - MCP 配置在 worker 启动前按角色授权过滤：未授权服务器不会被连接或启动，只有授权工具会以 `direct` 暴露给模型；`hidden` 配置和未授权工具仍不可见。该过滤读取用户级 `mcp.json`，项目级配置仅在显式 `projectTrusted` 时读取。
-- Team 模式要求 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（Linux 下跨进程共享工作区锁）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
+- Team 的独立工作树模式要求有提交的 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（Linux 下跨进程共享工作区锁）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
 - Goal/team 的 pause/resume/steer 依赖控制器在安全 checkpoint/worker 轮次读取；`AbortSignal` 取消会中断默认 session runner 的 prompt 并 dispose 会话，但对完全不配合 signal 的自定义 runner 无法强制终止。
 - Linux Git 仓库需要 `flock` 命令。非 Linux、非 Git 目录以及没有使用相同锁的外部写入者仍需自行协调。
 - 审批 gate 在没有交互式 UI 且未启用 `autoApprove` 时会安全拒绝并阻塞 run。

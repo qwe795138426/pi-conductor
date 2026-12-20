@@ -153,6 +153,9 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       Math.max(0, request.attempt - 1),
       baseTierForTask(request.task, options.config),
     );
+    const policy = roleOverrideFor(options, "worker");
+    const capabilities = request.capabilities;
+    const restricted = request.inspectOnly === true;
     const created = await createIsolatedWorkerSession({
       config: options.config,
       role: "worker",
@@ -167,9 +170,13 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       modelRegistry: options.modelRegistry,
       rateLimiter: options.rateLimiter,
       signal: request.signal,
-      capabilityOverrides: roleOverrideFor(options, "worker"),
+      capabilityOverrides: restricted ? {
+        ...policy, readOnly: true, network: false, mcp: [], extensions: [],
+        tools: capabilities.directTools.filter(t => ["read","grep","find","ls"].includes(t) && (!policy?.tools || policy.tools.includes(t))),
+      } : policy,
       sdk: options.sdk,
-      systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.`,
+      systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.` +
+        (restricted ? " Inspect only. Return findings as text; do not modify files or start processes." : ""),
     });
     const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"worker", taskId:request.task.id}), request.remainingTurns ?? options.config.budgets.maxTurnsPerTask);
     const messageBus = request.artifactDir && typeof created.session.steer === "function"

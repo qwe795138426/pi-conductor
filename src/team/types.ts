@@ -130,6 +130,7 @@ export interface TeamState {
   currentBaseRef?: string;
   maxConcurrency: number;
   worktrees: boolean;
+  readOnly?: boolean;
   limits: TeamLimits;
   waves: TeamWaveState[];
   tasks: TeamTaskState[];
@@ -139,6 +140,7 @@ export interface TeamState {
 }
 
 export interface TeamWorkerRequest {
+  inspectOnly?: boolean;
   remainingTurns?: number;
   role: "worker";
   task: TeamTask;
@@ -308,6 +310,7 @@ export interface TeamRunOptions {
   maxConcurrency?: number;
   maxWaves?: number;
   worktrees?: boolean;
+  readOnly?: boolean;
   taskTimeoutMs?: number;
   autoCommit?: boolean;
   signal?: AbortSignal;

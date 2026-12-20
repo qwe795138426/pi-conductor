@@ -98,7 +98,12 @@ function buildWorkerPrompt(task: TeamTask, cwd: string, steering: readonly strin
 }
 
 function taskCapabilities(options: TeamRunOptions): RoleGrants {
-  return resolveCapabilityGrants(options.config, "worker");
+  const base = resolveCapabilityGrants(options.config, "worker");
+  if (!options.readOnly) return base;
+  return resolveCapabilityGrants(options.config, "worker", {overrides: {
+    readOnly: true, tools: base.directTools.filter(t => ["read","grep","find","ls"].includes(t)),
+    mcp: [], extensions: [], network: false,
+  }});
 }
 
 export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
@@ -115,10 +120,13 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
   const tasks = normalizeTeamTasks(options.tasks);
   const wavePlans = planTeamWaves(tasks);
   const config = options.config;
-  const worktreesEnabled = options.worktrees ?? config.team.worktrees;
+  if (options.readOnly && (options.worktrees || options.autoCommit || options.baseRef)) {
+    throw new TeamEngineError("readOnly inspects the live directory; omit worktrees, autoCommit and baseRef");
+  }
+  const worktreesEnabled = options.readOnly ? false : options.worktrees ?? config.team.worktrees;
   const configuredConcurrency = Math.max(1, Math.floor(options.maxConcurrency ?? config.team.maxConcurrency));
-  // Without isolated worktrees all tasks share the repo root (one writer per worktree).
-  const effectiveConcurrency = worktreesEnabled ? configuredConcurrency : 1;
+  // Only explicitly restricted readers may overlap on a shared checkout.
+  const effectiveConcurrency = worktreesEnabled || options.readOnly ? configuredConcurrency : 1;
   const maxWaves = options.maxWaves ?? config.budgets.maxWaves;
   const taskTimeoutMs = options.taskTimeoutMs ?? DEFAULT_TEAM_TASK_TIMEOUT_MS;
   const runId = validateTeamRunId(options.runId ?? createTeamRunId(now));
@@ -161,6 +169,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     updatedAt: now().toISOString(),
     maxConcurrency: effectiveConcurrency,
     worktrees: worktreesEnabled,
+    readOnly: options.readOnly === true,
     limits: {
       maxWaves,
       maxConcurrency: effectiveConcurrency,
@@ -482,6 +491,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     const initialSteering = mailbox.drainForTask(task.id, waveIndex);
     const capabilities = taskCapabilities(options);
     const request: TeamWorkerRequest = {
+      inspectOnly: options.readOnly === true,
       role: "worker",
       task,
       taskId: task.id,
@@ -732,8 +742,8 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     let currentBaseRef: string | undefined;
     const requestedBase = options.baseRef ?? "HEAD";
     currentBaseRef = tryResolveHead(repoRoot, requestedBase);
-    if (!currentBaseRef) {
-      throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}`);
+    if (!currentBaseRef && (worktreesEnabled || options.baseRef !== undefined)) {
+      throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}. Isolated worktrees require a commit. For a live directory omit baseRef and use readOnly:true for parallel inspection or worktrees:false for serial writes. Do not create a repository or commit without approval.`);
     }
     state.baseRef = currentBaseRef;
     state.currentBaseRef = currentBaseRef;

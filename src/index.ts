@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 
@@ -142,6 +142,17 @@ function resolveEnvironmentCwd(): string {
 function resolveContextCwd(ctx?: ExtensionContextLike): string {
   if (typeof ctx?.cwd === "string" && ctx.cwd.trim()) return ctx.cwd;
   return resolveEnvironmentCwd();
+}
+
+const workspaceDirectory = Type.Optional(Type.String({description: "Existing target directory, absolute or relative to the Pi session cwd. Shell cd does not persist."}));
+
+function toolCwd(ctx: ExtensionContextLike | undefined, value: unknown): string {
+  const base = resolveContextCwd(ctx);
+  if (value === undefined) return base;
+  if (typeof value !== "string" || !value.trim()) throw new Error("cwd must be an existing directory");
+  const target = realpathSync(path.resolve(base, value));
+  if (!statSync(target).isDirectory()) throw new Error("cwd is not a directory: " + target);
+  return target;
 }
 
 export interface ConductorExtensionOptions {
@@ -594,9 +605,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       name: "conductor_doctor",
       label: "Conductor Doctor",
       description: "Inspect local workspace, model pools and runtime availability without sending prompts.",
-      parameters: Type.Object({}),
-      async execute(_id, _params, _signal, _update, ctx) {
-        const cwd = resolveContextCwd(ctx);
+      parameters: Type.Object({cwd:workspaceDirectory}),
+      async execute(_id, params, _signal, _update, ctx) {
+        let cwd: string;
+        try { cwd = toolCwd(ctx, params.cwd); } catch (error) { return errorResult(error); }
         const registry = (ctx ?? activeCtx)?.modelRegistry as { runtime?: unknown } | undefined;
         const pools: Record<string, string | null> = {};
         for (const tier of ["fast", "standard", "strong"] as const) {
@@ -607,6 +619,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         }
         const details = {
           cwd, paseo: Boolean(process.env.PASEO_AGENT_ID), mode: ctx?.mode ?? "unknown",
+          hasHead: spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {cwd}).status === 0,
           git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, encoding: "utf8" }).stdout?.trim() === "true",
           flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
           budgets: orchestrator.configForRun(cwd).budgets,
@@ -646,6 +659,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         "Do not use conductor_goal for a single trivial edit where direct tools are sufficient.",
       ],
       parameters: Type.Object({
+        cwd: workspaceDirectory,
         goal: Type.String({ description: "Goal to accomplish" }),
         acceptanceCriteria: Type.Optional(Type.Array(Type.String({ description: "Goal-level acceptance criterion" }))),
         runId: Type.Optional(Type.String({ description: "Optional run id" })),
@@ -661,7 +675,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           if (!goal) return errorResult("goal is required");
           const options: OrchestratorGoalOptions = {
             goal,
-            cwd: resolveContextCwd(ctx),
+            cwd: toolCwd(ctx, params.cwd),
             acceptanceCriteria: Array.isArray(params.acceptanceCriteria)
               ? params.acceptanceCriteria.filter((item): item is string => typeof item === "string")
               : undefined,
@@ -684,6 +698,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               runId: result.state.runId,
               status: result.state.status,
               phase: result.state.phase,
+              cwd: options.cwd,
               completedTasks: completed,
               totalTasks: result.state.tasks.length,
               runDir: result.runDir,
@@ -709,15 +724,17 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         "Run pi-conductor team mode: schedule a task graph in dependency waves using isolated git worktrees, bounded concurrency, merge/arbiter handling, and steering.",
       promptSnippet: "Run pi-conductor team mode to execute a dependency task graph in parallel isolated worktrees.",
       promptGuidelines: [
-        "Use conductor_team when a task graph can be parallelized across waves and git worktrees.",
+        "Use cwd to target another directory. For parallel inspection of current files (even with no initial commit), use readOnly:true. For shared serial writes use worktrees:false. Never create a Git repo or baseline commit as a workaround without user approval.",
         "Provide explicit dependencies and acceptance criteria for every team task.",
       ],
       parameters: Type.Object({
+        cwd: workspaceDirectory,
         tasks: Type.Array(teamTaskSchema, { description: "Task graph" }),
         runId: Type.Optional(Type.String({ description: "Optional run id" })),
         baseRef: Type.Optional(Type.String({ description: "Git base ref/commit for wave 0" })),
         maxConcurrency: Type.Optional(Type.Number({ description: "Maximum parallel workers" })),
-        worktrees: Type.Optional(Type.Boolean({ description: "Enable isolated git worktrees" })),
+        readOnly: Type.Optional(Type.Boolean({description:"Parallel inspection of current files without Git HEAD. No shell, edits, MCP, extensions, worktrees or commits."})),
+        worktrees: Type.Optional(Type.Boolean({ description: "Isolated git worktrees require commits. False serializes shared writes." })),
         autoCommit: Type.Optional(Type.Boolean({ description: "Auto-commit worker changes inside worktrees" })),
         taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-worker timeout in milliseconds" })),
       }),
@@ -726,10 +743,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         const { progress, reportProgress, stopHeartbeat } = liveProgress(onUpdate);
         try {
           if (!Array.isArray(params.tasks)) return errorResult("tasks must be an array");
+          const cwd = toolCwd(ctx, params.cwd);
           const options: OrchestratorTeamOptions = {
             tasks: params.tasks as TeamTask[],
-            repoRoot: resolveContextCwd(ctx),
-            cwd: resolveContextCwd(ctx),
+            repoRoot: cwd, cwd, readOnly: params.readOnly === true,
             runId: typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined,
             baseRef: typeof params.baseRef === "string" && params.baseRef.trim() ? params.baseRef.trim() : undefined,
             maxConcurrency: parseNumberOption(params.maxConcurrency),
@@ -749,6 +766,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             details: {
               runId: result.state.runId,
               status: result.state.status,
+              cwd, readOnly:result.state.readOnly, maxConcurrency:result.state.maxConcurrency,
               waves: result.state.waves.map((wave) => ({ index: wave.index, status: wave.status, taskIds: wave.taskIds })),
               tasks: result.state.tasks.map((task) => ({ id: task.id, status: task.status, merge: task.merge?.method })),
               runDir: result.runDir,
@@ -773,6 +791,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       description: "Show pi-conductor status: active runs, recent runs, usage, routing, roles, and gates.",
       promptSnippet: "Inspect pi-conductor status, active runs, usage, and recent routing decisions.",
       parameters: Type.Object({
+        cwd: workspaceDirectory,
         runId: Type.Optional(Type.String({ description: "Optional active run id to inspect" })),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -781,10 +800,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           refreshWidget();
           const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
           const active = orchestrator.getActiveRun(runId);
+          const cwd = toolCwd(ctx, params.cwd ?? active?.cwd);
           const recentWork = active ? orchestrator.getRecentWork(active.runId) : [];
           const lines = [
             ...recentWork,
-            ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5 }),
+            ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5, cwd }),
             ...(active ? [`active run: ${active.runId} mode=${active.mode} paused=${active.controller.isPaused()} cancelled=${active.controller.isCancelled()}`] : []),
             ...(dashboard ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
           ];
@@ -793,7 +813,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             details: {
               recentWork,
               activeRuns: orchestrator.listActiveRuns().map((run) => ({ runId: run.runId, mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() })),
-              recentRuns: orchestrator.listRuns(8).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
+              cwd, recentRuns: orchestrator.listRuns(8, {cwd}).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
               usage: orchestrator.getUsage().summary(),
               routingLogPath: orchestrator.getRoutingLogPath(),
             },
@@ -810,13 +830,14 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       description: "List recent pi-conductor goal and team runs with status, task counts, and artifact locations.",
       promptSnippet: "List recent pi-conductor goal/team runs and their statuses.",
       parameters: Type.Object({
+        cwd: workspaceDirectory,
         limit: Type.Optional(Type.Number({ description: "Maximum number of runs to list" })),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         try {
           const limit = parseNumberOption(params.limit, 20) ?? 20;
-          const runs = orchestrator.listRuns(limit);
+          const runs = orchestrator.listRuns(limit, {cwd:toolCwd(ctx,params.cwd)});
           return {
             content: [{ type: "text", text: formatRunList(runs).join("\n") }],
             details: {
@@ -848,6 +869,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         "Use conductor_control with action=steer to send guidance to a running worker or goal loop.",
       ],
       parameters: Type.Object({
+        cwd: workspaceDirectory,
         action: Type.String({ description: "pause | resume | continue | cancel | steer | reply" }),
         messageId: Type.Optional(Type.String({description:"Help request id for reply"})),
         runId: Type.Optional(Type.String({ description: "Target active run id (default latest), or saved goal run id for resume/continue" })),
@@ -857,9 +879,14 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         try {
+          const cwd = toolCwd(ctx, params.cwd);
           const action = typeof params.action === "string" ? params.action.trim().toLowerCase() : "";
           const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
           const message = typeof params.message === "string" ? params.message.trim() : "";
+          if (params.cwd !== undefined && action !== "continue") {
+            const active = orchestrator.getActiveRun(runId);
+            if (active && (!active.cwd || realpathSync(active.cwd) !== cwd)) return errorResult("Active run cwd mismatch; specify the matching runId");
+          }
           let run;
           if (action === "pause") run = orchestrator.pauseRun(runId);
           else if (action === "resume") {
@@ -868,7 +895,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
               try {
                 const result = await orchestrator.resumePausedGoal(runId, {
-                  cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
+                  cwd, signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
                 });
                 refreshWidget();
                 return {
@@ -886,7 +913,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
             try {
               const result = await orchestrator.continueGoal(runId, {
-                cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
+                cwd, signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
               });
               refreshWidget();
               return {
