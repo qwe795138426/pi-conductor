@@ -23,6 +23,9 @@ export function buildPlannerPrompt(request: PlannerRequest): string {
   const lines = [
     "You are the pi-conductor planner. Produce a dependency-aware task graph for the goal.",
     "Do not implement anything; only plan.",
+    "Plan only actions the worker can perform. For commands the read-only reviewer cannot run, require saved evidence or worker output that the reviewer can inspect. Do not require the reviewer to run shell commands.",
+    ...(request.workerCapabilities ? ["Configured worker tools: " + request.workerCapabilities.tools.join(", ")] : []),
+    ...(request.reviewerCapabilities ? ["Configured reviewer tools: " + request.reviewerCapabilities.tools.join(", ")] : []),
     "",
     `Goal:\n${request.goal}`,
     "",
@@ -118,6 +121,7 @@ export function buildReviewerPrompt(request: ReviewerRequest): string {
   ];
   if (task.predictedFiles.length > 0) lines.push(`Predicted files: ${task.predictedFiles.join(", ")}`);
   if (request.allowedChecks.length > 0) lines.push(`Allowed checks: ${request.allowedChecks.join("; ")}`);
+  if (request.workerArtifactPaths?.length) lines.push("Unverified worker evidence (read if needed):", ...request.workerArtifactPaths);
   if (request.workerSummary) lines.push("", `Worker's unverified claim (${request.workerStatus ?? "unknown"}):\n${excerpt(request.workerSummary)}`);
   if (request.steering.length > 0) lines.push("", "Steering messages:", ...request.steering.map((item) => `- ${item}`));
   lines.push(
@@ -231,7 +235,11 @@ export function parseTaskResultBlock(text: string): ParsedTaskResultBlock | unde
   const statusMatch = /\bstatus\b[\s*`_]*:[ \t*`_]*(done|partial|blocked|failed)\b/i.exec(block);
   if (!statusMatch) return undefined;
   const summaryMatch = /\bsummary\b[\s*`_]*:[ \t*`_]*(.+)/i.exec(block);
-  const summary = (summaryMatch?.[1] ?? "")
+  const scalar = summaryMatch?.[1]?.trim() ?? "";
+  const multiline = summaryMatch && /^[|>][-+]?$/.test(scalar)
+    ? block.slice(summaryMatch.index + summaryMatch[0].length).replace(/\n[ \t]*`{3}\s*$/, "").trim()
+    : undefined;
+  const summary = multiline ?? scalar
     .replace(/[*`_]+\s*$/, "")
     .trim();
   return {

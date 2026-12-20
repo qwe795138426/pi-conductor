@@ -825,6 +825,8 @@ test("turn, wave, and time budgets terminate the goal", async () => {
     });
     assert.equal(waveResult.state.status, "budget_exhausted");
     assert.match(waveResult.state.completion?.reason ?? "", /wave budget/);
+    const retry = await continueGoal({config:waveConfig,goal:"wave budget",cwd:temp.dir,runDir:waveResult.runDir,runners:waveRunners});
+    assert.equal(retry.state.status,"budget_exhausted");
     assert.equal(logWave.worker.length, 0);
 
     let clock = new Date("2026-01-01T00:00:00.000Z");
@@ -1269,6 +1271,89 @@ test("reviewer pass without passed criteria evidence is downgraded to reject", a
   assert.equal(parsed.decision, "reject");
 });
 
+test("unanswered execution approval times out without starting work",{timeout:3000}, async () => {
+  const temp = makeTempDir();
+  try {
+    const {runners,log} = fakeRunners();
+    let approve!: () => void;
+    const result = await runGoal({config:configWith(()=>{}),runners,cwd:temp.dir,goal:"gate",taskTimeoutMs:50,
+      approvalGate:()=>new Promise(resolve=>{approve=()=>resolve({approved:true});})});
+    assert.equal(result.state.status,"blocked");
+    assert.match(result.state.completion?.reason ?? "", /timed out/);
+    approve();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(log.worker.length,0);
+  } finally {temp.cleanup();}
+});
+
+for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes review without rerunning a successful worker", async () => {
+  const temp = makeTempDir();
+  try {
+    const config = configWith(()=>{});
+    const options = {config,goal:"interrupted review",cwd:temp.dir,runId:"review-checkpoint"};
+    const store = new GoalStore(options);
+    let state = createGoalState(options);
+    state = applyTransition(state,{type:"plan_started"});
+    state = applyTransition(state,{type:"plan_completed",tasks:taskStates([task()],config)});
+    state = applyTransition(state,{type:"task_started",taskId:"T1"});
+    state = applyTransition(state,{type:"task_worker_done",taskId:"T1",summary:"saved result",status:"done"});
+    store.saveAll(state);
+    const artifact = store.writeTaskArtifact("T1","worker-attempt-1.json",{taskId:"T1",attempt:1,result:{status:"done",summary:"saved result"}});
+    const {runners,log} = fakeRunners();
+    const result = await recover({...options,runDir:store.paths.runDir,runners});
+    assert.equal(result.state.status,"complete");
+    assert.equal(log.worker.length,0);
+    assert.equal(log.reviewer.length,1);
+    assert.deepEqual(log.reviewer[0].workerArtifactPaths,[artifact]);
+    assert.equal(result.state.tasks[0].workerAttempts,1);
+  } finally {temp.cleanup();}
+});
+
+test("failed worker cannot pass from stale done text", async () => {
+  const {normalizeWorkerResult} = await import("../src/goal/executor.ts");
+  const text = "TASK_RESULT:\nstatus: done\nsummary: stale";
+  assert.equal(normalizeWorkerResult({text,status:"failed"}).status,"failed");
+  assert.equal(normalizeWorkerResult({text,timedOut:true}).status,"failed");
+});
+
+test("failed reviews cannot pass from stale data or text", () => {
+  for (const status of ["failed","blocked","partial"] as const) {
+    const stale = {status, data: review("pass"), text:JSON.stringify(review("pass"))};
+    assert.notEqual(normalizeReviewResult(stale,task()).decision,"pass");
+    assert.notEqual(normalizeGoalReviewResult({status,text:JSON.stringify(goalReview("complete"))}).decision,"complete");
+  }
+});
+
+test("controller cancellation interrupts worker backoff", {timeout:3000}, async () => {
+  const temp = makeTempDir();
+  try {
+    const controller = new GoalController();
+    const config = configWith(draft => { draft.retry.baseDelayMs = 10000; draft.budgets.maxAttemptsPerTask = 2; });
+    const {runners} = fakeRunners({worker:async () => ({status:"failed",error:"429 retry-after: 10",summary:"limited"})});
+    const result = await runGoal({config,controller,runners,cwd:temp.dir,goal:"retry",onProgress(e) {
+      if (e.type === "task_retry_backoff") setImmediate(() => controller.cancel("stop waiting"));
+    }});
+    assert.equal(result.state.status,"cancelled");
+    assert.equal(result.state.tasks[0].workerAttempts,1);
+  } finally { temp.cleanup(); }
+});
+
+test("a goal deadline aborts a running worker even with a longer task limit", async () => {
+  const temp = makeTempDir();
+  try {
+    let stopped = false;
+    const { runners } = fakeRunners({
+      worker: async ({signal}) => {
+        await new Promise<void>(resolve => signal?.addEventListener("abort", () => { stopped = true; resolve(); }));
+        return {status:"done",summary:"too late"};
+      },
+    });
+    const result = await runGoal({config:configWith(() => {}),goal:"deadline",cwd:temp.dir,runners,maxDurationMs:150,taskTimeoutMs:10000});
+    assert.equal(stopped,true);
+    assert.equal(result.state.status,"timeout");
+  } finally { temp.cleanup(); }
+});
+
 test("continueGoal resumes a blocked terminal run, keeps completed tasks, and resets blocked work", async () => {
   const temp = makeTempDir();
   try {
@@ -1288,8 +1373,11 @@ test("continueGoal resumes a blocked terminal run, keeps completed tasks, and re
       planner: async () => ({ tasks: [task({ id: "T1" })], notes: [] }),
       worker: async () => ({ status: "done", summary: "recovered", turns: 1 }),
     });
+    config.budgets.maxTurnsPerTask = 200;
     const continued = await continueGoal({
       config,
+      maxDurationMs: 55555,
+      taskTimeoutMs: 4321,
       goal: blocked.state.goal,
       cwd: temp.dir,
       runId: "run-continue",
@@ -1297,6 +1385,9 @@ test("continueGoal resumes a blocked terminal run, keeps completed tasks, and re
       runners: second.runners,
     });
     assert.equal(continued.state.status, "complete");
+    assert.equal(continued.state.limits.maxTurnsPerTask, 200);
+    assert.equal(continued.state.limits.maxDurationMs, 55555);
+    assert.equal(continued.state.limits.taskTimeoutMs, 4321);
     assert.equal(continued.state.tasks[0].status, "completed");
     assert.match(readFileSync(continued.eventsPath, "utf8"), /goal_continued/);
   } finally {
@@ -1565,7 +1656,8 @@ test("signal cancellation during an in-flight goal worker returns promptly and p
     const abortStartedAt = Date.now();
     abort.abort(new Error("paseo cancelled mid-goal"));
     const result = await runPromise;
-    assert.equal(observedSignal, abort.signal, "worker request should receive the tool signal");
+    assert.ok(observedSignal?.aborted);
+    assert.equal(observedSignal.reason, abort.signal.reason);
     assert.equal(result.state.status, "cancelled");
     assert.match(result.state.completion?.reason ?? "", /paseo cancelled mid-goal/);
     assert.equal(reviewerCalls, 0);

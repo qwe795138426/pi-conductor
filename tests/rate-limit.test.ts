@@ -26,6 +26,16 @@ test("adaptive RPM limiter enforces per-provider/model pacing and recovers gradu
   assert.equal(parseRetryAfterHeader("invalid"), undefined);
 });
 
+test("queued calls honor backoff received after queuing", async () => {
+  const limiter = new AdaptiveRateLimiter({providers:{p:{rpm:3000}}});
+  await limiter.acquire("p","fast");
+  const pending = limiter.acquire("p","fast");
+  const start = Date.now();
+  limiter.onRateLimit("p","fast",100);
+  await pending;
+  assert.ok(Date.now() - start >= 100);
+});
+
 test("routing exclude list blocks providers and individual models globally", async () => {
   const { AdaptiveModelRouter } = await import("../src/model-router.ts");
   const { FakeRegistry, fakeModel } = await import("./helpers/fakes.ts");
@@ -47,6 +57,10 @@ test("routing exclude list blocks providers and individual models globally", asy
 
 test("quota exhaustion is distinguished from transient RPM and rotates models with cooldown", async () => {
   assert.equal(isQuotaExhausted("insufficient_quota: billing balance is zero"), true);
+  for (const error of ["免费模型额度已用尽", "USAGE_LIMIT_EXCEEDED", "WEEKLY_LIMIT_EXCEEDED", "Insufficient account balance"]) {
+    assert.equal(classifyFailure(error).code,"quota_exhausted");
+  }
+  assert.equal(isQuotaExhausted("load balancer unavailable"), false);
   assert.equal(classifyFailure("429 rate limit").code, "rate_limit");
   assert.equal(classifyFailure("insufficient_quota").code, "quota_exhausted");
   const { AdaptiveModelRouter } = await import("../src/model-router.ts");
@@ -75,9 +89,13 @@ test("model health and cooldowns persist across router instances", async () => {
       now: () => new Date(clock),
     };
     const first = new AdaptiveModelRouter(options);
+    const concurrent = new AdaptiveModelRouter(options);
     first.recordOutcome({ modelRef: "p/a", failure: true, error: "401 invalid token" });
     assert.equal(first.getModelHealthSnapshot()["p/a"].failures, 1);
+    concurrent.recordOutcome({modelRef:"p/b",success:true});
     const second = new AdaptiveModelRouter(options);
+    assert.equal(second.getModelHealthSnapshot()["p/b"].successes,1);
+    assert.equal(second.getModelHealthSnapshot()["p/a"].failures,1);
     assert.equal((await second.resolveModelForTier("fast")).id, "b");
     clock += 120_000;
     const third = new AdaptiveModelRouter(options);

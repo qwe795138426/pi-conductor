@@ -71,10 +71,16 @@ function applyGrantExposure(config: RecordLike, patterns: readonly string[], ser
   }
   if (allTools) {
     // Respect an explicit hidden setting, otherwise make granted tools directly callable by workers.
-    if (config.exposure !== "hidden") toolExposure["*"] = "direct";
+    if (toolExposure["*"] !== "hidden") toolExposure["*"] = "direct";
   } else {
-    for (const tool of exactTools) if (toolExposure[tool] !== "hidden") toolExposure[tool] = "direct";
-    if (toolExposure["*"] !== "direct" && toolExposure["*"] !== "hidden") toolExposure["*"] = "hidden";
+    for (const tool of exactTools) {
+      const match = Object.keys(toolExposure).find(pattern => pattern.includes("*") &&
+        new RegExp("^" + pattern.split("*").map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$").test(tool));
+      const exposure = toolExposure[tool] ?? (match ? toolExposure[match] : undefined);
+      toolExposure[tool] = exposure === "hidden" ? "hidden" : "direct";
+    }
+    for (const tool of Object.keys(toolExposure)) if (!exactTools.includes(tool)) toolExposure[tool] = "hidden";
+    toolExposure["*"] = "hidden";
   }
   return { ...config, toolExposure };
 }
@@ -84,9 +90,11 @@ export function loadFilteredMcpConfig(options: { agentDir: string; cwd: string; 
   readConfigFile(path.join(options.agentDir, "mcp.json"), "global", state);
   const projectConfig = options.projectTrusted ? path.join(options.cwd, ".pi", "mcp.json") : undefined;
   if (projectConfig) readConfigFile(projectConfig, "project", state);
+  if (projectConfig && state.errors.length) state.servers.clear();
   const servers: any[] = [];
   for (const entry of state.servers.values()) {
-    if (entry.config.enabled === false) continue;
+    if (entry.config.enabled === false || entry.config.exposure === "hidden") continue;
+    if (!options.grants.network && "url" in entry.config) continue;
     if (!serverAllowed(options.grants.mcpToolPatterns, entry.name)) continue;
     servers.push({ ...entry, config: applyGrantExposure(entry.config, options.grants.mcpToolPatterns, entry.name) });
   }

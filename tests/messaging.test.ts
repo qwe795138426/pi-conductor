@@ -1,8 +1,31 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { test } from "node:test";
-import { MessageStore, formatMessageForPrompt, messageFilePath } from "../src/messaging.ts";
+import { MessageBus, MessageStore, formatMessageForPrompt, messageFilePath } from "../src/messaging.ts";
 import { makeTempDir } from "./helpers/fakes.ts";
+
+test("failed steering remains pending, alias CC and broadcast have independent receipts", async () => {
+  const temp = makeTempDir();
+  try {
+    const bus = new MessageBus(messageFilePath(temp.dir));
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const off = bus.subscribe("worker:B", async () => { throw Error("closed"); });
+    bus.send({from:"worker:A", to:"planner", cc:["task:B"], body:"schema"});
+    await tick();
+    off();
+    assert.equal(bus.inbox("worker:B", {unreadOnly:true}).length,1);
+    const seen: string[] = [];
+    bus.subscribe("task:B", m => { seen.push(m.body); });
+    bus.subscribe("worker:B", () => { seen.push("duplicate"); }, {kind:"request"});
+    await tick();
+    assert.equal(bus.inbox("worker:B", {unreadOnly:true}).length,0);
+    bus.signal({from:"worker:A", body:"freeze"});
+    await tick();
+    assert.deepEqual(seen,["schema","freeze"]);
+    assert.equal(bus.inbox("worker:A").length,0);
+    assert.equal(bus.inbox("planner", {unreadOnly:true}).length,2);
+  } finally { temp.cleanup(); }
+});
 
 test("MessageStore persists formal messages, threads, cc, priority, delivery and resolution", () => {
   const temp = makeTempDir();

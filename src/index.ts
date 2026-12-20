@@ -26,7 +26,7 @@ interface ExtensionUiLike {
   notify?: (message: string, level?: string) => void;
   setStatus?: (key: string, value: string | undefined) => void;
   setWidget?: (key: string, content: string[] | undefined, options?: Record<string, unknown>) => void;
-  confirm?: (title: string, message: string) => Promise<boolean> | boolean;
+  confirm?: (title: string, message: string, options?: {signal?:AbortSignal}) => Promise<boolean> | boolean;
 }
 
 interface ExtensionContextLike {
@@ -90,8 +90,10 @@ function safeLoadConfig(cwd: string, projectTrusted?: boolean): { loaded: Loaded
         // fall through to built-in defaults below
       }
     }
+    const denied = defaultConfig();
+    denied.routing.exclude = ["*"];
     const fallback: LoadedConfig = {
-      config: defaultConfig(),
+      config: denied,
       sources: { defaults: "built-in defaults", user: "skipped due to config error", project: "skipped due to config error" },
       userConfigPath: "",
       projectConfigPath: "",
@@ -167,14 +169,16 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   let widget: { update: (snapshot: TuiSnapshot) => void; close: () => void } | undefined;
   let dashboard: ConductorDashboard | undefined;
 
+  const runContexts = new Map<string, ExtensionContextLike>();
   orchestrator.setGateApprover(async (request) => {
-    if (config.orchestrator.gates.autoApprove) return { approved: true, approver: "config:autoApprove" };
-    const ui = activeCtx?.ui;
+    const owner = request.runId ? runContexts.get(request.runId) : undefined;
+    const ui = owner?.hasUI === false ? undefined : owner?.ui;
     if (ui?.confirm) {
       const ok = await Promise.resolve(
         ui.confirm(
           `pi-conductor approval: ${request.kind}`,
-          request.title ?? request.description ?? request.kind,
+          [request.runId, request.title, request.description, JSON.stringify(request.details ?? {})].filter(Boolean).join("\n"),
+          {signal:request.signal},
         ),
       );
       return { approved: Boolean(ok), approver: "user" };
@@ -237,7 +241,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     }
   }
 
-  orchestrator.onEvent(() => {
+  orchestrator.onEvent(event => {
+    if (event.type === "run_started" && event.runId && activeCtx) runContexts.set(event.runId, activeCtx);
+    if (event.type === "run_finished" && event.runId) runContexts.delete(event.runId);
     refreshWidget();
   });
 
@@ -252,7 +258,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     config = loadedState.loaded.config;
     configError = loadedState.error;
     orchestrator.setCwd(cwd);
-    orchestrator.setConfig(config);
+    orchestrator.setConfig(config, trusted ? cwd : undefined);
     if (ctx.modelRegistry) orchestrator.setRegistry(ctx.modelRegistry as never);
     orchestrator.setRoutingLogPath(
       config.routing.recordDecisions
@@ -421,6 +427,18 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         const run = orchestrator.cancelRun(runId, reason || undefined);
         refreshWidget();
         notify(run ? `cancelled ${run.runId}` : "no active run to cancel", run ? "info" : "warning");
+        return;
+      }
+
+      if (subcommand === "reply") {
+        const [runId, messageId, ...parts] = rest.trim().split(/\s+/);
+        if (!runId || !messageId || !parts.length) return notify("Usage: /conductor reply <runId> <messageId> <message>", "warning");
+        try {
+          orchestrator.replyToRequest(runId, messageId, parts.join(" "));
+          notify("Reply queued for " + messageId);
+        } catch (error) {
+          notify(error instanceof Error ? error.message : String(error), "error");
+        }
         return;
       }
 
@@ -614,7 +632,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           ? startHeartbeat({
               intervalMs: extensionOptions.heartbeatIntervalMs,
               getStatus: () => {
-                const active = orchestrator.getActiveRun();
+                const active = lastProgress?.runId ? orchestrator.getActiveRun(lastProgress.runId) : undefined;
                 return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress, activity: orchestrator.getActiveRunActivity(active.runId) } : undefined;
               },
               onUpdate: reportProgress,
@@ -697,7 +715,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           ? startHeartbeat({
               intervalMs: extensionOptions.heartbeatIntervalMs,
               getStatus: () => {
-                const active = orchestrator.getActiveRun();
+                const active = lastProgress?.runId ? orchestrator.getActiveRun(lastProgress.runId) : undefined;
                 return active ? { runId: active.runId, mode: active.mode, startedAt: active.startedAt, lastUpdate: lastProgress, activity: orchestrator.getActiveRunActivity(active.runId) } : undefined;
               },
               onUpdate: reportProgress,
@@ -824,7 +842,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         "Use conductor_control with action=steer to send guidance to a running worker or goal loop.",
       ],
       parameters: Type.Object({
-        action: Type.String({ description: "pause | resume | continue | cancel | steer" }),
+        action: Type.String({ description: "pause | resume | continue | cancel | steer | reply" }),
+        messageId: Type.Optional(Type.String({description:"Help request id for reply"})),
         runId: Type.Optional(Type.String({ description: "Target active run id (default latest), or saved goal run id for resume/continue" })),
         commit: Type.Optional(Type.Boolean({ description: "Opt in to scoped commits when resuming a saved paused goal" })),
         message: Type.Optional(Type.String({ description: "Steering message or cancel reason" })),
@@ -843,7 +862,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               const progress = createToolProgressReporter({ onUpdate: _onUpdate });
               try {
                 const result = await orchestrator.resumePausedGoal(runId, {
-                  cwd: resolveContextCwd(ctx), signal: _signal, onProgress: progress.onProgress, commit: params.commit === true,
+                  cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? progress.onProgress : undefined, commit: params.commit === true,
                 });
                 refreshWidget();
                 return {
@@ -851,6 +870,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
                   details: { ok: result.state.status === "complete", action, runId, mode: "goal", status: result.state.status, reportPath: result.reportPath },
                 };
               } finally {
+                progress.flush();
                 progress.dispose();
               }
             }
@@ -859,7 +879,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             const progress = createToolProgressReporter({ onUpdate: _onUpdate });
             try {
               const result = await orchestrator.continueGoal(runId, {
-                cwd: resolveContextCwd(ctx), signal: _signal, onProgress: progress.onProgress, commit: params.commit === true,
+                cwd: resolveContextCwd(ctx), signal: _signal, onProgress: typeof _onUpdate === "function" ? progress.onProgress : undefined, commit: params.commit === true,
               });
               refreshWidget();
               return {
@@ -872,6 +892,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             }
           }
           else if (action === "cancel") run = orchestrator.cancelRun(runId, message || undefined);
+          else if (action === "reply") {
+            if (!runId || !message || typeof params.messageId !== "string") return errorResult("reply needs runId, messageId and message");
+            run = orchestrator.replyToRequest(runId, params.messageId, message);
+          }
           else if (action === "steer") {
             if (!message) return errorResult("message is required for steer");
             run = orchestrator.steerRun(message, runId);
@@ -911,7 +935,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   // instead of waiting behind the long-running tool call.
   pi.on("input", (event, ctx) => {
     const active = orchestrator.getActiveRun();
-    if (!active) return { action: "continue" };
+    if (!active || orchestrator.listActiveRuns().length !== 1) return { action: "continue" };
     const record = (event ?? {}) as { text?: unknown; source?: unknown };
     if (record.source === "extension") return { action: "continue" };
     const text = typeof record.text === "string" ? record.text.trim() : "";
@@ -932,6 +956,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    for (const run of orchestrator.listActiveRuns()) orchestrator.cancelRun(run.runId, "host session shutdown");
     widget?.close();
     widget = undefined;
     dashboard = undefined;

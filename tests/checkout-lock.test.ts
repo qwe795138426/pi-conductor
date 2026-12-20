@@ -17,6 +17,10 @@ test("separate Paseo processes exclude writers and release on exit", {skip:proce
     });`], {cwd:temp.repo});
   try {
     await once(child.stdout,"data");
+    const controller = new (await import("../src/goal/types.ts")).GoalController();
+    const queued = withCheckoutLock(temp.repo, AbortSignal.timeout(2000), async () => 1, controller);
+    controller.cancel("cancel checkout wait");
+    await assert.rejects(queued,{name:"AbortError"});
     await assert.rejects(withCheckoutLock(temp.repo, AbortSignal.timeout(100), async () => 1), {name:"AbortError"});
     const exited = once(child,"exit");
     child.kill("SIGKILL");

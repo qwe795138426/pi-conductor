@@ -51,7 +51,9 @@ pi install ./pi-conductor
 | `/conductor pause [runId]` | 暂停活跃 run |
 | `/conductor resume [runId]` | 恢复暂停的 run |
 | `/conductor cancel [runId] [reason]` | 取消活跃 run |
-| `/conductor steer [runId] <message>` | 向活跃 goal/team run 发送 steering 消息 |
+| `/conductor steer [runId] <message>` | 向活跃 goal/team run 发送 steering 消息，Team 中会发给所有在线 worker |
+| `/conductor reply <runId> <messageId> <message>` | 定向回复活跃任务中的求助，保留消息线程 |
+| `/conductor continue [runId]` | 继续未完成的 Goal，使用当前预算和明确指定的时间限制 |
 | `/conductor gates` | 查看审批 gate 配置与决策历史 |
 | `/conductor help` | 查看帮助 |
 
@@ -63,7 +65,7 @@ pi install ./pi-conductor
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
 - `conductor_doctor` 显示工作目录、Git、flock、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
 - `conductor_route_preview` 接受 `{"description":"修复文档拼写","role":"worker","risk":"low"}`，预览新任务的模型、思考等级和路由依据。不会改变运行中会话的模型选择或写入路由日志。
-- `conductor_control` 接受 `{ action: "pause" | "resume" | "cancel" | "steer", runId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。仅支持已保存为 paused 的 Goal，未正常暂停的进程和 Team 不能通过这个入口恢复。
+- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "cancel" | "steer" | "reply", runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal，并刷新执行预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。Team 不支持持久化恢复。
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
@@ -82,8 +84,8 @@ pi install ./pi-conductor
 `conductor_goal` / `conductor_team` 的 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：
 
 - **取消**：传入的 `AbortSignal` 会经 `orchestrator.runGoal()` / `runTeam()` 进入 goal/team engine；engine 在规划、worker、review、merge 等 checkpoint 检查取消，默认 session runner 还会在 prompt 进行中监听 `abort`、立即停止并 dispose 会话。goal/task state 会持久化为 `cancelled`，team 会清理 worktree/分支。自定义 runner 若完全忽略 signal，engine 会先返回，但无法强制终止其后台 promise。
-- **进度**：引擎生命周期事件映射为安全、有界的 `RunProgressUpdate`（phase/status、task/wave、completed/total 等计数），再经 `src/progress.ts` 的 leading/trailing 节流器输出到 `onUpdate`（默认 250ms，收尾 flush）。运行期间每 5 秒发送 `heartbeat`，内容由最近进程/会话活动、最近模型响应时间和最近阶段/任务自动计算（例如 `running 30s · last activity 2s ago · last model reply 5s ago · task T1`），因此即使模型单次响应很久也能判断是否还活着。进度文本最长约 240 字符，且只由事件类型/ID/计数生成；`Bearer` token、API key/token/secret/password 等常见形态会被替换为 `[redacted]`。没有 `onUpdate`/`ctx.ui` 时安全降级为 no-op。
-- **运行中追加需求**：活跃 goal/team 运行期间，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
+- **进度**：引擎生命周期事件映射为安全、有界的 `RunProgressUpdate`（phase/status、task/wave、completed/total 等计数），再经 `src/progress.ts` 的 leading/trailing 节流器输出到 `onUpdate`（默认 250ms，收尾 flush）。运行期间每 5 秒发送 `heartbeat`，内容由最近进程/会话活动、最近模型响应时间和最近阶段/任务自动计算（例如 `running 30s · last activity 2s ago · last model reply 5s ago · task T1`），因此即使模型单次响应很久也能判断是否还活着。普通进度文本最长约 240 字符。求助及正式消息可包含正文，切勿在消息中发送凭据；`Bearer` token、API key/token/secret/password 等常见形态会被替换为 `[redacted]`。没有 `onUpdate`/`ctx.ui` 时安全降级为 no-op。
+- **运行中追加需求**：仅有一个活跃 goal/team 时，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
 - `/conductor goal` 与 `/conductor team` 也会转发 `ctx.signal`，cwd 解析规则见下节 Paseo/headless。
 
 ### Paseo / headless / RPC 使用
@@ -197,7 +199,7 @@ pi install ./pi-conductor
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。
 - **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`、`retry.quotaCooldownMs`；planner/reviewer/goal-reviewer 的重试次数按 `retry.maxRetries`（上限 12）轮换不同模型；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
 - **额度耗尽**：`quota_exhausted` 与临时 `rate_limit` 分开处理；额度耗尽的模型会进入 `retry.quotaCooldownMs` 冷却（默认 5 分钟），自动路由/重试会切换到其他未被拒绝的模型；全部冷却时明确失败，不会反复请求已耗尽额度的模型。
-- **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，避免单个 worker 多轮工具调用绕过 RPM。
+- **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，命中 RPM 规则时关闭底层 provider 自动重试，等待中的请求会重新检查退避期限。
 - **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；`routing.include` 是可选 allow-list，非空时只有匹配的模型可被自动选择；`routing.providerInclude` 可按 provider 限制模型（例如两个 sub2api 只允许 gpt-6.3-astra），不影响其他 provider；`routing.modelThinking` 可按 `provider/model`、模型 id、provider 或 glob 覆盖单个模型的 thinking（例如两个 gpt-6.3-astra 固定 `medium`，其余模型用 tier 的最高档）。命中的排除/未匹配白名单的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
 - **可用性轮换与降级**：失败模型会进入 `routing.modelCooldownMs` 冷却（默认 300s，按连续失败指数延长，上限 30 分钟；额度耗尽使用 `retry.quotaCooldownMs`），同一层优先轮换其他可用模型；当前层没有可用模型时按距离自动降级/切换层级（例如 strong → standard → fast）。健康/冷却状态持久化到路由日志同目录的 `model-health.json`，重启后仍会优先避开坏模型；可靠性统计同时影响排序。全部候选都在冷却或被排除时才明确失败。
 - **持久化与恢复**：run 目录写入 `state.json`、`TASKS.json`、`TODO.md`、`events.jsonl`、`report.md`、逐任务 artifacts；`resumeGoal()` 从检查点继续未完成任务。
@@ -210,19 +212,20 @@ pi install ./pi-conductor
 
 `src/team/` 实现：
 
+- **独立评审**由内置 Team worker 默认启用。独立只读会话在任务工作树中按验收项检查，拒绝时阻止提交和合并。可用 `review.requireIndependentReview` 控制 Team 的默认评审。通过 SDK 注入自定义 worker 且启用独立评审时，必须同时传入 `reviewer`，否则启动会失败。Goal 始终要求独立评审。
 - **依赖 wave 调度**：按任务图拓扑分层计算 wave，wave 内按 `maxConcurrency` 并发，且不跨 wave 重排；无 worktree 时强制单 writer（并发 1）。
 - **安全 worktree 隔离**：
   - 每个 run 在配置的 `worktreeRoot/<runId>` 下隔离，每个 task 获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支（不安全/Unicode 名称会加短哈希避免碰撞），从当前 wave base 创建；支持从 Paseo 的 linked worktree 创建/清理子 worktree 而不破坏父 worktree；
   - 严格拒绝路径穿越（`..`、分隔符、绝对路径、NUL/控制字符、`-` 开头）、根目录外路径和 symlink 逃逸；
   - writer lease 保证一个 worktree 同时只有一个 writer；
-  - wave 完成后清理 worktree 和（非 escalated）分支；测试全部使用临时 git 仓库。
+  - Team 默认在任务工作树内提交改动。填写非空 `predictedFiles` 时，变更范围限于这些路径和 `generatedFiles`。留空时整个任务工作树都在提交范围内。`autoCommit: false` 时，未提交改动会阻止完成。含改动的工作树和未合并的分支会保留，恢复位置见 `worktree_retained` 和 `branch_retained` 事件。
 - **合并管线**：
   - 可 fast-forward 时 fast-forward；
   - 不重叠修改走普通 merge（`disjoint`）；
   - 生成文件重叠时先回退到 base 再调用 `regenerateGeneratedFiles` 回调重新生成（`regenerated`）；
   - 语义重叠交给 arbiter worker（`arbiter`），检查 conflict markers 与未合并路径；
   - arbiter 失败或无法解决时触发 `escalate` 人类升级回调，中止 merge 并保持 repo 干净。
-  - 合并前要求被跟踪工作区干净（忽略未跟踪 worktree root），避免污染用户改动。
+  - 在临时工作树中集成，仲裁和生成回调须使用 `request.repoRoot`。回写前复查原分支、HEAD 和已跟踪文件，采用快进合并。
 - **Steering / mailbox**：`SteeringMailbox` 支持按 task、wave 或广播发送指导消息，交付时记录 `steering_queued` / `steering_delivered` 事件；`runTeam` 将 mailbox 和 `GoalController.steer()` 事件接入运行中的 worker。
 - **事件与产物**：run 目录写入 `state.json`、`events.jsonl`、`report.md`、`tasks/<id>/worker.json`。
 - **默认 session runners**：`createSessionTeamWorker` / `createSessionArbiter` 基于隔离 Pi 会话实现真实 worker 与语义合并 arbiter。
@@ -245,7 +248,7 @@ pi install ./pi-conductor
 `src/session.ts` 提供 `createIsolatedWorkerSession()`：
 
 - **共享宿主运行时**优先使用注入的 `modelRuntime` 或 Pi 1.10 的 `modelRegistry.runtime`。后者属于 SDK 内部字段。缺少该字段时，现代 SDK 在同一个注册表和 agent 目录内共享备用运行时。旧版 SDK 仍支持 `AuthStorage` / `ModelRegistry`。可在会话能力记录查看 `runtimeSource`。
-- **会话隔离**：每个 worker 独立创建 `SessionManager`（默认内存，`artifacts.persistSessions` 或 `sessionPersistence: "persisted"` 时落盘）、`SettingsManager`、资源加载器、system prompt、`cwd`/worktree 和工具白名单；不继承父会话消息与扩展运行时。worker 的 `SettingsManager` 默认将项目视为不受信任（只有显式传入 `projectTrusted: true` 才读取受信任项目资源），避免未受信任项目通过 MCP 配置影响 worker。
+- **会话隔离**：每个 worker 独立创建 `SessionManager`（默认内存，`artifacts.persistSessions` 或 `sessionPersistence: "persisted"` 时落盘）、`SettingsManager`、资源加载器、system prompt、`cwd`/worktree 和工具白名单；不继承父会话消息与扩展运行时。worker 的 `SettingsManager` 默认将项目视为不受信任。宿主确认项目可信后，内置会话从原工作区读取 `.pi/mcp.json` 并应用角色授权。临时工作树自己的 MCP 配置不会替代原工作区的限制。配置解析失败时关闭该会话的项目及全局 MCP 连接。
 - **安全默认值**：`planner`/`reviewer`/`goal-reviewer` 只读；`network` 默认关闭；`mcp` 默认空；递归编排/子代理/目标工具默认排除，只有显式点名才允许。
 - **显式授权**：`network: true` 允许网络类工具；`mcp: ["docs"]` 只加载 `docs` 服务器并把 `mcp__docs__*` 加入白名单；`extensions` 加载指定扩展。
 - **能力记录**：提供 `artifactDir` 时写入 `sessions/<role>-<taskId>.json`。
@@ -274,6 +277,7 @@ pi install ./pi-conductor
 npm test          # node --test tests/*.test.ts
 npm run typecheck # tsc --noEmit
 npm run check     # typecheck + tests
+npm run check:install  # 打包独立安装，验证 8 个虚拟模型及本地 RPC Goal 全流程
 ```
 
 当前测试覆盖：

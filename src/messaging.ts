@@ -66,11 +66,14 @@ function clean(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function address(name: string): string {
+  return name.replace(/^task:/, "worker:");
+}
+
 function recipientMatches(message: AgentMessage, recipient: string): boolean {
-  if (message.to === recipient || message.cc.includes(recipient) || message.to === "all") return true;
-  const taskId = recipient.startsWith("worker:") ? recipient.slice("worker:".length) : recipient.startsWith("task:") ? recipient.slice("task:".length) : undefined;
-  if (taskId && (message.to === `task:${taskId}` || message.to === `worker:${taskId}`)) return true;
-  return false;
+  const key = address(recipient);
+  if (message.to === "all") return address(message.from) !== key;
+  return address(message.to) === key || message.cc.some(name => address(name) === key);
 }
 
 function priorityRank(priority: AgentMessagePriority): number {
@@ -117,7 +120,8 @@ export class MessageStore {
         if (filter.threadId && message.threadId !== filter.threadId) return false;
         if (filter.unreadOnly) {
           if (filter.to) {
-            if (message.deliveredTo?.includes(filter.to)) return false;
+            if (message.status === "resolved" || message.status === "dead_letter" ||
+                message.deliveredTo?.includes(address(filter.to))) return false;
           } else if (message.status !== "queued") return false;
         }
         return true;
@@ -163,13 +167,14 @@ export class MessageStore {
   }
 
   markDelivered(ids: readonly string[], recipient?: string): number {
+    if (recipient) recipient = address(recipient);
     const set = new Set(ids);
     let changed = 0;
     for (const message of this.readRaw()) {
       if (!set.has(message.id)) continue;
       const already = recipient ? message.deliveredTo?.includes(recipient) ?? false : message.status !== "queued";
       if (already) continue;
-      message.status = "delivered";
+      if (message.status === "queued") message.status = "delivered";
       message.deliveredAt = this.now().toISOString();
       if (recipient) message.deliveredTo = [...new Set([...(message.deliveredTo ?? []), recipient])];
       this.append(message);
@@ -250,6 +255,11 @@ export class MessageBus {
   private readonly subscribers = new Map<string, Set<{ handler: MessageHandler; match?: MessageMatch }>>();
   private readonly now: () => Date;
   private connectionSeq = 0;
+  private readonly inFlight = new Set<string>();
+
+  activeWorkers(): string[] {
+    return [...this.subscribers.keys()].filter(key => key.startsWith("worker:"));
+  }
 
   constructor(filePath: string, options: MessageStoreOptions = {}) {
     this.filePath = path.resolve(filePath);
@@ -302,13 +312,13 @@ export class MessageBus {
   }
 
   subscribe(recipient: string, handler: MessageHandler, match?: MessageMatch): () => void {
-    const key = clean(recipient);
+    const key = address(clean(recipient));
     if (!key) throw new Error("recipient is required");
     let handlers = this.subscribers.get(key);
     if (!handlers) this.subscribers.set(key, handlers = new Set());
     const entry = { handler, match };
     handlers.add(entry);
-    void this.flush(key);
+    void this.flush(key).catch(() => { /* Keep pending on storage failure. */ });
     return () => {
       handlers?.delete(entry);
       if (handlers?.size === 0) this.subscribers.delete(key);
@@ -316,7 +326,7 @@ export class MessageBus {
   }
 
   hasSubscriber(recipient: string): boolean {
-    return (this.subscribers.get(recipient)?.size ?? 0) > 0;
+    return (this.subscribers.get(address(recipient))?.size ?? 0) > 0;
   }
 
   inbox(recipient: string, options: { unreadOnly?: boolean } = {}): AgentMessage[] {
@@ -349,18 +359,33 @@ export class MessageBus {
     const entries = this.subscribers.get(recipient);
     if (!entries || entries.size === 0) return;
     const messages = this.store.inbox(recipient, { unreadOnly: true });
-    for (const message of messages) await this.deliver(recipient, message, entries);
+    for (const message of messages) {
+      if (!entries.size) break;
+      if (this.store.inbox(recipient, { unreadOnly: true }).some(item => item.id === message.id)) {
+        await this.deliver(recipient, message, entries);
+      }
+    }
   }
 
   private async deliver(recipient: string, message: AgentMessage, entries: Set<{ handler: MessageHandler; match?: MessageMatch }>): Promise<void> {
     if (message.deliveredTo?.includes(recipient)) return;
     const matching = [...entries].filter((entry) => this.matches(message, recipient, entry.match));
     if (matching.length === 0) return;
-    // markDelivered is the linearization point: concurrent route/flush must not double-deliver.
-    if (this.store.markDelivered([message.id], recipient) === 0) return;
-    for (const entry of matching) {
-      try { await entry.handler(message); } catch { /* A failed subscriber must not break the bus. */ }
-    }
+    const key = JSON.stringify([recipient, message.id]);
+    if (this.inFlight.has(key)) return;
+    this.inFlight.add(key);
+    try {
+      let accepted = false;
+      for (const entry of matching) {
+        if (!entries.has(entry)) continue;
+        try {
+          const result = await entry.handler(message);
+          if (result !== "handled" && result !== false) accepted = true;
+        } catch { /* A rejected steer stays pending for reconnect. */ }
+      }
+      if (accepted) this.store.markDelivered([message.id], recipient);
+    } catch { /* Failed persistence leaves a replayable message. */ }
+    finally { this.inFlight.delete(key); }
   }
 }
 
@@ -372,6 +397,10 @@ export function getMessageBus(filePath: string, options: MessageStoreOptions = {
     liveBuses.set(key, bus);
   }
   return bus;
+}
+
+export function releaseMessageBus(bus: MessageBus): void {
+  if (liveBuses.get(bus.filePath) === bus) liveBuses.delete(bus.filePath);
 }
 
 export function resetMessageBusesForTests(): void {

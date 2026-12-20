@@ -1,8 +1,8 @@
 import { taskCategory } from "../model-router.ts";
-import { MessageStore, messageFilePath, formatMessageForPrompt } from "../messaging.ts";
 import { classifyFailure, computeRetryDelayMs, sleepWithAbort } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import { formatProgressMessage } from "../progress.ts";
@@ -29,6 +29,7 @@ import {
   GoalStore,
   createGoalRunId,
   createGoalState,
+  resolveGoalLimits,
   type GoalStorePaths,
 } from "./store.ts";
 import {
@@ -226,19 +227,30 @@ function consumeSteering(ctx: EngineContext): string[] {
   return messages;
 }
 
-async function runWithTimeout<T>(ctx: EngineContext, promise: Promise<T>, label: string): Promise<T> {
-  const timeoutMs = ctx.state.limits.taskTimeoutMs;
+async function runWithTimeout<T>(ctx: EngineContext, start: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> {
+  const controller = new AbortController();
+  if (checkAbort(ctx, label)) throw new RunAbortedError(cancellationReason(ctx));
+  const remaining = Date.parse(ctx.state.deadlineAt) - ctx.now().getTime();
+  const timeoutMs = Math.max(1, Math.min(ctx.state.limits.taskTimeoutMs || Infinity, remaining));
   const finiteTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let removeAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      promise,
+      start(controller.signal),
       new Promise<never>((_, reject) => {
         if (finiteTimeout) {
-          timer = setTimeout(() => reject(new RunnerTimeoutError(label)), timeoutMs);
+          timer = setTimeout(() => {
+            const error = new RunnerTimeoutError(label);
+            reject(error);
+            controller.abort(error);
+          }, timeoutMs);
         }
-        const onAbort = () => reject(new RunAbortedError(cancellationReason(ctx)));
+        const onAbort = () => {
+          const error = new RunAbortedError(cancellationReason(ctx));
+          reject(error);
+          controller.abort(ctx.options.signal?.reason ?? error);
+        };
         ctx.options.signal?.addEventListener("abort", onAbort, { once: true });
         const unsubscribe = ctx.controller?.onEvent((event) => {
           if (event.type === "cancel") onAbort();
@@ -256,16 +268,16 @@ async function runWithTimeout<T>(ctx: EngineContext, promise: Promise<T>, label:
   }
 }
 
-function drainMessagesFor(ctx: EngineContext, recipient: string): string[] {
+async function waitForRetry(ctx: EngineContext, delayMs: number): Promise<boolean> {
+  if (checkAbort(ctx, "retry backoff")) return false;
+  const cancel = new AbortController();
+  const off = ctx.controller?.onEvent(event => { if (event.type === "cancel") cancel.abort(); });
   try {
-    const store = new MessageStore(messageFilePath(ctx.state.runDir), { now: ctx.now });
-    const messages = store.inbox(recipient, { unreadOnly: true });
-    if (messages.length === 0) return [];
-    store.markDelivered(messages.map((message) => message.id), recipient);
-    return messages.map(formatMessageForPrompt);
-  } catch {
-    return [];
-  }
+    const signal = ctx.options.signal ? AbortSignal.any([ctx.options.signal, cancel.signal]) : cancel.signal;
+    const remaining = Date.parse(ctx.state.deadlineAt) - ctx.now().getTime();
+    await sleepWithAbort(Math.min(delayMs, remaining), signal);
+    return !checkAbort(ctx, "retry backoff");
+  } finally { off?.(); }
 }
 
 function baseRequest(ctx: EngineContext, role: RunnerRole) {
@@ -331,6 +343,8 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   const request: PlannerRequest = {
     ...base,
     role: "planner",
+    workerCapabilities: roleCapabilities(ctx.config, "worker"),
+    reviewerCapabilities: roleCapabilities(ctx.config, "reviewer"),
     iteration,
     replanScope: scope,
     feedback: replanFeedback,
@@ -348,7 +362,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   const maxPlannerAttempts = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
   for (;;) {
     try {
-      result = await runWithTimeout(ctx, planGoal(request, ctx.options.runners.planner), "planner");
+      result = await runWithTimeout(ctx, signal => planGoal({ ...request, signal }, ctx.options.runners.planner), "planner");
       break;
     } catch (error) {
       if (error instanceof RunAbortedError) {
@@ -370,8 +384,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
         persist(ctx);
         if (failure.code === "rate_limit") {
           const delayMs = computeRetryDelayMs(ctx.config.retry, plannerAttempts, message);
-          const waited = await sleepWithAbort(delayMs, ctx.options.signal);
-          if (!waited || checkAbort(ctx, "planner retry backoff")) return;
+          if (!await waitForRetry(ctx, delayMs)) return;
           if (checkControl(ctx, "planner retry backoff")) return;
         }
         request.previousFailure = true;
@@ -504,7 +517,9 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   let task = getTask(ctx.state, taskId);
   task.tier = computeTierForTask(task);
   if (!ctx.executionGateApproved && ctx.options.approvalGate) {
-    const decision = await ctx.options.approvalGate({
+    const approve = ctx.options.approvalGate;
+    const decision = await runWithTimeout(ctx, async signal => approve({
+      signal,
       kind: "before_execution",
       runId: ctx.state.runId,
       mode: "goal",
@@ -519,7 +534,13 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
         taskTitle: task.title,
         tasks: ctx.state.tasks.map((item) => ({ id: item.id, title: item.title, status: item.status })),
       },
+    }), "execution approval").catch(error => {
+      if (error instanceof RunnerTimeoutError || error instanceof RunAbortedError) {
+        return {approved:false,reason:error.message,approver:"interrupted"};
+      }
+      throw error;
     });
+    if (checkControl(ctx, "after execution approval")) return;
     const approved = decision?.approved === true;
     recordEvent(ctx, {
       type: approved ? "approval_gate_approved" : "approval_gate_denied",
@@ -558,6 +579,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   const base = baseRequest(ctx, "worker");
   const workerRequest: WorkerRequest = {
     ...base,
+    remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "worker",
     task: stripTaskState(task),
     attempt: task.workerAttempts,
@@ -567,7 +589,6 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     feedback: [...task.reviewerFeedback],
     previousSummary: task.lastWorkerSummary,
     tier: task.tier,
-    steering: [...base.steering, ...drainMessagesFor(ctx, `worker:${taskId}`)],
     prompt: "",
   };
 
@@ -575,7 +596,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   try {
     workerResult = await runWithTimeout(
       ctx,
-      executeWorkerTask(workerRequest, ctx.options.runners.worker),
+      signal => executeWorkerTask({ ...workerRequest, signal }, ctx.options.runners.worker),
       "worker",
     );
   } catch (error) {
@@ -610,6 +631,10 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     recordedAt: nowIso(ctx),
   });
   if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
+  if (task.turns >= ctx.state.limits.maxTurnsPerTask && workerResult.status !== "done") {
+    stopWith(ctx,"budget_exhausted","turn budget exhausted for " + taskId);
+    return;
+  }
   if (checkAbort(ctx, "after worker")) {
     // Cancellation/timeout may leave the task in executing state; reset so a later inspection is consistent.
     const current = getTask(ctx.state, taskId);
@@ -620,7 +645,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
 
   if (workerResult.status !== "done") {
     const workerFailure = classifyFailure(workerResult.error ?? workerResult.summary, workerResult.timedOut);
-    if (workerResult.model && workerResult.status !== "blocked" && (workerResult as { errorCode?: string }).errorCode === undefined) {
+    if (workerResult.model && workerResult.status === "failed" && (workerResult as { errorCode?: string }).errorCode === undefined) {
       ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), failure: true, quotaExhausted: workerFailure.code === "quota_exhausted" });
     }
     transition(ctx, {
@@ -629,7 +654,11 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
       error: workerResult.error ?? workerResult.summary ?? `worker returned ${workerResult.status}`,
     });
     task = getTask(ctx.state, taskId);
-    const failure = classifyFailure(task.error, workerResult.timedOut);
+    const failure = {
+      code: workerResult.errorCode ?? workerFailure.code,
+      retryable: workerResult.retryable ?? workerFailure.retryable,
+      retryAfterMs: workerResult.retryAfterMs ?? workerFailure.retryAfterMs,
+    };
     recordEvent(ctx, {
       type: "task_worker_failed",
       message: `task ${task.id} worker failed: ${task.error ?? workerResult.status}`,
@@ -637,9 +666,9 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
       details: { status: workerResult.status, timedOut: workerResult.timedOut, errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs },
     });
     persist(ctx);
-    if (task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
+    if (workerResult.status === "failed" && task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
       if (failure.code === "rate_limit") {
-        const delayMs = computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error);
+        const delayMs = failure.retryAfterMs ?? computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error);
         recordEvent(ctx, {
           type: "task_retry_backoff",
           message: `task ${taskId} rate-limited; waiting ${delayMs}ms before retry`,
@@ -647,8 +676,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
           details: { delayMs, attempt: task.failureCount, error: task.error },
         });
         persist(ctx);
-        const waited = await sleepWithAbort(delayMs, ctx.options.signal);
-        if (!waited || checkAbort(ctx, "retry backoff")) return;
+        if (!await waitForRetry(ctx, delayMs)) return;
         if (checkControl(ctx, "retry backoff")) return;
       }
       if (ctx.config.routing.escalateOnFailure) applyEscalation(ctx, taskId, "worker failure");
@@ -662,7 +690,8 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
       persist(ctx);
       return;
     }
-    transition(ctx, { type: "task_blocked", taskId, reason: `worker failed after ${task.failureCount} attempt(s)` });
+    const reason = workerResult.status === "failed" ? `worker failed after ${task.failureCount} attempt(s)` : workerResult.summary;
+    transition(ctx, { type: "task_blocked", taskId, reason });
     recordEvent(ctx, {
       type: "task_blocked",
       message: `task ${taskId} blocked after worker failures`,
@@ -694,9 +723,19 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     return;
   }
 
+  await reviewWorkerResult(ctx, taskId, workerResult, workerArtifact);
+}
+
+async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResult: {summary:string; status:string; model?:string}, workerArtifact:string): Promise<void> {
+  let task = getTask(ctx.state, taskId);
+  if (task.turns >= ctx.state.limits.maxTurnsPerTask) {
+    stopWith(ctx,"budget_exhausted","turn budget exhausted before review for " + taskId);
+    return;
+  }
   const reviewerBase = baseRequest(ctx, "reviewer");
   const reviewerRequest: ReviewerRequest = {
     ...reviewerBase,
+    remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "reviewer",
     task: stripTaskState(task),
     workerSummary: workerResult.summary,
@@ -713,7 +752,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     try {
       review = await runWithTimeout(
         ctx,
-        runIndependentReview(reviewerRequest, ctx.options.runners.reviewer),
+        signal => runIndependentReview({ ...reviewerRequest, signal }, ctx.options.runners.reviewer),
         "reviewer",
       );
       if (review.decision === "failed" && attempt < maxRoleRetries && classifyFailure(review.error ?? review.summary).retryable) {
@@ -862,7 +901,7 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   const maxRoleRetries = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
   for (let attempt = 1; ; attempt += 1) {
     try {
-      review = await runWithTimeout(ctx, runGoalReview(request, ctx.options.runners.goalReviewer), "goal reviewer");
+      review = await runWithTimeout(ctx, signal => runGoalReview({ ...request, signal }, ctx.options.runners.goalReviewer), "goal reviewer");
       if (review.decision === "failed" && attempt < maxRoleRetries && classifyFailure(review.error ?? review.summary).retryable) {
         request.previousFailure = true;
         recordEvent(ctx, { type: "goal_review_retry", message: `goal reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, details: { attempt, error: review.error ?? review.summary } });
@@ -983,6 +1022,22 @@ async function runLoop(ctx: EngineContext): Promise<void> {
       ctx.state.phase === "rework" ||
       ctx.state.phase === "escalate"
     ) {
+      const interrupted = ctx.state.tasks.find(task => task.status === "reviewing" && task.lastWorkerStatus === "done");
+      if (interrupted) {
+        const file = ctx.store.workerArtifactPath(interrupted.id, interrupted.workerAttempts);
+        if (realpathSync(file) !== path.join(realpathSync(ctx.state.runDir), path.relative(ctx.state.runDir, file))) {
+          throw new GoalStateError("Worker artifact outside run directory");
+        }
+        const saved = JSON.parse(readFileSync(file, "utf8"));
+        if (saved.taskId !== interrupted.id || saved.attempt !== interrupted.workerAttempts ||
+            saved.result?.status !== "done" || typeof saved.result.summary !== "string") {
+          throw new GoalStateError("Worker artifact does not match interrupted review");
+        }
+        ctx.state.phase = "review";
+        recordEvent(ctx, {type:"review_resumed",taskId:interrupted.id,message:"Resuming independent review from worker artifact"});
+        await reviewWorkerResult(ctx, interrupted.id, saved.result, file);
+        continue;
+      }
       for (const task of ctx.state.tasks) {
         if (task.status === "executing" || task.status === "reviewing") task.status = "pending";
       }
@@ -1045,7 +1100,10 @@ function resultFor(store: GoalStore, state: GoalState): GoalRunResult {
 
 async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
   try {
-    await runLoop(ctx);
+    const waves = ctx.state.tasks.length ? taskGraphWaves(ctx.state.tasks).length : 0;
+    if (waves > ctx.state.limits.maxWaves) {
+      stopWith(ctx, "budget_exhausted", "wave budget exceeded on recovery: " + waves);
+    } else await runLoop(ctx);
   } catch (error) {
     if (!isTerminalGoalStatus(ctx.state.status)) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -1065,7 +1123,7 @@ async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
 }
 
 export async function runGoal(options: GoalRunOptions): Promise<GoalRunResult> {
-  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => runGoalLocked(options));
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => runGoalLocked(options), options.controller);
 }
 
 async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
@@ -1111,7 +1169,7 @@ async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
 }
 
 export async function continueGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
-  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => continueGoalLocked(options));
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => continueGoalLocked(options), options.controller);
 }
 
 async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResult> {
@@ -1127,10 +1185,15 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     throw new GoalStateError("cannot continue a completed goal");
   }
   const nowDate = now();
+  const checkpointStatus = state.status;
+  state.limits = resolveGoalLimits(options.config, {
+    maxDurationMs: options.maxDurationMs ?? state.limits.maxDurationMs,
+    taskTimeoutMs: options.taskTimeoutMs ?? state.limits.taskTimeoutMs,
+  });
+  state.deadlineAt = new Date(nowDate.getTime() + state.limits.maxDurationMs).toISOString();
   if (isTerminalGoalStatus(state.status) || state.status === "paused") {
-    state.deadlineAt = new Date(nowDate.getTime() + state.limits.maxDurationMs).toISOString();
     state = applyTransition(state, { type: "continued", at: nowDate.toISOString() });
-    store.appendEvent(state, { type: "goal_continued", phase: state.phase, message: `goal continued from ${state.status} checkpoint` }, now);
+    store.appendEvent(state, { type: "goal_continued", phase: state.phase, message: `goal continued from ${checkpointStatus} checkpoint` }, now);
   } else {
     store.appendEvent(state, { type: "goal_continued", phase: state.phase, message: `goal continued from ${state.phase} checkpoint` }, now);
   }
@@ -1138,6 +1201,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
   for (const task of state.tasks) {
     if (task.status === "completed") continue;
     const previous = task.status;
+    if (previous === "reviewing" && task.lastWorkerStatus === "done") { task.turns = 0; continue; }
     if (previous === "blocked" || previous === "failed" || previous === "executing" || previous === "reviewing") {
       task.status = "pending";
       task.failureCount = 0;
@@ -1148,6 +1212,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
       recovered.push({ taskId: task.id, message: `task ${task.id} reset to pending from ${previous} for continue` });
     }
   }
+  if (state.phase === "goal_review" && recovered.length) state.phase = "execute";
   state.error = undefined;
   const ctx: EngineContext = {
     options,
@@ -1166,7 +1231,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
 }
 
 export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
-  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => resumeGoalLocked(options));
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => resumeGoalLocked(options), options.controller);
 }
 
 async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResult> {
@@ -1193,6 +1258,7 @@ async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResu
   const recoveredTasks: Array<{ taskId: string; message: string }> = [];
   for (const task of state.tasks) {
     const previousStatus = task.status;
+    if (task.status === "reviewing" && task.lastWorkerStatus === "done") continue;
     if (task.status === "executing" || task.status === "reviewing") {
       task.status = "pending";
       recoveredTasks.push({ taskId: task.id, message: `task ${task.id} reset to pending from interrupted ${previousStatus}` });

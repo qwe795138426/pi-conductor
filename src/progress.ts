@@ -199,6 +199,13 @@ export function createToolProgressReporter(options: ToolProgressReporterOptions)
   const onProgress = (update: RunProgressUpdate): void => {
     if (closed || !onUpdate) return;
     const current = now();
+    if (update.type === "help_requested" || update.type === "agent_message") {
+      clearTimer();
+      emitPending();
+      lastEmitAt = current;
+      emit(update);
+      return;
+    }
     if (!pending && current - lastEmitAt >= interval) {
       lastEmitAt = current;
       emit(update);

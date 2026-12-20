@@ -19,7 +19,8 @@ export interface NormalizedWorkerResult {
 export function normalizeWorkerResult(result: RunnerResult, fallbackSummary = ""): NormalizedWorkerResult {
   let status = result.status;
   let summary = result.summary ?? "";
-  if (typeof result.text === "string" && result.text.trim()) {
+  if ((result.timedOut || result.error) && status !== "blocked") status = "failed";
+  if ((!status || status === "done") && typeof result.text === "string" && result.text.trim()) {
     const parsed = parseTaskResultBlock(result.text);
     if (parsed) {
       status = parsed.status;

@@ -295,14 +295,7 @@ export class WorktreeManager {
       allowFailure: true,
     });
     if (add.status !== 0) {
-      if (existsSync(target)) {
-        try {
-          this.removeSafeDirectory(target);
-        } catch {
-          // best effort cleanup after failed git worktree add
-        }
-      }
-      runGit(["worktree", "prune"], { cwd: this.repoRoot, allowFailure: true });
+      // A competing creator may own the target. Never remove it on add failure.
       throw new WorktreeGitError(
         `git worktree add failed for ${options.taskId}: ${add.stderr.trim() || add.stdout.trim() || add.error || "unknown error"}`,
         { args: ["worktree", "add", "-b", branch, target, baseRef], cwd: this.repoRoot, status: add.status, stderr: add.stderr, stdout: add.stdout },
@@ -446,7 +439,7 @@ export function commitWorktreeChanges(
   message: string,
   options: { allowEmpty?: boolean } = {},
 ): { commit?: string; changed: boolean } {
-  const status = runGit(["status", "--porcelain"], { cwd: worktreePath });
+  const status = runGit(["status", "--porcelain", "--untracked-files=all", "-z"], { cwd: worktreePath });
   const changed = status.stdout.trim().length > 0;
   if (!changed && !options.allowEmpty) {
     return { changed: false, commit: gitStdout(["rev-parse", "HEAD"], { cwd: worktreePath }) };

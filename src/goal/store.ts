@@ -495,6 +495,10 @@ export class GoalStore {
     return event;
   }
 
+  workerArtifactPath(taskId: string, attempt: number): string {
+    return path.join(this.paths.tasksDir, sanitizeTaskId(taskId), "worker-attempt-" + attempt + ".json");
+  }
+
   writeTaskArtifact(taskId: string, name: string, content: unknown): string {
     const dir = path.join(this.paths.tasksDir, sanitizeTaskId(taskId));
     mkdirSync(dir, { recursive: true });

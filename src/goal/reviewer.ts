@@ -99,6 +99,19 @@ export function normalizeReviewResult(
       reviewedAt: new Date().toISOString(),
     };
   }
+  if (runnerResult.status === "failed" || runnerResult.status === "blocked" || runnerResult.status === "partial") {
+    return {
+      decision: runnerResult.status === "blocked" ? "blocked" : "failed",
+      summary: runnerResult.summary ?? runnerResult.error ?? `reviewer ${runnerResult.status}`,
+      criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
+      requiredChanges: [],
+      turns: runnerResult.turns,
+      model: runnerResult.model,
+      thinkingLevel: runnerResult.thinkingLevel,
+      error: runnerResult.error,
+      reviewedAt: new Date().toISOString(),
+    };
+  }
   let raw: unknown = runnerResult.data;
   if (raw === undefined && runnerResult.text) {
     try {
@@ -134,19 +147,6 @@ export function normalizeReviewResult(
       thinkingLevel: runnerResult.thinkingLevel,
       reviewedAt: new Date().toISOString(),
     }, task);
-  }
-  if (runnerResult.status === "failed" || runnerResult.status === "blocked") {
-    return {
-      decision: runnerResult.status,
-      summary: runnerResult.summary ?? runnerResult.error ?? `reviewer ${runnerResult.status}`,
-      criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
-      requiredChanges: [],
-      turns: runnerResult.turns,
-      model: runnerResult.model,
-      thinkingLevel: runnerResult.thinkingLevel,
-      error: runnerResult.error,
-      reviewedAt: new Date().toISOString(),
-    };
   }
   return {
     decision: "reject",

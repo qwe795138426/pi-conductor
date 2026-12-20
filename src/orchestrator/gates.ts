@@ -9,6 +9,7 @@ export interface GateRequest extends ApprovalGateRequest {
 
 export interface GateDecision extends ApprovalGateDecision {
   requestId: string;
+  runId?: string;
   kind: string;
   approved: boolean;
   decidedAt: string;
@@ -95,6 +96,7 @@ export class ApprovalGateManager {
     if (!this.requires(kind)) {
       return {
         requestId: request.id,
+        runId: request.runId,
         kind,
         approved: true,
         approver: "policy:not-required",
@@ -131,8 +133,14 @@ export class ApprovalGateManager {
         approver = "approver:error";
       }
     }
+    if (request.signal?.aborted) {
+      approved = false;
+      approver = "interrupted";
+      reason = "Approval expired or cancelled";
+    }
     const decision: GateDecision = {
       requestId: request.id,
+      runId: request.runId,
       kind,
       approved,
       reason,

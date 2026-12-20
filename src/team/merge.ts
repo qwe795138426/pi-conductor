@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdtempSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type {
@@ -85,7 +86,7 @@ export function isGeneratedFile(
 }
 
 function parseLines(output: string): string[] {
-  return [...new Set(output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+  return [...new Set(output.split("\0").filter(Boolean))];
 }
 
 function isSafeRepoRelativePath(file: string): boolean {
@@ -174,7 +175,7 @@ function restoreTrackedClean(ctx: MergeContext): void {
 }
 
 function unmergedFiles(ctx: MergeContext): string[] {
-  return parseLines(ctx.git(["diff", "--name-only", "--diff-filter=U"]).stdout);
+  return parseLines(ctx.git(["diff", "--name-only", "-z", "--diff-filter=U"]).stdout);
 }
 
 function hasConflictMarkers(repoRoot: string, files: readonly string[]): string[] {
@@ -271,6 +272,7 @@ async function escalateTask(
       escalationError = error instanceof Error ? error.message : String(error);
     }
   }
+  ctx.options.signal?.throwIfAborted();
   const resolved = escalation?.resolved === true || escalation?.decision === "resolved";
   if (resolved) {
     const candidateFiles = [...new Set([...details.conflicts, ...details.overlappingFiles, ...unmergedFiles(ctx)])];
@@ -300,6 +302,7 @@ async function escalateTask(
     }
     stageSafePaths(ctx, [...new Set([...details.conflicts, ...details.overlappingFiles, ...stillUnmerged])]);
     const committed = commitPendingMerge(ctx, `conductor: human-resolved merge for ${task.taskId}`, headBefore);
+    if (committed.commit === headBefore) committed.error = "No resolution committed";
     if (committed.error) {
       const commitReason = `human-resolved merge commit failed: ${committed.error}`;
       restoreTrackedClean(ctx);
@@ -432,6 +435,7 @@ async function resolveWithArbiter(
   } catch (error) {
     arbiterError = error instanceof Error ? error.message : String(error);
   }
+  ctx.options.signal?.throwIfAborted();
   if (!arbiterResult || arbiterError || arbiterResult.status === "failed" || arbiterResult.status === "blocked" || arbiterResult.resolved === false) {
     const reason = arbiterError ?? arbiterResult?.error ?? "arbiter failed to resolve merge";
     const remaining = unmergedFiles(ctx);
@@ -533,6 +537,7 @@ async function regenerateAndMerge(
       regenError = error instanceof Error ? error.message : String(error);
     }
   }
+  ctx.options.signal?.throwIfAborted();
   const regenOk =
     regenError === undefined &&
     (regen === true || regen === undefined || (typeof regen === "object" && regen !== null && regen.ok !== false));
@@ -604,7 +609,7 @@ async function mergeOne(ctx: MergeContext, task: MergeTaskInput, alreadyMergedTa
     });
     return { taskId: task.taskId, status: "skipped", method: "skipped", branch, files: [], reason: "no commits ahead of wave base" };
   }
-  const files = parseLines(ctx.git(["diff", "--name-only", taskBase, branch]).stdout);
+  const files = parseLines(ctx.git(["diff", "--name-only", "-z", taskBase, branch]).stdout);
   const generatedFiles = files.filter((file) => isGeneratedFile(file, task.generatedFiles, ctx.options.generatedFilePatterns));
   const nonGeneratedFiles = files.filter((file) => !generatedFiles.includes(file));
   const headBefore = headCommit(ctx);
@@ -637,7 +642,7 @@ async function mergeOne(ctx: MergeContext, task: MergeTaskInput, alreadyMergedTa
     });
   }
 
-  const integrationFiles = parseLines(ctx.git(["diff", "--name-only", taskBase, "HEAD"]).stdout);
+  const integrationFiles = parseLines(ctx.git(["diff", "--name-only", "-z", taskBase, "HEAD"]).stdout);
   const integrationSet = new Set(integrationFiles);
   const overlappingFiles = files.filter((file) => integrationSet.has(file));
   const overlappingNonGenerated = overlappingFiles.filter((file) => !generatedFiles.includes(file));
@@ -692,6 +697,36 @@ async function mergeOne(ctx: MergeContext, task: MergeTaskInput, alreadyMergedTa
  * semantic arbitration for overlapping edits, and human escalation.
  */
 export async function mergeTaskBranches(options: MergeOptions): Promise<MergeReport> {
+  const main = {cwd:options.repoRoot};
+  const head = gitStdout(["rev-parse", "HEAD"], main);
+  const branch = gitStdout(["rev-parse", "--abbrev-ref", "HEAD"], main);
+  const checkMain = () => {
+    if (gitStdout(["rev-parse", "HEAD"], main) !== head || gitStdout(["rev-parse", "--abbrev-ref", "HEAD"], main) !== branch ||
+        gitStdout(["status", "--porcelain", "--untracked-files=no"], main)) {
+      throw new MergeError("Changed or dirty checkout, refusing to publish integration");
+    }
+  };
+  checkMain();
+  const root = mkdtempSync(path.join(tmpdir(), "pi-conductor-integration-"));
+  const integration = path.join(root,"work");
+  let added = false;
+  try {
+    runGit(["worktree","add","--detach",integration,head], main);
+    added = true;
+    const report = await integrateBranches({...options,repoRoot:integration});
+    if (report.finalRef && report.finalRef !== head) {
+      options.signal?.throwIfAborted();
+      checkMain();
+      runGit(["merge", "--ff-only", "--no-overwrite-ignore", report.finalRef],main);
+    }
+    return report;
+  } finally {
+    if (added) runGit(["worktree","remove","--force",integration],main);
+    rmdirSync(root);
+  }
+}
+
+async function integrateBranches(options: MergeOptions): Promise<MergeReport> {
   const ctx = makeContext(options);
   if (options.tasks.length === 0) {
     return { status: "merged", results: [], baseRef: ctx.baseRef, finalRef: headCommit(ctx) };
@@ -701,7 +736,7 @@ export async function mergeTaskBranches(options: MergeOptions): Promise<MergeRep
     throw new MergeError(`baseRef ${JSON.stringify(ctx.baseRef)} is not a valid commit in ${ctx.repoRoot}`);
   }
   const dirty = ctx.git(["status", "--porcelain", "--untracked-files=no"]);
-  if (dirty.status === 0 && dirty.stdout.trim().length > 0) {
+  if (dirty.status !== 0 || dirty.stdout.trim().length > 0) {
     throw new MergeError(
       `mergeTaskBranches requires a clean tracked working tree in ${ctx.repoRoot}; refusing to merge into a dirty checkout`,
     );

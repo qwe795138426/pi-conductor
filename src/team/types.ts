@@ -139,6 +139,7 @@ export interface TeamState {
 }
 
 export interface TeamWorkerRequest {
+  remainingTurns?: number;
   role: "worker";
   task: TeamTask;
   taskId: string;
@@ -294,6 +295,7 @@ export interface TeamRunOptions {
   runDir?: string;
   artifactRoot?: string;
   worker: TeamWorkerRunner;
+  reviewer?: import("../goal/types.ts").ReviewerRunner;
   arbiter?: ArbiterRunner;
   escalate?: HumanEscalationHandler;
   regenerateGeneratedFiles?: GeneratedFileRegenerator;

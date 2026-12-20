@@ -18,6 +18,7 @@ export interface SessionTeamRunnerOptions {
   config: ConductorConfig;
   router?: AdaptiveModelRouter;
   registry?: ModelRegistryLike;
+  trustedMcpRoot?: string;
   modelRuntime?: unknown;
   modelRegistry?: unknown;
   sdk?: PiSdkLike;
@@ -67,6 +68,7 @@ async function promptSession(
   signal?: AbortSignal,
   onStarted?: () => void,
 ): Promise<{ timedOut: boolean; aborted: boolean }> {
+  if (signal?.aborted) return {aborted:true, timedOut:false};
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let aborted = false;
@@ -103,9 +105,9 @@ async function promptSession(
 
 function collectSessionText(session: {
   subscribe?: (listener: (event: unknown) => void) => () => void;
-}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void): { getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
+}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void, limit?:number): { getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
   const output = new SessionOutput(onActivity);
-  const unsubscribe = session.subscribe?.(output.receive) ?? (() => {});
+  const unsubscribe = output.subscribe(session,limit);
   return { getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, describeFailure: () => output.describeFailure(), unsubscribe };
 }
 
@@ -116,6 +118,7 @@ function buildTeamPrompt(request: TeamWorkerRequest): string {
     "Acceptance criteria:",
     ...request.task.acceptanceCriteria.map((criterion) => `- ${criterion}`),
     `Work only inside: ${request.cwd}`,
+    ...(request.task.predictedFiles.length ? [`Allowed files: ${JSON.stringify([...request.task.predictedFiles,...(request.task.generatedFiles ?? [])])}`] : []),
     "Finish with a TASK_RESULT block containing status and summary.",
   ];
   if (request.steering.length > 0) {
@@ -158,6 +161,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       artifactDir: request.artifactDir,
       model: selected.model,
       thinkingLevel: selected.thinkingLevel,
+      trustedMcpRoot: options.trustedMcpRoot,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
       rateLimiter: options.rateLimiter,
@@ -166,7 +170,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       sdk: options.sdk,
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.`,
     });
-    const collector = collectSessionText(created.session, options.onActivity);
+    const collector = collectSessionText(created.session, options.onActivity, request.remainingTurns ?? options.config.budgets.maxTurnsPerTask);
     const messageBus = request.artifactDir && typeof created.session.steer === "function"
       ? getMessageBus(messageFilePath(request.artifactDir))
       : undefined;
@@ -174,7 +178,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
     try {
       const { timedOut, aborted } = await promptSession(created.session, promptText, request.timeoutMs, request.signal, () => {
         unsubscribeBus = messageBus?.subscribe(`worker:${request.task.id}`, async (message: AgentMessage) => {
-          await created.session.steer?.(formatMessageForPrompt(message));
+          return created.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
         });
       });
       if (aborted) {
@@ -209,7 +213,8 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       const text = collector.answer();
       const parsed = parseTaskResultBlock(text);
       return {
-        status: parsed?.status ?? "done",
+        status: parsed?.status ?? "failed",
+        ...(!parsed ? {error:"Missing TASK_RESULT status"} : {}),
         summary: parsed?.summary || text.trim().slice(0, 500),
         text,
         turns: collector.getTurns() || 1,
@@ -266,6 +271,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       taskId: `arbiter-${request.taskId}`,
       model: selected.model,
       thinkingLevel: selected.thinkingLevel,
+      trustedMcpRoot: options.trustedMcpRoot,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
       rateLimiter: options.rateLimiter,

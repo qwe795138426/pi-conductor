@@ -12,6 +12,22 @@ function managerFor(repo: ReturnType<typeof createTempGitRepo>, runId: string): 
   return new WorktreeManager({ repoRoot: repo.repo, worktreeRoot: repo.worktreeRoot, runId });
 }
 
+test("integration refuses publication when the main checkout changes during merge", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const manager = managerFor(repo,"user-edit");
+    const tracked = repo.git(["ls-files"]).stdout.trim().split("\n")[0];
+    const task = createTaskBranch(repo, manager, {waveIndex:0,taskId:"T",files:{"new.txt":"work"}});
+    await assert.rejects(mergeTaskBranches({repoRoot:repo.repo,baseRef:repo.baseRef,
+      tasks:[{taskId:"T",branch:task.branch,baseRef:repo.baseRef}],
+      onEvent:() => repo.write(tracked,"user changes")}), /dirty checkout/);
+    assert.equal(repo.read(tracked),"user changes");
+    assert.equal(repo.exists("new.txt"),false);
+    assert.equal(repo.git(["show",task.branch+":new.txt"]).stdout,"work");
+    assert.equal(repo.git(["diff","--cached","--name-only"]).stdout,"");
+  } finally {repo.cleanup();}
+});
+
 test("mergeTaskBranches fast-forwards the first branch and merges disjoint changes", async () => {
   const repo = createTempGitRepo();
   try {
@@ -74,7 +90,7 @@ test("overlapping edits are resolved by a semantic merge arbiter", async () => {
       ],
       arbiter: async (request) => {
         arbiterCalls.push(request);
-        writeFileSync(path.join(repo.repo, "shared.txt"), "A+B\n", "utf8");
+        writeFileSync(path.join(request.repoRoot, "shared.txt"), "A+B\n", "utf8");
         return { status: "resolved", resolved: true, summary: "combined both edits", model: "fake/arbiter", thinkingLevel: "medium" };
       },
     });
@@ -127,7 +143,7 @@ test("overlapping generated files are regenerated instead of semantically merged
       ],
       regenerate: async (request) => {
         regenerateCalls.push(request);
-        writeFileSync(path.join(repo.repo, "gen/out.txt"), "regenerated A+B\n", "utf8");
+        writeFileSync(path.join(request.repoRoot, "gen/out.txt"), "regenerated A+B\n", "utf8");
         return { ok: true, files: ["gen/out.txt"] };
       },
     });
@@ -299,8 +315,8 @@ test("human escalation that resolves overlapping edits commits the result and le
         { taskId: "T1", branch: a.branch, baseRef: base },
         { taskId: "T2", branch: b.branch, baseRef: base },
       ],
-      escalate: async () => {
-        writeFileSync(path.join(repo.repo, "shared.txt"), "A+B resolved\n", "utf8");
+      escalate: async (request) => {
+        writeFileSync(path.join(request.repoRoot, "shared.txt"), "A+B resolved\n", "utf8");
         return { decision: "resolved", summary: "human combined edits" };
       },
       onEvent: (event) => events.push(event.type),
@@ -346,9 +362,9 @@ test("human escalation leaving conflict markers is rejected and rolled back clea
         { taskId: "T1", branch: a.branch, baseRef: base },
         { taskId: "T2", branch: b.branch, baseRef: base },
       ],
-      escalate: async () => {
+      escalate: async (request) => {
         writeFileSync(
-          path.join(repo.repo, "shared.txt"),
+          path.join(request.repoRoot, "shared.txt"),
           "<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> task\n",
           "utf8",
         );

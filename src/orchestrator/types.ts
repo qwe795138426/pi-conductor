@@ -195,6 +195,7 @@ export interface OrchestratorTeamOptions {
   runDir?: string;
   artifactRoot?: string;
   worker?: TeamWorkerRunner;
+  reviewer?: import("../goal/types.ts").ReviewerRunner;
   arbiter?: ArbiterRunner;
   escalate?: HumanEscalationHandler;
   regenerateGeneratedFiles?: GeneratedFileRegenerator;

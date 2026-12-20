@@ -120,6 +120,8 @@ function restoreEnv(snapshot: EnvSnapshot): void {
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
   const config = defaultConfig();
+  // These tests inject standalone workers and exercise scheduling without a model.
+  config.review.requireIndependentReview = false;
   mutator(config);
   return config;
 }
@@ -325,6 +327,13 @@ test("Paseo minimal goal/team flows run without UI from a linked worktree with s
         ...options,
         worktrees: options.worktrees ?? true,
         worker: teamWorker as never,
+        reviewer: async request => {
+          assert.equal(request.readOnly,true);
+          const file=path.join(request.cwd,"team.txt");
+          const passed=readFileSync(file,"utf8") === "team " + request.runId + "\n";
+          return {data:{decision:passed?"pass":"reject",summary:"checked team file",
+            criteria:[{criterion:"team file exists",passed,evidence:file}],requiredChanges:[]}};
+        },
       });
 
     const { pi, tools, handlers } = createFakePi();

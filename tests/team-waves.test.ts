@@ -19,6 +19,8 @@ import { createTempGitRepo } from "./helpers/team-git.ts";
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
   const config = defaultConfig();
+  // These tests inject standalone workers and exercise scheduling without a model.
+  config.review.requireIndependentReview = false;
   mutator(config);
   return config;
 }
@@ -187,17 +189,20 @@ test("runTeam enforces per-task timeout and turn budgets", async () => {
       cfg.budgets.maxTurnsPerTask = 2;
       cfg.team.worktreeRoot = repo.worktreeRoot;
     });
+    let stopped = false;
     const timedOut = await runTeam({
       config,
       tasks: [task("T1")],
       repoRoot: repo.repo,
       runId: "waves-timeout",
       taskTimeoutMs: 25,
-      worker: async () => {
+      worker: async ({signal}) => {
+        signal?.addEventListener("abort", () => { stopped = true; });
         await new Promise((resolve) => setTimeout(resolve, 120));
         return { status: "done", summary: "too late" };
       },
     });
+    assert.equal(stopped,true);
     assert.equal(timedOut.state.status, "failed");
     assert.equal(timedOut.state.tasks[0].status, "failed");
     assert.match(timedOut.state.tasks[0].error ?? "", /timed out/);
@@ -230,7 +235,7 @@ test("runTeam pauses before waves and resumes cooperatively", async () => {
     let workerCalls = 0;
     const runPromise = runTeam({
       config,
-      tasks: [task("T1")],
+      tasks: [task("T1",[],{predictedFiles:["paused.txt"]})],
       repoRoot: repo.repo,
       runId: "waves-pause",
       controller,
@@ -256,7 +261,7 @@ test("runTeam pauses before waves and resumes cooperatively", async () => {
   }
 });
 
-test("runTeam cancellation during a wave skips merging and cleans worktrees", async () => {
+test("runTeam cancellation skips merging and retains uncommitted work", async () => {
   const repo = createTempGitRepo();
   try {
     const config = configWith((cfg) => {
@@ -280,13 +285,91 @@ test("runTeam cancellation during a wave skips merging and cleans worktrees", as
     assert.equal(result.state.error, "stop mid wave");
     assert.equal(result.state.tasks[0].status, "blocked");
     assert.equal(repo.exists("T1.txt"), false);
-    assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
-    assert.equal(repo.git(["branch", "--list", "conductor/*"]).stdout, "");
+    assert.equal(readFileSync(path.join(result.state.tasks[0].worktreePath!,"T1.txt"),"utf8"),"should not merge\n");
     assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
     assert.match(readFileSync(result.eventsPath, "utf8"), /team_cancelled/);
   } finally {
     repo.cleanup();
   }
+});
+
+test("cancellation during merge approval prevents the final merge", {timeout:3000}, async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith(cfg => { cfg.team.worktrees = true; cfg.team.worktreeRoot = repo.worktreeRoot; });
+    const controller = new GoalController();
+    const result = await runTeam({config, controller, tasks:[task("T1",[],{predictedFiles:["gate.txt"]})], repoRoot:repo.repo,
+      approvalGate: async request => {
+        if (request.kind === "before_merge") {
+          setImmediate(() => controller.cancel("stop at approval"));
+          return new Promise<never>(() => {});
+        }
+        return { approved:true, approver:"test" };
+      },
+      worker:async request => {
+        writeFileSync(path.join(request.cwd,"gate.txt"),"pending");
+        return { status:"done",summary:"done",turns:1 };
+      }});
+    assert.equal(result.state.status,"cancelled");
+    assert.equal(repo.exists("gate.txt"),false);
+    assert.doesNotMatch(readFileSync(result.eventsPath,"utf8"),/wave_merge_started/);
+  } finally { repo.cleanup(); }
+});
+
+test("read-only quota rotation charges both attempts against one budget",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const config=configWith(cfg=>{cfg.roles.worker.readOnly=true;cfg.budgets.maxTurnsPerTask=5;cfg.retry.enabled=true;cfg.retry.maxRetries=1;});
+    const seen:number[]=[];
+    const result=await runTeam({config,repoRoot:repo.repo,tasks:[task("T1")],worker:async req=>{
+      seen.push(req.remainingTurns!);
+      if(req.attempt===1) return {status:"failed",errorCode:"quota_exhausted",model:"test/a",turns:2};
+      return {status:"done",model:"test/b",turns:1};
+    }});
+    assert.deepEqual(seen,[5,3]);
+    assert.equal(result.state.status,"complete");
+    assert.equal(result.state.tasks[0].turns,3);
+  } finally {repo.cleanup();}
+});
+
+test("required Team review cannot be bypassed by a custom worker",async()=>{
+  const repo = createTempGitRepo();
+  try {
+    let started = false;
+    await assert.rejects(runTeam({config:defaultConfig(),repoRoot:repo.repo,tasks:[task("T1")],
+      worker:async()=>{ started=true; return {status:"done"}; }}),/Independent review required/);
+    assert.equal(started,false);
+  } finally {repo.cleanup();}
+});
+
+test("out-of-scope output blocks automatic commit even with status.showUntrackedFiles=no",async()=>{
+  const repo = createTempGitRepo();
+  try {
+    repo.git(["config","status.showUntrackedFiles","no"]);
+    const config = configWith(cfg=>{cfg.team.worktrees=true;cfg.team.worktreeRoot=repo.worktreeRoot;});
+    const result = await runTeam({config,repoRoot:repo.repo,tasks:[task("T1")],worker:async request=>{
+      writeFileSync(path.join(request.cwd,"outside.txt"),"draft");
+      return {status:"done"};
+    }});
+    assert.equal(result.state.tasks[0].status,"blocked");
+    assert.equal(repo.exists("outside.txt"),false);
+    assert.equal(readFileSync(path.join(result.state.tasks[0].worktreePath!,"outside.txt"),"utf8"),"draft");
+  } finally {repo.cleanup();}
+});
+
+for (const status of ["done","partial"] as const) test("uncommitted " + status + " output stays recoverable", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith(cfg => { cfg.team.worktrees=true; cfg.team.worktreeRoot=repo.worktreeRoot; });
+    const result = await runTeam({config,repoRoot:repo.repo,tasks:[task("T1",[],{predictedFiles:["成果.txt"]})],autoCommit:false,
+      worker:async request=>{
+        writeFileSync(path.join(request.cwd,"成果.txt"),"keep");
+        return {status,summary:"draft"};
+      }});
+    assert.notEqual(result.state.status,"complete");
+    assert.equal(readFileSync(path.join(result.state.tasks[0].worktreePath!,"成果.txt"),"utf8"),"keep");
+    assert.equal(repo.exists("成果.txt"),false);
+  } finally { repo.cleanup(); }
 });
 
 test("runTeam cleans up worktrees when a gate throws unexpectedly", async () => {
@@ -298,7 +381,7 @@ test("runTeam cleans up worktrees when a gate throws unexpectedly", async () => 
     });
     const result = await runTeam({
       config,
-      tasks: [task("T1")],
+      tasks: [task("T1",[],{predictedFiles:["gate.txt"]})],
       repoRoot: repo.repo,
       runId: "waves-gate-throw",
       approvalGate: async (request) => {
@@ -312,8 +395,8 @@ test("runTeam cleans up worktrees when a gate throws unexpectedly", async () => 
     });
     assert.equal(result.state.status, "failed");
     assert.match(result.state.error ?? "", /before_merge exploded/);
-    assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
-    assert.equal(repo.git(["branch", "--list", "conductor/*"]).stdout, "");
+    assert.equal(existsSync(result.state.tasks[0].worktreePath!),false);
+    assert.equal(repo.git(["show",result.state.tasks[0].branch+":gate.txt"]).stdout.trim(),"work");
     assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
     assert.match(readFileSync(result.eventsPath, "utf8"), /team_failed/);
   } finally {
@@ -449,7 +532,7 @@ test("team progress updates are bounded, omit sensitive content, and survive cal
   }
 });
 
-test("signal cancellation during an in-flight team worker returns promptly and cleans worktrees", async () => {
+test("signal cancellation during a team worker returns promptly and retains partial work", async () => {
   const repo = createTempGitRepo();
   try {
     const config = configWith((cfg) => {
@@ -482,13 +565,13 @@ test("signal cancellation during an in-flight team worker returns promptly and c
     const abortStartedAt = Date.now();
     abort.abort(new Error("paseo cancelled team"));
     const result = await runPromise;
-    assert.equal(observedSignal, abort.signal, "worker request should receive the tool signal");
+    assert.ok(observedSignal?.aborted);
+    assert.equal(observedSignal.reason, abort.signal.reason);
     assert.equal(result.state.status, "cancelled");
     assert.match(result.state.error ?? "", /paseo cancelled team/);
     assert.equal(result.state.tasks[0].status, "blocked");
     assert.ok(Date.now() - abortStartedAt < 400, "abort must not wait for the task timeout");
-    assert.equal(result.state.tasks[0].worktreePath ? existsSync(result.state.tasks[0].worktreePath) : false, false);
-    assert.equal(repo.git(["branch", "--list", "conductor/*"]).stdout, "");
+    assert.equal(readFileSync(path.join(result.state.tasks[0].worktreePath!,"partial.txt"),"utf8"),"partial\n");
     assert.equal(repo.git(["status", "--porcelain", "--untracked-files=no"]).stdout, "");
     assert.equal(repo.exists("partial.txt"), false);
     assert.match(readFileSync(result.eventsPath, "utf8"), /team_cancelled/);

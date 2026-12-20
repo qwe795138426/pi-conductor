@@ -24,6 +24,7 @@ export interface SessionGoalRunnerOptions {
   config: ConductorConfig;
   router?: AdaptiveModelRouter;
   registry?: ModelRegistryLike;
+  trustedMcpRoot?: string;
   modelRuntime?: unknown;
   modelRegistry?: unknown;
   sdk?: PiSdkLike;
@@ -119,10 +120,11 @@ async function runSession(
     role,
     cwd: request.cwd,
     runId: request.runId,
-    taskId: taskId ?? `${role}-${request.runId}`,
+    taskId,
     artifactDir: request.artifactDir,
     model: selected.model,
     thinkingLevel: selected.thinkingLevel,
+    trustedMcpRoot: options.trustedMcpRoot,
     modelRuntime: options.modelRuntime,
     modelRegistry: options.modelRegistry,
     rateLimiter: options.rateLimiter,
@@ -141,12 +143,13 @@ async function runSession(
   const recordRoleFailure = (failure: ReturnType<typeof classifyFailure>) => {
     const ref = sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined);
     if (!ref) return;
-    options.onOutcome?.({ modelRef: ref, sessionId, failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
+    options.onOutcome?.({ modelRef: ref, sessionId, taskKind: role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role), failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
   };
   let unsubscribe: (() => void) | undefined;
   let unsubscribeBus: (() => void) | undefined;
   try {
-    unsubscribe = sessionResult.session.subscribe?.(output.receive);
+    if (request.signal?.aborted) return {status:"failed",error:"cancelled",summary:role + " cancelled",turns:0};
+    unsubscribe = output.subscribe(sessionResult.session,request.remainingTurns);
     let timedOut = false;
     let aborted = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -168,7 +171,7 @@ async function runSession(
       });
       const promptPromise = Promise.resolve(sessionResult.session.prompt?.(promptText));
       unsubscribeBus = messageBus?.subscribe(recipient, async (message: AgentMessage) => {
-        await sessionResult.session.steer?.(formatMessageForPrompt(message));
+        return sessionResult.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
       });
       const outcome = await Promise.race([
         promptPromise.then(() => "done" as const),
@@ -185,7 +188,9 @@ async function runSession(
       if (timer) clearTimeout(timer);
       if (onAbort) request.signal?.removeEventListener("abort", onAbort);
     }
-    if (aborted) {
+    if (aborted && request.signal?.reason?.name === "RunnerTimeoutError") {
+      timedOut = true;
+    } else if (aborted) {
       await sessionResult.dispose();
       return {
         status: "failed",
@@ -217,7 +222,10 @@ async function runSession(
         endedAt: new Date().toISOString(),
       };
     }
+    if (output.budgetReached) return {status:"blocked",summary:"turn budget exhausted",turns:output.turns};
     const parsedTaskResult = parseTaskResultBlock(output.answer());
+    const modelRef = sessionResult.capabilities.model?.ref;
+    if (modelRef) options.onOutcome?.({modelRef,sessionId,success:true,taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
     return {
       status: parsedTaskResult?.status ?? "done",
       summary: parsedTaskResult?.summary || output.text.trim().slice(0, 500),

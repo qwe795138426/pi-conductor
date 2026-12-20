@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -114,16 +115,25 @@ export function modelHasCapability(model: ModelDescriptor, tag: string): boolean
   }
 }
 
+function matchesAccess(model: Pick<ModelDescriptor, "provider" | "id">, pattern: string, providerScoped = false): boolean {
+  const value = pattern.trim();
+  const names = [modelRef(model), model.id];
+  if (!providerScoped) names.push(model.provider);
+  if (!/[*?]/.test(value)) return names.includes(value);
+  const re = globToRegExp(value);
+  return names.some(name => re.test(name));
+}
+
 export function isModelExcluded(model: Pick<ModelDescriptor, "provider" | "id">, config: ConductorConfig): boolean {
-  return (config.routing.exclude ?? []).some((pattern) => matchesModelPattern(model, pattern));
+  return (config.routing.exclude ?? []).some((pattern) => matchesAccess(model, pattern));
 }
 
 export function isModelAllowed(model: Pick<ModelDescriptor, "provider" | "id">, config: ConductorConfig): boolean {
   const include = config.routing.include ?? [];
-  if (include.length > 0 && !include.some((pattern) => matchesModelPattern(model, pattern))) return false;
+  if (include.length > 0 && !include.some((pattern) => matchesAccess(model, pattern))) return false;
   const providerInclude = config.routing.providerInclude?.[model.provider];
   if (providerInclude && providerInclude.length > 0) {
-    return providerInclude.some((pattern) => matchesModelPattern(model, pattern) || matchesModelPattern(model, `${model.provider}/${pattern}`));
+    return providerInclude.some((pattern) => matchesAccess(model, pattern, true));
   }
   return true;
 }
@@ -232,7 +242,7 @@ export function workerKind(text: string): TaskKind {
 }
 
 export function taskCategory(task: { title: string; scope: string }): TaskKind {
-  return workerKind(task.title + "\n" + task.scope);
+  return workerKind(task.title + " " + task.scope);
 }
 
 export class RoutingMetricsStore {
@@ -532,17 +542,17 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
 
   let escalationSteps = 0;
   if ((input.retryAttempt ?? 0) > 0) {
-    escalationSteps += 1;
+    if (config.routing.escalateOnFailure) escalationSteps = 1;
     signals.push("retry_attempt");
     reasons.push(`retry attempt ${input.retryAttempt}`);
   }
   if (input.previousFailure || (input.failureCount ?? 0) > 0) {
-    escalationSteps += 1;
+    if (config.routing.escalateOnFailure) escalationSteps = 1;
     signals.push("previous_failure");
     reasons.push("previous failure");
   }
   if (input.reviewerRejected || (input.reviewRejectCount ?? 0) > 0) {
-    escalationSteps += 1;
+    if (config.routing.escalateOnReviewReject) escalationSteps += 1;
     signals.push("reviewer_rejection");
     reasons.push("reviewer rejection");
   }
@@ -810,7 +820,7 @@ export class AdaptiveModelRouter {
       const match = candidates.find(
         (candidate) => candidate.model.provider === provider && candidate.model.id === id,
       );
-      if (match && availabilityRank(match.model, match.available) < 3) return match.model;
+      if (match && availabilityRank(match.model, match.available) < 3 && await this.isModelUsable(registry, match.model)) return match.model;
     } catch {
       // not found
     }
@@ -969,6 +979,28 @@ export class AdaptiveModelRouter {
   }
 
   private updateHealth(ref: string, outcome: RoutingOutcome): void {
+    if (!outcome.failure && !outcome.success && !outcome.quotaExhausted) return;
+    let fd: number | undefined;
+    let writable = false;
+    try {
+      if (this.healthPath) {
+        mkdirSync(path.dirname(this.healthPath), {recursive:true});
+        if (process.platform === "linux") {
+          fd = openSync(this.healthPath + ".lock", "a", 0o600);
+          const lock = spawnSync("flock", ["-w", "1", "3"], {stdio:["ignore","ignore","pipe",fd]});
+          if (lock.status !== 0) throw new Error("health lock unavailable");
+        }
+        this.loadHealth();
+        writable = true;
+      }
+    } catch { /* Keep the local update without overwriting a contested snapshot. */ }
+    try {
+      this.applyHealthOutcome(ref,outcome);
+      if (writable) this.persistHealth();
+    } finally { if (fd !== undefined) closeSync(fd); }
+  }
+
+  private applyHealthOutcome(ref: string, outcome: RoutingOutcome): void {
     const now = this.now();
     const entry = this.modelHealth.get(ref) ?? { failures: 0, successes: 0 };
     if (outcome.failure || outcome.quotaExhausted) {
@@ -992,7 +1024,6 @@ export class AdaptiveModelRouter {
       this.modelCooldowns.delete(ref);
     }
     this.modelHealth.set(ref, entry);
-    this.persistHealth();
   }
 
   getModelHealthSnapshot(): Record<string, ModelHealthEntry> {
@@ -1087,14 +1118,7 @@ export class AdaptiveModelRouter {
           return { decision, model: current, state };
         }
         const tierDecision = selectTier(input, this.config);
-        let finalTier: TierName = existing.tier;
-        let model: ModelDescriptor;
-        try {
-          model = await this.resolveModelForTier(finalTier, { registry, taskKind: input.taskKind });
-        } catch {
-          finalTier = tierDecision.tier;
-          model = await this.resolveModelForTier(finalTier, { registry, taskKind: input.taskKind });
-        }
+        const { model, tier: finalTier } = await this.resolveModelForTierDetailed(existing.tier, { registry, taskKind: input.taskKind });
         const thinking = resolveThinkingForModel(model, finalTier, this.config, input.role ?? existing.role);
         const state: RouterSessionState = {
           ...existing,
@@ -1142,11 +1166,12 @@ export class AdaptiveModelRouter {
       if (canEscalate) {
         const nextTier = TIER_NAMES[TIER_INDEX[existing.tier] + 1];
         try {
-          const model = await this.resolveModelForTier(nextTier, { registry, taskKind: input.taskKind, excludeRefs: [existing.modelRef] });
-          tier = nextTier;
-          escalated = true;
-          escalatedThisStep = true;
-          reasons.push(`escalated ${existing.tier} -> ${nextTier}`);
+          const resolved = await this.resolveModelForTierDetailed(nextTier, { registry, taskKind: input.taskKind, excludeRefs: [existing.modelRef] });
+          const model = resolved.model;
+          tier = resolved.tier;
+          escalated = TIER_INDEX[tier] > TIER_INDEX[existing.tier];
+          escalatedThisStep = escalated;
+          reasons.push((escalated ? "escalated " : "rotated ") + existing.tier + " -> " + tier);
           const thinking = resolveThinkingForModel(model, tier, this.config, input.role ?? existing.role);
           const state: RouterSessionState = {
             ...existing,
@@ -1155,7 +1180,7 @@ export class AdaptiveModelRouter {
             modelRef: modelRef(model),
             thinkingLevel: thinking.effective,
             desiredThinkingLevel: thinking.desired,
-            escalations: existing.escalations + 1,
+            escalations: existing.escalations + Number(escalated),
             failures: existing.failures + (failureSignal ? 1 : 0),
             rotations: existing.rotations + (modelRef(model) !== existing.modelRef ? 1 : 0),
             updatedAt: nowIso,
@@ -1185,11 +1210,11 @@ export class AdaptiveModelRouter {
       }
 
       if (rotationOnly || escalationRequested) {
-        const model = await this.resolveModelForTier(existing.tier, {
+        const { model, tier: rotatedTier } = await this.resolveModelForTierDetailed(existing.tier, {
           registry, taskKind: input.taskKind,
           excludeRefs: [existing.modelRef],
         });
-        const thinking = resolveThinkingForModel(model, existing.tier, this.config, input.role ?? existing.role);
+        const thinking = resolveThinkingForModel(model, rotatedTier, this.config, input.role ?? existing.role);
         const rotated = modelRef(model) !== existing.modelRef;
         if (contextRotation && !escalationRequested) reasons.push("rotated_on_context_threshold");
         else if (reviewSignal) reasons.push("rotated_after_reviewer_rejection");
@@ -1198,6 +1223,7 @@ export class AdaptiveModelRouter {
         else reasons.push("rotated");
         const state: RouterSessionState = {
           ...existing,
+          tier: rotatedTier,
           model,
           modelRef: modelRef(model),
           thinkingLevel: thinking.effective,
@@ -1211,7 +1237,7 @@ export class AdaptiveModelRouter {
           sessionId,
           role: input.role ?? existing.role,
           taskKind: input.taskKind,
-          tier: existing.tier,
+          tier: rotatedTier,
           baseTier: existing.tier,
           model,
           thinking,
@@ -1229,14 +1255,14 @@ export class AdaptiveModelRouter {
     }
 
     const tierDecision = selectTier(input, this.config);
-    const model = await this.resolveModelForTier(tierDecision.tier, { registry, taskKind: input.taskKind });
-    const thinking = resolveThinkingForModel(model, tierDecision.tier, this.config, input.role);
+    const {model, tier: actualTier} = await this.resolveModelForTierDetailed(tierDecision.tier, { registry, taskKind: input.taskKind });
+    const thinking = resolveThinkingForModel(model, actualTier, this.config, input.role);
     let state: RouterSessionState | undefined;
     if (sessionId) {
       state = {
         sessionId,
         role: input.role,
-        tier: tierDecision.tier,
+        tier: actualTier,
         model,
         modelRef: modelRef(model),
         thinkingLevel: thinking.effective,
@@ -1253,7 +1279,7 @@ export class AdaptiveModelRouter {
       sessionId,
       role: input.role,
       taskKind: input.taskKind,
-      tier: tierDecision.tier,
+      tier: actualTier,
       baseTier: tierDecision.baseTier,
       model,
       thinking,
@@ -1271,9 +1297,10 @@ export class AdaptiveModelRouter {
 
   async preview(input: TaskRoutingInput): Promise<RoutingDecision> {
     const isolated = new AdaptiveModelRouter({
-      registry: this.registry, metrics: this.metrics,
+      registry: this.registry, metrics: this.metrics, now: this.now,
       config: { ...this.config, routing: { ...this.config.routing, recordDecisions: false } },
     });
+    for (const [ref, until] of this.modelCooldowns) isolated.modelCooldowns.set(ref, until);
     return isolated.route(input);
   }
 

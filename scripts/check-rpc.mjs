@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+
+// Exercise the installed package using Pi's RPC transport and a loopback SSE provider.
+export async function verifyRpc(root, extension) {
+  const cwd = path.join(root, 'rpc');
+  const agent = path.join(cwd, 'agent');
+  mkdirSync(agent, {recursive:true});
+  const replies = [
+    ['conductor_goal', {goal:'write result.txt',taskTimeoutMs:8000,maxDurationMs:20000}],
+    JSON.stringify({ tasks:[{id:'test',title:'write result',acceptanceCriteria:['result exists'],risk:'low',predictedFiles:['result.txt']}] }),
+    ['write', {path:'result.txt',content:'passed'}],
+    'TASK_RESULT:\nstatus: done\nsummary: wrote result',
+    JSON.stringify({decision:'pass',summary:'ok',criteria:[{criterion:'result exists',passed:true,evidence:'result.txt'}],requiredChanges:[]}),
+    JSON.stringify({decision:'complete',summary:'ok',remainingWork:[]}),
+    'finished',
+  ];
+  let count = 0;
+  const server = createServer(async (request, response) => {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    const input = JSON.parse(raw);
+    const reply = replies[count++] ?? 'unexpected request';
+    const tool = Array.isArray(reply);
+    const delta = tool ? {tool_calls:[{index:0,id:'call_'+count,type:'function',function:{name:reply[0],arguments:JSON.stringify(reply[1])}}]} : {content:reply};
+    response.writeHead(200, {'Content-Type':'text/event-stream'});
+    const chunks = [{delta:{role:'assistant',...delta},finish_reason:null},{delta:{},finish_reason:tool?'tool_calls':'stop'}];
+    for (const chunk of chunks) {
+      const data = {id:'test'+count,object:'chat.completion.chunk',created:1,model:input.model,choices:[{index:0,...chunk}]};
+      response.write('data: '+JSON.stringify(data)+'\n\n');
+    }
+    response.end('data: [DONE]\n\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server,'listening');
+  try {
+    const localqa = {
+      baseUrl:`http://127.0.0.1:${server.address().port}/v1`,api:'openai-completions',apiKey:'offline-only',
+      models:[{id:'local-qa',name:'local-qa',contextWindow:64000,maxTokens:4096}],
+    };
+    writeFileSync(path.join(agent,'models.json'), JSON.stringify({providers:{localqa}}));
+    writeFileSync(path.join(agent,'pi-conductor.json'), JSON.stringify({routing:{include:['localqa']},retry:{enabled:false,maxRetries:0}}));
+    const pi = spawn('pi',['--mode','rpc','--offline','--agent-dir',agent,'--no-session','--provider','localqa','--model','local-qa','-e',extension], {
+      cwd, env:{HOME:cwd,PATH:process.env.PATH,PI_CODING_AGENT_DIR:agent},stdio:['pipe','pipe','inherit'],
+    });
+    const closed = once(pi,'close');
+    const timer = setTimeout(() => pi.kill('SIGKILL'), 30000);
+    try {
+      pi.stdin.write(JSON.stringify({id:'qa',type:'prompt',message:'Run local smoke test'})+'\n');
+      let status;
+      for await (const line of createInterface({input:pi.stdout})) {
+        const event = JSON.parse(line);
+        if (event.type === 'response') assert.ok(event.success,event.error);
+        if (event.type === 'tool_execution_end' && event.toolName === 'conductor_goal') {
+          assert.ok(!event.isError,JSON.stringify(event.result?.content));
+          status = event.result?.details?.status;
+        }
+        if (event.type === 'agent_end') break;
+      }
+      assert.equal(status,'complete');
+      assert.equal(count,replies.length);
+      assert.equal(readFileSync(path.join(cwd,'result.txt'),'utf8'),'passed');
+      console.log('RPC goal verified with local provider, write tool and independent review');
+    } finally {
+      pi.kill();
+      await closed;
+      clearTimeout(timer);
+    }
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+}

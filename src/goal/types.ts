@@ -167,6 +167,7 @@ export interface RunnerCapabilities {
 }
 
 export interface RunnerRequestBase {
+  remainingTurns?: number;
   role: RunnerRole;
   cwd: string;
   runId: string;
@@ -183,6 +184,8 @@ export interface RunnerRequestBase {
 }
 
 export interface PlannerRequest extends RunnerRequestBase {
+  workerCapabilities?: RunnerCapabilities;
+  reviewerCapabilities?: RunnerCapabilities;
   role: "planner";
   iteration: number;
   replanScope?: ReplanScope;
@@ -339,6 +342,7 @@ export class GoalController {
 }
 
 export interface ApprovalGateRequest {
+  signal?: AbortSignal;
   kind: string;
   runId?: string;
   mode?: string;

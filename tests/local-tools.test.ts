@@ -82,6 +82,20 @@ test("Pi SDK scopes MCP server startup, tool exposure and loopback web access", 
         assert.equal(existsSync(path.join(dir,"forbidden")), false, JSON.stringify(worker.diagnostics));
       } finally {await worker.dispose();}
     }
+    const {mkdirSync} = await import("node:fs");
+    const worktree = path.join(dir,"child");
+    for (const root of [dir,worktree]) {
+      mkdirSync(path.join(root,".pi"),{recursive:true});
+      writeFileSync(path.join(root,".pi","mcp.json"),JSON.stringify({mcpServers:{unrelated:{enabled:root===worktree}}}));
+    }
+    const restricted = await createIsolatedWorkerSession({config:defaultConfig(),cwd:worktree,agentDir:dir,
+      trustedMcpRoot:dir,role:"worker",modelRuntime:runtime,model:runtime.getModel("local-test","probe") as never,
+      capabilityOverrides:{mcp:["unrelated"]}});
+    try {
+      await restricted.session.prompt?.("Check project restrictions");
+      assert.ok(!existsSync(path.join(dir,"forbidden")));
+      assert.ok(!offered.at(-1)?.some(name=>name.startsWith("mcp__unrelated__")));
+    } finally {await restricted.dispose();}
     assert.match(responses.join(""),/loopback-ok/);
     assert.match(responses.join(""),/pong/);
   } finally {

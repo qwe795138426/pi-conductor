@@ -1,15 +1,17 @@
-import { mkdirSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
+import { lockCheckpoint } from "../checkout-lock.ts";
 import path from "node:path";
 
+import { getMessageBus, messageFilePath, releaseMessageBus, type MessageBus } from "../messaging.ts";
 import { AdaptiveModelRouter } from "../model-router.ts";
 import { AdaptiveRateLimiter } from "../rate-limit.ts";
 import { GoalController, type GoalRunResult } from "../goal/types.ts";
 import { continueGoal as continueGoalEngine, resumeGoal, runGoal } from "../goal/engine.ts";
 import { createSessionGoalRunners } from "../goal/session-runners.ts";
-import { createGoalRunId, GoalStore } from "../goal/store.ts";
+import { createGoalRunId, GoalStore, resolveGoalRunDir } from "../goal/store.ts";
 import { runTeam } from "../team/engine.ts";
 import { createSessionTeamRunners } from "../team/session-runners.ts";
-import { createTeamRunId } from "../team/store.ts";
+import { createTeamRunId, resolveTeamRunDir } from "../team/store.ts";
 import type { TeamRunResult } from "../team/types.ts";
 import type {
   ConductorConfig,
@@ -106,7 +108,11 @@ export class Orchestrator {
     return this.config;
   }
 
-  setConfig(config: ConductorConfig): void {
+  private trustedMcpRoot?: string;
+
+  setConfig(config: ConductorConfig, trustedRoot?: string): void {
+    if (this.activeRuns.size) throw new Error("Cannot replace configuration during active runs");
+    this.trustedMcpRoot = trustedRoot ? path.resolve(trustedRoot) : undefined;
     this.config = config;
     this.router.setConfig(config);
     this.rateLimiter.setConfig(config.rateLimits);
@@ -213,6 +219,7 @@ export class Orchestrator {
   // ---------------------------------------------------------------------------
 
   trackRun(info: Omit<ActiveRunInfo, "startedAt"> & { startedAt?: string }): ActiveRunInfo {
+    if (this.activeRuns.has(info.runId)) throw new Error("Run already active: " + info.runId);
     const entry: ActiveRunInfo = { ...info, startedAt: info.startedAt ?? this.now().toISOString() };
     this.activeRuns.set(entry.runId, entry);
     this.runActivity.set(entry.runId, { runId: entry.runId, startedAt: entry.startedAt, lastActivityAt: entry.startedAt });
@@ -280,12 +287,48 @@ export class Orchestrator {
     return run;
   }
 
+  private readonly runBuses = new Map<string, MessageBus>();
+
+  private connectRun(runId: string, mode: "goal" | "team", dir: string, progress?: (event: RunProgressUpdate) => void) {
+    if (this.activeRuns.has(runId) || this.runBuses.has(runId)) throw new Error("Run already active: " + runId);
+    const bus = getMessageBus(messageFilePath(dir));
+    this.runBuses.set(runId, bus);
+    const disconnect = ["orchestrator", "user"].map(name => bus.subscribe(name, message => {
+      if (message.to !== name || !progress) return false;
+      progress({ runId, mode, type: message.requiresReply ? "help_requested" : "agent_message",
+        taskId: message.taskId, message: `[${message.priority}] ${message.from} (${message.id}) ${message.body}` });
+      return true;
+    }));
+    return () => {
+      disconnect.forEach(off => off());
+      this.runBuses.delete(runId);
+      releaseMessageBus(bus);
+    };
+  }
+
+  replyToRequest(runId: string, messageId: string, body: string): ActiveRunInfo {
+    const run = this.activeRuns.get(runId);
+    const bus = this.runBuses.get(runId);
+    if (!run || !bus) throw new Error("No active run for this reply");
+    const parent = bus.list().find(m => m.id === messageId && m.requiresReply &&
+      (m.to === "orchestrator" || m.to === "user"));
+    if (!parent || parent.status === "resolved" || parent.status === "acknowledged") {
+      throw new Error("Unknown or already answered request");
+    }
+    if (!bus.reply(parent.id, {from:"user", to:parent.from, body})) throw new Error("Reply unavailable");
+    return run;
+  }
+
   steerRun(message: string, runId?: string): ActiveRunInfo | undefined {
     const run = this.getActiveRun(runId);
     if (!run) return undefined;
     const trimmed = message.trim();
     if (!trimmed) return undefined;
-    run.controller.steer(trimmed);
+    const bus = this.runBuses.get(run.runId);
+    const workers = bus?.activeWorkers() ?? [];
+    if (bus && workers.length) {
+      for (const to of workers) bus.send({ from: "user", to, body: trimmed, subject: "User steering" });
+    } else run.controller.steer(trimmed);
     this.emit({ type: "steered", runId: run.runId, mode: run.mode, message: trimmed });
     return run;
   }
@@ -303,15 +346,14 @@ export class Orchestrator {
     if (realpathSync(statePath) !== path.join(realpathSync(path.dirname(runDir)), runId, path.basename(statePath))) {
       throw new Error("Checkpoint path does not match the run directory");
     }
-    const lock = path.join(runDir, ".resuming");
-    mkdirSync(lock);
+    const release = lockCheckpoint(runDir);
     try {
       const saved = store.loadState();
       if (saved.runId !== runId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
       if (saved.status !== "paused") throw new Error("Only paused goals can be resumed here");
       return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId }, runDir);
     } finally {
-      rmdirSync(lock);
+      release();
     }
   }
 
@@ -323,7 +365,7 @@ export class Orchestrator {
       const latest = listRuns({ cwd, artifactRoot, limit: 100 }).find((run) =>
         run.mode === "goal" &&
         !this.activeRuns.has(run.runId) &&
-        ["paused", "failed", "blocked", "timeout", "unmet", "cancelled", "budget_exhausted"].includes(run.status)
+        ["paused", "failed", "blocked", "timeout", "unmet", "budget_exhausted"].includes(run.status)
       );
       targetId = latest?.runId;
     }
@@ -335,15 +377,15 @@ export class Orchestrator {
     if (realpathSync(statePath) !== path.join(realpathSync(path.dirname(runDir)), targetId, path.basename(statePath))) {
       throw new Error("Checkpoint path does not match the run directory");
     }
-    const lock = path.join(runDir, ".continuing");
-    mkdirSync(lock);
+    const release = lockCheckpoint(runDir);
     try {
       const saved = store.loadState();
       if (saved.runId !== targetId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
+      if (!runId && saved.status === "cancelled") throw new Error("Continuing a cancelled goal requires an explicit runId");
       if (saved.status === "complete") throw new Error("Goal is already complete");
       return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId: targetId }, undefined, runDir);
     } finally {
-      rmdirSync(lock);
+      release();
     }
   }
 
@@ -358,6 +400,7 @@ export class Orchestrator {
     const runners =
       options.runners ??
       createSessionGoalRunners({
+        trustedMcpRoot: this.trustedMcpRoot === cwd ? cwd : undefined,
         config: this.config,
         router: this.router,
         registry: this.registry,
@@ -400,6 +443,8 @@ export class Orchestrator {
       : undefined;
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
+    const disconnect = this.connectRun(runId, "goal", resolveGoalRunDir({ cwd, runId, config: this.config,
+      runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot }), onProgress);
     this.trackRun({ runId, mode: "goal", controller, cwd });
     try {
       const runOptions = {
@@ -426,16 +471,17 @@ export class Orchestrator {
         : resumeDir
           ? await resumeGoal({ ...runOptions, runDir: resumeDir })
           : await runGoal(runOptions);
+      const newTurns = Math.max(0, result.state.totalTurns - this.usage.summary({runId}).turns);
       const usageRecord = this.usage.record({
         runId,
         role: "orchestrator",
-        turns: result.state.totalTurns,
-        requests: result.state.totalTurns,
+        turns: newTurns,
+        requests: newTurns,
         note: `goal ${result.state.status}`,
       });
       this.emit({ type: "usage_recorded", runId, mode: "goal", message: `recorded ${usageRecord.turns} turn(s)` });
       const handoffs = this.writeGoalHandoffs(result, runId);
-      const routingDecisions = this.router.getDecisions().slice(routingStart);
+      const routingDecisions = this.router.getDecisions().slice(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
       const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
       const usagePath = path.join(result.runDir, "usage.json");
       const usageSummary = this.usage.summary({ runId });
@@ -449,7 +495,7 @@ export class Orchestrator {
         startedAt,
         endedAt: this.now().toISOString(),
         rolePolicies: this.rolePoliciesForMode("goal"),
-        gates: this.gates.history(),
+        gates: this.gates.history().filter(gate => gate.runId === runId),
         usage: usageSummary,
         handoffs,
         routingDecisions,
@@ -466,6 +512,7 @@ export class Orchestrator {
       writeOrchestratorMetadata(result.runDir, metadata);
       return result;
     } finally {
+      disconnect();
       this.untrackRun(runId);
     }
   }
@@ -544,6 +591,7 @@ export class Orchestrator {
     let arbiter = options.arbiter;
     if (!worker || !arbiter) {
       const runners = createSessionTeamRunners({
+        trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
         config: this.config,
         router: this.router,
         registry: this.registry,
@@ -588,6 +636,8 @@ export class Orchestrator {
       : undefined;
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
+    const disconnect = this.connectRun(runId, "team", resolveTeamRunDir({ repoRoot, runId, config: this.config,
+      runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot }), onProgress);
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
       const result = await runTeam({
@@ -599,6 +649,17 @@ export class Orchestrator {
         runDir: options.runDir,
         artifactRoot: options.artifactRoot ?? this.artifactRoot,
         worker,
+        reviewer: options.reviewer ?? (!options.worker && this.config.review.requireIndependentReview
+          ? createSessionGoalRunners({config:this.config,router:this.router,registry:this.registry,
+              trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
+              modelRuntime:this.modelRuntime,modelRegistry:this.modelRegistry ?? this.registry,sdk:this.sdk,
+              rateLimiter:this.rateLimiter,onActivity:event=>this.recordActivity(runId,event),
+              roleOverrides:role=>{
+                const policy=this.resolvePolicy(role,{mode:"team",phase:PHASE_BY_ROLE[role] ?? "handoff"});
+                return {tier:policy.tier,thinking:policy.thinking,tools:[...policy.grants.directTools],
+                  mcp:[...policy.grants.mcpToolPatterns],network:policy.network,readOnly:true,extensions:[...policy.extensions]};
+              },
+              onOutcome:outcome=>this.router.recordOutcome(outcome)}).reviewer : undefined),
         arbiter,
         escalate: options.escalate,
         regenerateGeneratedFiles: options.regenerateGeneratedFiles,
@@ -638,7 +699,7 @@ export class Orchestrator {
       });
       this.emit({ type: "usage_recorded", runId, mode: "team", message: `recorded ${totalTurns} task turn(s)` });
       const handoffs = this.writeTeamHandoffs(result, runId);
-      const routingDecisions = this.router.getDecisions().slice(routingStart);
+      const routingDecisions = this.router.getDecisions().slice(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
       const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
       const usagePath = path.join(result.runDir, "usage.json");
       const usageSummary = this.usage.summary({ runId });
@@ -653,7 +714,7 @@ export class Orchestrator {
         startedAt,
         endedAt: this.now().toISOString(),
         rolePolicies: this.rolePoliciesForMode("team"),
-        gates: this.gates.history(),
+        gates: this.gates.history().filter(gate => gate.runId === runId),
         usage: usageSummary,
         handoffs,
         routingDecisions,
@@ -670,6 +731,7 @@ export class Orchestrator {
       writeOrchestratorMetadata(result.runDir, metadata);
       return result;
     } finally {
+      disconnect();
       this.untrackRun(runId);
     }
   }

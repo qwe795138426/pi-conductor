@@ -32,6 +32,8 @@ function task(id: string, dependencies: string[] = []): TeamTask {
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
   const config = defaultConfig();
+  // These tests inject standalone workers and exercise scheduling without a model.
+  config.review.requireIndependentReview = false;
   mutator(config);
   return config;
 }
@@ -109,7 +111,7 @@ test("runTeam delivers steering messages to running workers and records events",
         if (drained.length > 0) received.push(...drained);
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      writeFileSync(path.join(request.cwd, "steered.txt"), `${received.join("\n")}\n`, "utf8");
+      writeFileSync(path.join(request.cwd, request.task.predictedFiles[0]), `${received.join("\n")}\n`, "utf8");
       return { status: "done", summary: `received ${received.length} message(s)`, turns: 1 };
     };
 
@@ -130,7 +132,7 @@ test("runTeam delivers steering messages to running workers and records events",
     assert.deepEqual(initialSteering, ["initial instruction"]);
     assert.deepEqual(received, ["initial instruction", "focus on tests"]);
     assert.deepEqual(result.state.steering, ["initial instruction", "focus on tests"]);
-    assert.equal(repo.read("steered.txt"), "initial instruction\nfocus on tests\n");
+    assert.equal(repo.read("T1.txt"), "initial instruction\nfocus on tests\n");
 
     const queued = result.state.events.filter((event) => event.type === "steering_queued");
     const delivered = result.state.events.filter((event) => event.type === "steering_delivered");
@@ -189,7 +191,7 @@ test("runTeam forwards controller.steer() events through the mailbox", async () 
           if (drained.length > 0) received.push(...drained);
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
-        writeFileSync(path.join(request.cwd, "controller.txt"), `${received.join("\n")}\n`, "utf8");
+        writeFileSync(path.join(request.cwd, request.task.predictedFiles[0]), `${received.join("\n")}\n`, "utf8");
         return { status: "done", summary: "controller steering received", turns: 1 };
       },
     });
@@ -200,7 +202,7 @@ test("runTeam forwards controller.steer() events through the mailbox", async () 
     const finalResult = await runPromise;
     assert.equal(finalResult.state.status, "complete");
     assert.deepEqual(received, ["controller nudge"]);
-    assert.equal(repo.read("controller.txt"), "controller nudge\n");
+    assert.equal(repo.read("T1.txt"), "controller nudge\n");
     assert.ok(finalResult.state.events.some((event) => event.type === "steering_queued" && event.details?.content === "controller nudge"));
   } finally {
     repo.cleanup();

@@ -20,7 +20,7 @@ export function classifyFailure(message?: string, timedOut = false): FailureClas
 
 export function isQuotaExhausted(message?: string): boolean {
   if (!message) return false;
-  return /(?:insufficient[_a-z]*quota|quota[_ ]exceeded|out of budget|billing|usage limit|balance|余额不足|额度(?:不足|用尽|耗尽)|欠费|subscription[_ ]sharing[_ ]usage[_ ]limit)/i.test(message);
+  return /(?:insufficient[_a-z]*quota|quota[_ ]exceeded|out of budget|billing|usage[_ ]limit|weekly[_ ]limit[_ ]exceeded|insufficient[_ ](?:account[_ ])?balance|balance (?:is )?(?:zero|insufficient)|余额不足|额度(?:已)?(?:不足|用尽|耗尽)|欠费|subscription[_ ]sharing[_ ]usage[_ ]limit)/i.test(message);
 }
 
 export function isRateLimitError(message?: string): boolean {

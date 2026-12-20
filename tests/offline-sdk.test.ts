@@ -6,6 +6,7 @@ import { createAssistantMessageEventStream, type AssistantMessage, type Model, t
 import { ModelRuntime, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { defaultConfig } from "../src/config.ts";
 import { Orchestrator } from "../src/orchestrator/orchestrator.ts";
+import { createTempGitRepo } from "./helpers/team-git.ts";
 import { makeTempDir } from "./helpers/fakes.ts";
 
 for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real write tool (first worker failure: ${failFirst})`, {timeout:20000}, async () => {
@@ -16,6 +17,8 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
   try {
     const runtime = await ModelRuntime.create({authPath:path.join(cwd,"auth.json"),modelsPath:path.join(cwd,"models.json")});
     const calls: string[] = [];
+    const prompts: string[] = [];
+    const questions: string[] = [];
     const cost = {input:0,output:0,cacheRead:0,cacheWrite:0};
     const replies = [
       JSON.stringify({tasks:[{id:"t",title:"Add file",acceptanceCriteria:["file exists"],risk:"low",suggestedTier:"fast",predictedFiles:["result.txt"]}]}),
@@ -26,17 +29,19 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     runtime.registerProvider("offline-test", {
       api:"offline-test",apiKey:"offline-only",baseUrl:"http://127.0.0.1:1",
       models:["mini","pro"].map(id=>({id,name:id,input:["text"],reasoning:true,contextWindow:64000,maxTokens:4096,cost})),
-      streamSimple(model: Model<Api>) {
+      streamSimple(model: Model<Api>, context: { messages: unknown[] }) {
+        prompts.push(JSON.stringify(context.messages));
         const inject = failFirst && calls.length === 1;
         const index = calls.length - (failFirst && calls.length > 1 ? 1 : 0);
         calls.push(model.id);
         const text = replies[index] ?? "unexpected invocation";
         const stream = createAssistantMessageEventStream();
         const tool = {type:"toolCall" as const,id:"write1",name:"write",arguments:{path:"result.txt",content:"offline"}};
+        const help = {type:"toolCall" as const,id:"ask1",name:"request_help",arguments:{question:"Which API version?"}};
         const message: AssistantMessage = {
           role:"assistant",api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),
           usage:{...cost,totalTokens:0,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
-          content:index === 1 ? [tool] : [{type:"text",text}],
+          content:index === 1 ? [tool,help] : [{type:"text",text}],
         };
         if (inject) {
           stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage:"unsupported operation"}});
@@ -44,7 +49,10 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           return stream;
         }
         stream.push({type:"start",partial:message});
-        if (index === 1) stream.push({type:"toolcall_end",contentIndex:0,toolCall:tool,partial:message});
+        if (index === 1) {
+          stream.push({type:"toolcall_end",contentIndex:0,toolCall:tool,partial:message});
+          stream.push({type:"toolcall_end",contentIndex:1,toolCall:help,partial:message});
+        }
         else stream.push({type:"text_delta",contentIndex:0,delta:text,partial:message});
         stream.push({type:"done",reason:index === 1 ? "toolUse":"stop",message});
         stream.end();
@@ -55,13 +63,42 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     for (const tier of Object.values(config.tiers)) tier.prefer = ["offline-test"];
     const runner = new Orchestrator({cwd,agentDir:cwd,config});
     runner.setRegistry(new ModelRegistry(runtime) as never);
-    const result = await runner.runGoal({goal:"Write result.txt",taskTimeoutMs:3000});
+    const result = await runner.runGoal({goal:"Write result.txt",taskTimeoutMs:3000,onProgress(event) {
+      if (event.type !== "help_requested") return;
+      questions.push(event.message);
+      if (failFirst) runner.steerRun("Keep API v2", event.runId);
+      else runner.replyToRequest(event.runId, event.message.match(/msg-[a-f0-9-]+/)![0], "Keep API v2");
+    }});
+    assert.equal(questions.length,1);
+    assert.match(questions[0],/Which API version/);
+    assert.equal(prompts[failFirst ? 3 : 2].split("Keep API v2").length,2);
     assert.equal(result.state.status,"complete", JSON.stringify({calls,error:result.state.error,completion:result.state.completion}));
     assert.deepEqual(calls,failFirst ? ["pro","mini","pro","pro","pro","pro"] : ["pro","mini","mini","pro","pro"]);
     assert.equal(readFileSync(path.join(cwd,"result.txt"),"utf8"),"offline");
     const stats = runner.getRouter().getMetrics();
     assert.equal(stats.get("offline-test/mini").failures, Number(failFirst));
     assert.equal(stats.get(failFirst ? "offline-test/pro" : "offline-test/mini").reviewPasses,1);
+    if (!failFirst) {
+      const repo = createTempGitRepo();
+      try {
+        config.team.worktreeRoot=repo.worktreeRoot;
+        for (const passed of [false,true]) {
+          calls.length=1;
+          replies[3]=JSON.stringify({decision:passed?"pass":"reject",summary:"review",criteria:[{criterion:"file exists",passed,evidence:"file check"}],requiredChanges:passed?[]:["fix"]});
+          const team=await runner.runTeam({repoRoot:repo.repo,worktrees:true,
+            tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
+          assert.equal(calls.length,4,JSON.stringify([team.state.error,team.state.tasks[0].error,calls]));
+          assert.equal(repo.exists("result.txt"),passed);
+          assert.equal(team.state.status==="complete",passed);
+          if(!passed) assert.equal(readFileSync(path.join(team.state.tasks[0].worktreePath!,"result.txt"),"utf8"),"offline");
+        }
+        calls.length=0;
+        config.budgets.maxTurnsPerTask=1;
+        const limited=await runner.runGoal({goal:"one turn only",taskTimeoutMs:3000});
+        assert.equal(limited.state.status,"budget_exhausted");
+        assert.equal(calls.length,2,"one planner call and exactly one worker call");
+      } finally {repo.cleanup();}
+    }
   } finally {
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = old;

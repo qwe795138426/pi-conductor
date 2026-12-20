@@ -1,3 +1,5 @@
+import { isQuotaExhausted } from "./retry.ts";
+
 /** Pi sends final assistant content as blocks. Only the last turn is an answer. */
 export class SessionOutput {
   private readonly onActivity?: (event: { kind: string; at?: string; detail?: string }) => void;
@@ -30,6 +32,23 @@ export class SessionOutput {
     return parts.join("; ");
   }
 
+  budgetReached = false;
+
+  subscribe(session: { subscribe?(receive: (event: unknown) => void): () => void; abortRetry?(): void; abort?(): unknown }, limit = Infinity): () => void {
+    return session.subscribe?.(event => {
+      this.receive(event);
+      const turn = event as {type?:string; message?:{stopReason?:string}} | undefined;
+      if (turn?.type === "turn_end" && this.turns >= limit && turn.message?.stopReason === "toolUse") {
+        this.budgetReached = true;
+        void Promise.resolve(session.abort?.()).catch(() => {});
+      }
+      if ((event as {type?: string} | null)?.type === "auto_retry_start" && isQuotaExhausted(this.lastError)) {
+        // Pi creates the backoff controller after emitting auto_retry_start.
+        queueMicrotask(() => session.abortRetry?.());
+      }
+    }) ?? (() => {});
+  }
+
   receive = (event: unknown): void => {
     if (!event || typeof event !== "object") return;
     const record = event as Record<string, unknown>;
@@ -50,7 +69,7 @@ export class SessionOutput {
       if (record.success !== true) {
         this.failed = true;
         const finalError = typeof record.finalError === "string" && record.finalError.trim() ? record.finalError : undefined;
-        this.lastError = finalError ?? this.lastError ?? "auto retry failed";
+        if (!isQuotaExhausted(this.lastError)) this.lastError = finalError ?? this.lastError ?? "auto retry failed";
       } else {
         this.failed = false;
       }

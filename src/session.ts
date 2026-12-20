@@ -158,8 +158,9 @@ function normalizeMcpGrants(grants: readonly string[]): { servers: string[]; pat
       if (!serverRaw) continue;
       if (serverRaw === "*") {
         const wildcardTool = parts.length > 1 ? sanitizeMcpSegment(parts.slice(1).join("__"), true) : "";
+        if (parts.length > 1 && !isUsableMcpSegment(wildcardTool)) continue;
         servers.push("*");
-        if (parts.length > 1 && isUsableMcpSegment(wildcardTool)) {
+        if (parts.length > 1) {
           patterns.push(`mcp__*__${wildcardTool}`);
         } else {
           patterns.push("mcp__*");
@@ -169,17 +170,14 @@ function normalizeMcpGrants(grants: readonly string[]): { servers: string[]; pat
       const server = sanitizeMcpSegment(serverRaw, true);
       if (!isUsableMcpSegment(server)) continue;
       const serverHasWildcard = server.includes("*");
+      if (parts.length > 1 && !isUsableMcpSegment(sanitizeMcpSegment(parts.slice(1).join("__"), true))) continue;
       if (!serverHasWildcard) servers.push(server);
       if (parts.length === 1) {
         patterns.push(`mcp__${server}__*`);
         continue;
       }
       const tool = sanitizeMcpSegment(parts.slice(1).join("__"), true);
-      if (!isUsableMcpSegment(tool)) {
-        patterns.push(`mcp__${server}__*`);
-      } else {
-        patterns.push(`mcp__${server}__${tool}`);
-      }
+      patterns.push(`mcp__${server}__${tool}`);
       continue;
     }
     if (grant.includes("*")) {
@@ -263,7 +261,9 @@ export function resolveCapabilityGrants(
   }
 
   const mcp = normalizeMcpGrants(merged.mcp ?? []);
-  const mcpToolPatterns = mcp.patterns;
+  const mcpToolPatterns = mcp.patterns.filter(tool =>
+    (!readOnly || !isMutatingToolName(tool)) && (network || !isNetworkToolName(tool)));
+  directTools = directTools.filter(tool => !tool.startsWith("mcp__"));
   const tools = dedupe([...directTools, ...mcpToolPatterns]);
   const extensions = dedupe(merged.extensions ?? []);
 
@@ -607,7 +607,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
               baseDelayMs: retry.baseDelayMs,
               maxAgentDelayMs: retry.maxAgentDelayMs,
               provider: {
-                maxRetries: retry.providerMaxRetries,
+                maxRetries: options.rateLimiter && model && (config.rateLimits.models?.[`${model.provider}/${model.id}`] ?? config.rateLimits.providers?.[model.provider] ?? config.rateLimits.default) ? 0 : retry.providerMaxRetries,
                 maxRetryDelayMs: retry.providerMaxRetryDelayMs,
                 ...(retry.providerTimeoutMs !== undefined ? { timeoutMs: retry.providerTimeoutMs } : {}),
               },
@@ -654,8 +654,16 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
         extensionFactories.push(createWorkerMessagingFactory(options.artifactDir, role, options.taskId));
       }
       if (grants.mcpToolPatterns.length > 0 && typeof sdk.createMcpExtension === "function") {
+        extensionFactories.push((pi: { on(name: string, listener: (event: {toolName:string}) => unknown):void }) => {
+          pi.on("tool_call", ({toolName}) => {
+            if (toolName.startsWith("mcp__") && ((grants.readOnly && isMutatingToolName(toolName)) ||
+                (!grants.network && isNetworkToolName(toolName)))) {
+              return {block:true,reason:"MCP tool denied by role policy"};
+            }
+          });
+        });
         extensionFactories.push(sdk.createMcpExtension({
-          loadConfig: () => loadFilteredMcpConfig({ agentDir, cwd, projectTrusted: options.projectTrusted === true, grants }),
+          loadConfig: () => loadFilteredMcpConfig({ agentDir, cwd: options.trustedMcpRoot ?? cwd, projectTrusted: !!options.trustedMcpRoot || projectTrusted, grants }),
         }));
       }
       if (options.rateLimiter && model && typeof model === "object" && "provider" in model && "id" in model) {
@@ -708,6 +716,17 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     tools: grants.tools,
     excludeTools,
   };
+  // Extension API registrations must not mutate the host's provider registry.
+  if ((grants.extensions.length || options.resourceLoader) && createOptions.modelRuntime) {
+    const mutations = new Set(["registerProvider", "registerNativeProvider", "unregisterProvider", "registerVirtualModel", "unregisterVirtualModel"]);
+    createOptions.modelRuntime = new Proxy(createOptions.modelRuntime as object, {
+      get(target, key) {
+        if (mutations.has(String(key))) return () => { throw new Error("Worker extensions cannot change host model registrations"); };
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
   if (model) createOptions.model = model;
   if (thinkingLevel) createOptions.thinkingLevel = thinkingLevel;
 
@@ -763,6 +782,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
 }
 
 async function shutdownWorkerSession(session: WorkerSessionLike): Promise<void> {
+  try { await session.abort?.(); } catch { /* Continue extension cleanup. */ }
   try {
     const runner = (session as WorkerSessionLike & { extensionRunner?: { emit?(event: unknown): Promise<unknown> | unknown } }).extensionRunner;
     await Promise.resolve(runner?.emit?.({ type: "session_shutdown", reason: "quit" }));

@@ -40,6 +40,8 @@ import { createTempGitRepo } from "./helpers/team-git.ts";
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
   const config = defaultConfig();
+  // These tests inject standalone workers and exercise scheduling without a model.
+  config.review.requireIndependentReview = false;
   mutator(config);
   return config;
 }
@@ -250,6 +252,15 @@ test("role policies cover all roles and honor mode/phase overrides with safe rea
   assert.equal(tuned.thinkingLevel, "high");
   assert.equal(tuned.thinkingClamped, true);
   assert.equal(tuned.model?.ref, "fake/thinker");
+});
+
+test("an expired approval cannot be recorded as granted",async()=>{
+  const controller=new AbortController();
+  const gates=new ApprovalGateManager({requireBeforeExecution:true,approver:async()=>true});
+  const pending=gates.request({kind:"before_execution",signal:controller.signal});
+  controller.abort();
+  assert.equal((await pending).approved,false);
+  assert.deepEqual(gates.history().map(d=>d.approved),[false]);
 });
 
 test("approval gates enforce required kinds, record history, and support hooks", async () => {
@@ -548,7 +559,7 @@ test("Orchestrator runs team mode with before_merge gate, handoffs, and usage", 
         {
           ...goalTask(),
           id: "T1",
-          title: "Team task",
+          title: "Team task", predictedFiles: ["team.txt"],
           acceptanceCriteria: ["file exists"],
         },
       ],
@@ -591,7 +602,7 @@ test("team before_merge gate denial leaves the repo unchanged and cleans worktre
     });
     const orchestrator = new Orchestrator({ config, cwd: repo.repo, gates });
     const result = await orchestrator.runTeam({
-      tasks: [{ ...goalTask(), id: "T1", title: "Team task", acceptanceCriteria: ["file exists"] }],
+      tasks: [{ ...goalTask(), id: "T1", title: "Team task", predictedFiles: ["team.txt"], acceptanceCriteria: ["file exists"] }],
       repoRoot: repo.repo,
       runId: "orch-team-denied",
       worker: async (request) => {
@@ -652,7 +663,8 @@ test("Orchestrator forwards progress events and signal cancellation cleans up ac
     abort.abort(new Error("paseo orchestrated cancel"));
     const result = await runPromise;
     assert.equal(result.state.status, "cancelled");
-    assert.equal(observedSignal, abort.signal);
+    assert.ok(observedSignal?.aborted);
+    assert.equal(observedSignal.reason, abort.signal.reason);
     assert.equal(orchestrator.listActiveRuns().length, 0, "active run must be untracked after abort");
     assert.ok(progress.some((update) => update.type === "goal_cancelled"));
     assert.ok(events.includes("run_started"));
@@ -686,7 +698,7 @@ test("Orchestrator forwards team progress updates to callers and events", async 
     const events: string[] = [];
     orchestrator.onEvent((event) => events.push(event.type));
     const result = await orchestrator.runTeam({
-      tasks: [{ ...goalTask(), id: "T1", title: "Team task", acceptanceCriteria: ["file exists"] }],
+      tasks: [{ ...goalTask(), id: "T1", title: "Team task", predictedFiles: ["team.txt"], acceptanceCriteria: ["file exists"] }],
       repoRoot: repo.repo,
       runId: "orch-team-progress",
       worktrees: false,

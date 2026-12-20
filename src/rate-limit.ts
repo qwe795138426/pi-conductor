@@ -38,8 +38,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
       this.buckets.set(key, bucket);
     } else if (bucket.configuredRpm !== rule.rpm) {
       bucket.configuredRpm = rule.rpm;
-      bucket.rpm = Math.min(bucket.rpm, rule.rpm);
-      bucket.nextAllowedAt = 0;
+      bucket.rpm = rule.rpm;
       bucket.successes = 0;
     }
     return bucket;
@@ -49,12 +48,14 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     const resolved = this.resolve(provider, model);
     if (!resolved) return;
     const bucket = this.bucket(resolved.key, resolved.rule);
-    const now = this.now();
-    const interval = 60000 / Math.max(1, bucket.rpm);
-    const scheduled = Math.max(now, bucket.nextAllowedAt);
-    bucket.nextAllowedAt = scheduled + interval;
-    const wait = scheduled - now;
-    if (wait > 0) {
+    for (;;) {
+      signal?.throwIfAborted();
+      const now = this.now();
+      const wait = bucket.nextAllowedAt - now;
+      if (wait <= 0) {
+        bucket.nextAllowedAt = now + 60000 / Math.max(1, bucket.rpm);
+        return;
+      }
       const ok = await sleepWithAbort(wait, signal);
       if (!ok) throw new Error("cancelled while waiting for provider RPM limit");
     }

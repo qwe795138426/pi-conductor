@@ -40,6 +40,7 @@
   "scripts": {
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
+    "check:install": "node scripts/check-install.mjs",
     "check": "npm run typecheck && npm test"
   },
   "pi": {
@@ -47,10 +48,12 @@
       "./src/index.ts"
     ]
   },
+  "dependencies": {
+    "@earendil-works/pi-mcp": "1.10.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-mcp": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },

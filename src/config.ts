@@ -55,10 +55,6 @@ const TIER_CONFIG_KEYS = [
   "requireReasoning",
   "capabilities",
   "exclude",
-  "include",
-  "modelThinking",
-  "providerInclude",
-  "modelCooldownMs",
 ] as const;
 const ROLE_CONFIG_KEYS = ["tier", "thinking", "tools", "mcp", "network", "readOnly", "extensions"] as const;
 const BUDGET_KEYS = ["maxIterations", "maxWaves", "maxTurnsPerTask", "maxAttemptsPerTask"] as const;

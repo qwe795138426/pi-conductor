@@ -117,10 +117,12 @@ export async function mapWithConcurrency<T, R>(
       const index = nextIndex;
       nextIndex += 1;
       if (index >= items.length) return;
-      results[index] = await worker(items[index], index);
+      try { results[index] = await worker(items[index], index); }
+      catch (error) { nextIndex = items.length; throw error; }
     }
   });
-  await Promise.all(runners);
+  const settled = await Promise.allSettled(runners);
+  for (const result of settled) if (result.status === "rejected") throw result.reason;
   return results;
 }
 

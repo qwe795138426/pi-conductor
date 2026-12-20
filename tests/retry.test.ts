@@ -23,6 +23,19 @@ test("rate limit errors are recognized and exponential backoff honors retry-afte
   assert.equal(await pending, false);
 });
 
+test("quota errors interrupt SDK backoff and preserve the original failure", async () => {
+  const output = new SessionOutput();
+  let aborted = 0;
+  output.subscribe({subscribe(receive) {
+    receive({type:"auto_retry_start",errorMessage:"429 WEEKLY_LIMIT_EXCEEDED"});
+    return () => {};
+  },abortRetry() { aborted++; }});
+  await Promise.resolve();
+  assert.equal(aborted,1);
+  output.receive({type:"auto_retry_end", success:false, finalError:"cancelled"});
+  assert.throws(() => output.answer(), /WEEKLY_LIMIT_EXCEEDED/);
+});
+
 test("session output reports provider errors and auto-retry diagnostics", () => {
   const output = new SessionOutput();
   output.receive({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429 rate limit" });

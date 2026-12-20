@@ -391,6 +391,8 @@ export interface EffectiveCapabilities extends RoleGrants {
 
 /** Minimal structural session surface used by workers. */
 export interface WorkerSessionLike {
+  abort?(): unknown;
+  abortRetry?(): void;
   dispose?(): unknown;
   bindExtensions?(options?: unknown): Promise<unknown> | unknown;
   setActiveTools?(names: string[]): void;
@@ -470,6 +472,7 @@ export interface WorkerSessionOptions {
   availableTools?: string[];
   /** Whether the worker should treat the project as trusted for project-local resources (default false). */
   projectTrusted?: boolean;
+  trustedMcpRoot?: string;
   /** Inject a fake SDK in tests. */
   sdk?: PiSdkLike;
   /** Hook used by tests to observe normalized capabilities. */
