@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { trackIntermediate } from "../intermediates.ts";
 
 import { TIER_NAMES, type ConductorConfig } from "../types.ts";
 import {
@@ -500,11 +501,13 @@ export class GoalStore {
   }
 
   writeTaskArtifact(taskId: string, name: string, content: unknown): string {
+    // Preserve recoverable output until the entire run has succeeded.
     const dir = path.join(this.paths.tasksDir, sanitizeTaskId(taskId));
     mkdirSync(dir, { recursive: true });
     const filePath = path.join(dir, sanitizeArtifactFileName(name));
     const text = typeof content === "string" ? content : `${JSON.stringify(content, null, 2)}\n`;
     writeFileSync(filePath, text, "utf8");
+    trackIntermediate(this.paths.runDir, filePath, text);
     return filePath;
   }
 

@@ -1,3 +1,4 @@
+import { beginIntermediates } from "../intermediates.ts";
 import { sanitizeProgressText } from "../progress.ts";
 import { appendFileSync, constants, openSync, closeSync, realpathSync, writeFileSync } from "node:fs";
 import { lockCheckpoint } from "../checkout-lock.ts";
@@ -474,6 +475,7 @@ export class Orchestrator {
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
     const disconnect = this.connectRun(runId, "goal", runDir, options.onProgress);
+    const intermediates = beginIntermediates(runDir);
     const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress);
     this.trackRun({ runId, mode: "goal", controller, cwd });
     try {
@@ -540,8 +542,10 @@ export class Orchestrator {
         error: result.state.error ?? result.state.completion?.reason,
       };
       writeOrchestratorMetadata(result.runDir, metadata);
+      if (result.state.status === "complete") intermediates.compact();
       return result;
     } finally {
+      intermediates.close();
       disconnect();
       this.untrackRun(runId);
     }
@@ -651,6 +655,7 @@ export class Orchestrator {
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
     const disconnect = this.connectRun(runId, "team", runDir, options.onProgress);
+    const intermediates = beginIntermediates(runDir);
     const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
@@ -743,8 +748,10 @@ export class Orchestrator {
         error: result.state.error,
       };
       writeOrchestratorMetadata(result.runDir, metadata);
+      if (result.state.status === "complete") intermediates.compact();
       return result;
     } finally {
+      intermediates.close();
       disconnect();
       this.untrackRun(runId);
     }

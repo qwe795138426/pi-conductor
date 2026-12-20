@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type Api } from "@earendil-works/pi-ai";
 import { ModelRuntime, ModelRegistry } from "@earendil-works/pi-coding-agent";
@@ -69,6 +70,10 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
       if (failFirst) runner.steerRun("Keep API v2", event.runId);
       else runner.replyToRequest(event.runId, event.message.match(/msg-[a-f0-9-]+/)![0], "Keep API v2");
     }});
+    const packed = JSON.parse(gunzipSync(readFileSync(path.join(result.runDir,"intermediates.json.gz"))).toString());
+    assert.ok(Object.keys(packed).some(name => name.includes("worker-attempt-")));
+    assert.equal(existsSync(path.join(result.runDir,"tasks")),false);
+    assert.equal(existsSync(path.join(result.runDir,"sessions")),false);
     const work = readFileSync(path.join(result.runDir,"work.log"),"utf8");
     assert.match(work,/worker · 请求模型/);
     assert.match(work,/worker · 调用 · write/);
@@ -97,6 +102,8 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
             tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
           assert.equal(calls.length,4,JSON.stringify([team.state.error,team.state.tasks[0].error,calls]));
           assert.equal(repo.exists("result.txt"),passed);
+          assert.equal(existsSync(path.join(team.runDir,"intermediates.json.gz")),passed);
+          assert.equal(existsSync(path.join(team.runDir,"tasks","t","worker-result.json")),!passed);
           assert.equal(team.state.status==="complete",passed);
           if(!passed) assert.equal(readFileSync(path.join(team.state.tasks[0].worktreePath!,"result.txt"),"utf8"),"offline");
         }
@@ -104,6 +111,8 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
         config.budgets.maxTurnsPerTask=1;
         const limited=await runner.runGoal({goal:"one turn only",taskTimeoutMs:3000});
         assert.equal(limited.state.status,"budget_exhausted");
+        assert.equal(existsSync(path.join(limited.runDir,"intermediates.json.gz")),false);
+        assert.equal(existsSync(path.join(limited.runDir,"tasks","t","worker-attempt-1.json")),true);
         assert.equal(calls.length,2,"one planner call and exactly one worker call");
       } finally {repo.cleanup();}
     }

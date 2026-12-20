@@ -252,6 +252,7 @@ pi install ./pi-conductor
 - **安全默认值**：`planner`/`reviewer`/`goal-reviewer` 只读；`network` 默认关闭；`mcp` 默认空；递归编排/子代理/目标工具默认排除，只有显式点名才允许。
 - **显式授权**：`network: true` 允许网络类工具；`mcp: ["docs"]` 只加载 `docs` 服务器并把 `mcp__docs__*` 加入白名单；`extensions` 加载指定扩展。
 - **能力记录**：提供 `artifactDir` 时写入 `sessions/<role>-<taskId>.json`。
+- **运行结束清理**　Goal 和 Team 通过编排器成功结束时，将本次执行写入的任务中间记录和内存会话的能力记录压缩到运行目录的 `intermediates.json.gz`。可用 `gzip -dc intermediates.json.gz` 查看以原相对路径为键的 JSON。校验成功后移除对应散文件。用户文件、工作日志、验收报告、显式持久化的会话和恢复检查点保留。中断、失败、归档冲突或超过 32 MiB 时保留原件。worker 会收到清理自身临时文件和测试进程的指示，插件不会扫描并删除工作区里其他文件。
 
 ### 已知限制与未验证项
 

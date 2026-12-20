@@ -1,3 +1,4 @@
+import { trackIntermediate } from "./intermediates.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -640,7 +641,8 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     cwd,
     systemPromptSource: options.systemPrompt ? "provided" : "generated",
   };
-  const baseSystemPrompt = options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities);
+  const baseSystemPrompt = (options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities)) +
+    (role === "worker" && !grants.readOnly ? "\nBefore reporting success, stop temporary processes you started and remove only your own disposable test files and scratch directories. Keep deliverables, logs, user files and recovery data." : "");
   const systemPrompt = messagingTools.length > 0
     ? baseSystemPrompt + "\nCoordination tools: request_help, send_message. Use request_help for upward help/escalation and send_message for peer coordination. Incoming messages are pushed into your session as steering; do not poll for them."
     : baseSystemPrompt;
@@ -747,11 +749,9 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
       mkdirSync(dir, { recursive: true });
       const file = `${sanitizeFilePart(role)}-${sanitizeFilePart(options.taskId ?? "session")}.json`;
       capabilitiesPath = path.join(dir, file);
-      writeFileSync(
-        capabilitiesPath,
-        `${JSON.stringify({ ...modelCapabilities, sessionId: result.session.sessionId, sessionFile: result.session.sessionFile }, null, 2)}\n`,
-        "utf8",
-      );
+      const text = `${JSON.stringify({ ...modelCapabilities, sessionId: result.session.sessionId, sessionFile: result.session.sessionFile }, null, 2)}\n`;
+      writeFileSync(capabilitiesPath, text, "utf8");
+      if (persistence === "memory") trackIntermediate(options.artifactDir, capabilitiesPath, text);
     }
     options.onCapabilities?.(modelCapabilities);
   } catch (error) {

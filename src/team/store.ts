@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { trackIntermediate } from "../intermediates.ts";
 
 import type { ConductorConfig } from "../types.ts";
 import type { TeamEvent, TeamState } from "./types.ts";
@@ -165,7 +166,9 @@ export class TeamStore {
     const dir = path.join(this.tasksDir, safeTask);
     mkdirSync(dir, { recursive: true });
     const target = path.join(dir, safeFile);
-    writeFileSync(target, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+    const text = `${JSON.stringify(data, null, 2)}\n`;
+    writeFileSync(target, text, "utf8");
+    trackIntermediate(this.runDir, target, text);
     return target;
   }
 }
