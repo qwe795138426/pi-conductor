@@ -346,6 +346,7 @@ export interface ModelReliabilityStats {
 }
 
 export interface TaskRoutingInput {
+  preferDifferentFrom?: string;
   taskKind?: TaskKind;
   role?: RoleName;
   sessionId?: string;

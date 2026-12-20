@@ -1309,6 +1309,20 @@ for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes r
   } finally {temp.cleanup();}
 });
 
+test("planner suggestions yield to task risk and independent review floors", async () => {
+  const {baseTierForTask,reviewTierForTask}=await import("../src/goal/graph.ts");
+  const config=configWith(()=>{});
+  const simple=task({title:"修正文档错别字",suggestedTier:"strong"});
+  const normal=task({title:"补充单元测试",risk:"medium",suggestedTier:"strong"});
+  const risky=task({title:"修复保存竞态",suggestedTier:"fast"});
+  assert.deepEqual([simple,normal,risky].map(t=>baseTierForTask(t,config)),["fast","standard","strong"]);
+  assert.deepEqual([simple,normal,risky].map(t=>reviewTierForTask(t,config)),["standard","standard","strong"]);
+  assert.equal(reviewTierForTask(simple,config,"strong"),"strong");
+  assert.equal(baseTierForTask({...normal,title:"只读盘点模块",predictedFiles:Array(10).fill("file")},config),"standard");
+  config.roles.worker.tier="strong";
+  assert.equal(baseTierForTask(simple,config),"strong");
+});
+
 test("failed worker cannot pass from stale done text", async () => {
   const {normalizeWorkerResult} = await import("../src/goal/executor.ts");
   const text = "TASK_RESULT:\nstatus: done\nsummary: stale";

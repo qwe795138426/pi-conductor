@@ -23,6 +23,9 @@ export function buildPlannerPrompt(request: PlannerRequest): string {
   const lines = [
     "You are the pi-conductor planner. Produce a dependency-aware task graph for the goal.",
     "Do not implement anything; only plan.",
+    "Default suggestedTier to auto. Assess risk and blast radius per task, not for the entire goal. A strong planner does not imply strong workers.",
+    "Use fast for bounded lookups, log collection and mechanical edits; standard for routine fixes, tests, verification and reports. Reserve strong for concrete high-risk changes, concurrency, security, or complex cross-module decisions. Explain strong recommendations in notes.",
+    "When useful, separate reusable evidence collection or routine checks from risky implementation. Do not fragment trivial work, duplicate research, or require a fixed tier mix. If a verification task uncovers a risky fix, report it for targeted follow-up rather than expanding its scope.",
     "Plan only actions the worker can perform. For commands the read-only reviewer cannot run, require saved evidence or worker output that the reviewer can inspect. Do not require the reviewer to run shell commands.",
     ...(request.workerCapabilities ? ["Configured worker tools: " + request.workerCapabilities.tools.join(", ")] : []),
     ...(request.reviewerCapabilities ? ["Configured reviewer tools: " + request.reviewerCapabilities.tools.join(", ")] : []),

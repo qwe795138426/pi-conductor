@@ -14,7 +14,9 @@ import { runGoalReview } from "./goal-reviewer.ts";
 import {
   allTasksCompleted,
   allTasksSettled,
+  baseTierForTask,
   computeTierForTask,
+  reviewTierForTask,
   createTaskState,
   eligibleTasks,
   escalateTaskTier,
@@ -735,6 +737,8 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   const reviewerBase = baseRequest(ctx, "reviewer");
   const reviewerRequest: ReviewerRequest = {
     ...reviewerBase,
+    tier: reviewTierForTask(task, ctx.config, task.tier),
+    workerModel: workerResult.model,
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "reviewer",
     task: stripTaskState(task),
@@ -1100,9 +1104,13 @@ function resultFor(store: GoalStore, state: GoalState): GoalRunResult {
 
 async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
   try {
+    for (const task of ctx.state.tasks) {
+      if (task.status !== "pending" || task.workerAttempts || task.escalationCount) continue;
+      task.baseTier = task.tier = baseTierForTask(task, ctx.config);
+    }
     const waves = ctx.state.tasks.length ? taskGraphWaves(ctx.state.tasks).length : 0;
     if (waves > ctx.state.limits.maxWaves) {
-      stopWith(ctx, "budget_exhausted", "wave budget exceeded on recovery: " + waves);
+      stopWith(ctx, "budget_exhausted", `wave budget exceeded on recovery: ${waves} waves > maxWaves ${ctx.state.limits.maxWaves}`);
     } else await runLoop(ctx);
   } catch (error) {
     if (!isTerminalGoalStatus(ctx.state.status)) {
@@ -1246,6 +1254,7 @@ async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResu
   if (isTerminalGoalStatus(state.status)) {
     throw new GoalStateError(`cannot resume terminal goal with status ${state.status}`);
   }
+  Object.assign(state.limits, options.config.budgets);
   if (state.status === "paused" || state.phase === "paused") {
     const resumedAt = now();
     const pausedMs = Math.max(0, resumedAt.getTime() - Date.parse(state.updatedAt));

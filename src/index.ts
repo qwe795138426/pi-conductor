@@ -76,15 +76,15 @@ interface ExtensionApiLike {
   registerVirtualModel?: (definition: unknown) => unknown;
 }
 
-function safeLoadConfig(cwd: string, projectTrusted?: boolean): { loaded: LoadedConfig; error?: string } {
+function safeLoadConfig(cwd: string, projectTrusted?: boolean, agentDir?: string): { loaded: LoadedConfig; error?: string } {
   try {
-    return { loaded: loadConfig({ cwd, projectTrusted: projectTrusted === true }) };
+    return { loaded: loadConfig({ cwd, agentDir, projectTrusted: projectTrusted === true }) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // A broken trusted project config must not disable a valid user-level config.
     if (projectTrusted === true) {
       try {
-        const loaded = loadConfig({ cwd, projectTrusted: false });
+        const loaded = loadConfig({ cwd, agentDir, projectTrusted: false });
         return { loaded, error: `${message}\n(project config skipped; using user-level config)` };
       } catch {
         // fall through to built-in defaults below
@@ -164,6 +164,13 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       cwd: initialCwd,
     });
   const router: AdaptiveModelRouter = orchestrator.getRouter();
+  // Refresh only budgets; policy and active runs retain their original configuration.
+  orchestrator.setBudgetLoader((cwd, projectTrusted) => {
+    const result = safeLoadConfig(cwd, projectTrusted, orchestrator.agentDir);
+    if (result.error && !result.loaded.userConfigPath) throw new Error(result.error);
+    if (result.error) activeCtx?.ui?.notify?.(result.error, "warning");
+    return result.loaded.config.budgets;
+  });
 
   function liveProgress(onUpdate?: (value: unknown) => void) {
     const progress = createToolProgressReporter({ onUpdate });
@@ -349,7 +356,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       }
 
       if (subcommand === "config") {
-        notify(JSON.stringify(config, null, 2));
+        try {
+          notify(JSON.stringify(orchestrator.configForRun(resolveContextCwd(ctx)), null, 2));
+        } catch (error) {
+          notify(error instanceof Error ? error.message : String(error), "error");
+        }
         return;
       }
 
@@ -433,7 +444,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         try {
           const result = await orchestrator.continueGoal(rest || undefined, { cwd: resolveContextCwd(ctx), signal: ctx.signal });
           refreshWidget();
-          notify(`continued goal ${result.state.runId}: ${result.state.status} — ${result.reportPath}`);
+          notify(`continued goal ${result.state.runId}: ${result.state.status} · waves ${result.state.waves}/${result.state.limits.maxWaves} — ${result.reportPath}`);
         } catch (error) {
           notify(error instanceof Error ? error.message : String(error), "error");
         }
@@ -598,6 +609,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           cwd, paseo: Boolean(process.env.PASEO_AGENT_ID), mode: ctx?.mode ?? "unknown",
           git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, encoding: "utf8" }).stdout?.trim() === "true",
           flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
+          budgets: orchestrator.configForRun(cwd).budgets,
           configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           providerConnectivity: "untested", mcpConnectivity: "untested",
@@ -878,8 +890,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               });
               refreshWidget();
               return {
-                content: [{ type: "text", text: `goal ${result.state.status} — ${result.reportPath}` }],
-                details: { ok: result.state.status === "complete", action, runId: result.state.runId, mode: "goal", status: result.state.status, reportPath: result.reportPath, statePath: result.statePath },
+                content: [{ type: "text", text: `goal ${result.state.status} · waves ${result.state.waves}/${result.state.limits.maxWaves} — ${result.reportPath}` }],
+                details: { ok: result.state.status === "complete", action, runId: result.state.runId, mode: "goal", status: result.state.status, waves:result.state.waves, maxWaves:result.state.limits.maxWaves, reportPath: result.reportPath, statePath: result.statePath },
               };
             } finally {
               stopHeartbeat();

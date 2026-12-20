@@ -1,5 +1,6 @@
 import path from "node:path";
 import { existsSync } from "node:fs";
+import { reviewTierForTask } from "../goal/graph.ts";
 import { runIndependentReview } from "../goal/reviewer.ts";
 import { taskCategory } from "../model-router.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
@@ -618,6 +619,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       const artifact = store.writeTaskArtifact(task.id,"worker-result.json",result);
       const review = await runWorkerWithTimeout(signal => runIndependentReview({
         role:"reviewer", runId, task, cwd, artifactDir:store.runDir, goal:task.title,
+        tier:reviewTierForTask(task,config, taskState.attempts > 1 ? "strong" : undefined), workerModel:result.model,
         remainingTurns:state.limits.maxTurnsPerTask-taskState.turns,
         acceptanceCriteria:task.acceptanceCriteria, workerStatus:result.status, workerSummary:taskState.summary,
         workerArtifactPaths:[artifact], freshContext:true, readOnly:true, allowedChecks:task.checks,

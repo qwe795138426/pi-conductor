@@ -111,6 +111,16 @@ export class Orchestrator {
   }
 
   private trustedMcpRoot?: string;
+  private readBudgets?: (cwd:string, trusted:boolean) => ConductorConfig["budgets"];
+
+  setBudgetLoader(loader: (cwd:string, trusted:boolean) => ConductorConfig["budgets"]): void {
+    this.readBudgets = loader;
+  }
+
+  configForRun(cwd: string): ConductorConfig {
+    const budgets = this.readBudgets?.(cwd, this.trustedMcpRoot === cwd) ?? this.config.budgets;
+    return { ...this.config, budgets: {...budgets} };
+  }
 
   setConfig(config: ConductorConfig, trustedRoot?: string): void {
     if (this.activeRuns.size) throw new Error("Cannot replace configuration during active runs");
@@ -444,11 +454,12 @@ export class Orchestrator {
     const runId = options.runId ?? createGoalRunId(this.now);
     const cwd = path.resolve(options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
+    const runConfig = this.configForRun(cwd);
     const runners =
       options.runners ??
       createSessionGoalRunners({
         trustedMcpRoot: this.trustedMcpRoot === cwd ? cwd : undefined,
-        config: this.config,
+        config: runConfig,
         router: this.router,
         registry: this.registry,
         modelRuntime: this.modelRuntime,
@@ -480,7 +491,7 @@ export class Orchestrator {
     this.trackRun({ runId, mode: "goal", controller, cwd });
     try {
       const runOptions = {
-        config: this.config,
+        config: runConfig,
         goal: options.goal,
         acceptanceCriteria: options.acceptanceCriteria,
         cwd,
@@ -621,12 +632,13 @@ export class Orchestrator {
     const runId = options.runId ?? createTeamRunId(this.now);
     const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
+    const runConfig = this.configForRun(repoRoot);
     let worker = options.worker;
     let arbiter = options.arbiter;
     if (!worker || !arbiter) {
       const runners = createSessionTeamRunners({
         trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
-        config: this.config,
+        config: runConfig,
         router: this.router,
         registry: this.registry,
         modelRuntime: this.modelRuntime,
@@ -660,7 +672,7 @@ export class Orchestrator {
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
       const result = await runTeam({
-        config: this.config,
+        config: runConfig,
         tasks: options.tasks,
         repoRoot,
         cwd: options.cwd ?? repoRoot,
@@ -669,7 +681,7 @@ export class Orchestrator {
         artifactRoot: options.artifactRoot ?? this.artifactRoot,
         worker,
         reviewer: options.reviewer ?? (!options.worker && this.config.review.requireIndependentReview
-          ? createSessionGoalRunners({config:this.config,router:this.router,registry:this.registry,
+          ? createSessionGoalRunners({config:runConfig,router:this.router,registry:this.registry,
               trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
               modelRuntime:this.modelRuntime,modelRegistry:this.modelRegistry ?? this.registry,sdk:this.sdk,
               rateLimiter:this.rateLimiter,onActivity:event=>this.recordActivity(runId,event),

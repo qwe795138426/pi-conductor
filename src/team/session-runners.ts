@@ -1,3 +1,4 @@
+import { baseTierForTask } from "../goal/graph.ts";
 import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
@@ -150,7 +151,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       `${request.runId}:team:${request.task.id}`,
       request.task.title + "\n" + request.task.scope,
       Math.max(0, request.attempt - 1),
-      request.task.risk === "high" ? "strong" : request.task.suggestedTier === "auto" ? undefined : request.task.suggestedTier,
+      baseTierForTask(request.task, options.config),
     );
     const created = await createIsolatedWorkerSession({
       config: options.config,

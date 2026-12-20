@@ -65,7 +65,7 @@ pi install ./pi-conductor
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
 - `conductor_doctor` 显示工作目录、Git、flock、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
 - `conductor_route_preview` 接受 `{"description":"修复文档拼写","role":"worker","risk":"low"}`，预览新任务的模型、思考等级和路由依据。不会改变运行中会话的模型选择或写入路由日志。
-- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "cancel" | "steer" | "reply", runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal，并刷新执行预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。Team 不支持持久化恢复。
+- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "cancel" | "steer" | "reply", runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal。每次启动、`continue` 或从磁盘 `resume` 时重新读取 `budgets`，受信任项目配置优先；不改变并行运行中的预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。Team 不支持持久化恢复。
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
@@ -130,7 +130,7 @@ pi install ./pi-conductor
   "roles": {
     "planner": { "tier": "strong", "tools": ["read", "grep", "find", "ls"], "mcp": [], "network": false, "readOnly": true },
     "worker": { "tier": "auto", "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"], "mcp": [], "network": true, "readOnly": false },
-    "reviewer": { "tier": "strong", "tools": ["read", "grep", "find", "ls"], "mcp": [], "network": true, "readOnly": true },
+    "reviewer": { "tier": "auto", "tools": ["read", "grep", "find", "ls"], "mcp": [], "network": true, "readOnly": true },
     "merger": { "tier": "strong", "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"], "mcp": [], "network": false },
     "goal-reviewer": { "tier": "strong", "tools": ["read", "grep", "find", "ls"], "mcp": [], "network": false, "readOnly": true },
     "refactor": { "tier": "standard", "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"], "mcp": [], "network": false },
@@ -194,6 +194,7 @@ pi install ./pi-conductor
 - **规划**：planner 生成并校验任务图（id、title、scope、acceptanceCriteria、dependencies、risk、suggestedTier、predictedFiles、blastRadius、checks），检测重复 ID、未知依赖和环。
 - **状态机**：显式转换表驱动 `plan → execute → review → rework → escalate → goal_review → replan → complete/unmet/budget_exhausted/timeout/cancelled/blocked/failed`。
 - **独立评审**：reviewer 使用 fresh context 与只读工具，按验收标准检查文件/允许的检查命令；goal-reviewer 检查整体目标并决定 `targeted`/`full` replan。
+- **分级执行**：Planner 和最终验收默认使用 strong。Goal 和 Team 按任务自身风险与范围选择执行层级，规划器的 `suggestedTier` 是建议。低风险机械操作优先 fast，常规工作 standard，高风险或复杂跨模块任务 strong。独立评审默认至少 standard，高风险或 strong 任务使用 strong。同等可用性、优先级和能力层级下优先换一个模型评审。显式角色配置优先。
 - **执行与预算**：reviewer 拒绝触发有界 rework 和 `fast → standard → strong` 升级；worker 失败按 `maxAttemptsPerTask` 重试/升级；强制 `maxIterations`、`maxWaves`、`maxTurnsPerTask` 与时间限制。
 - **失败传播**：session runner 会把超时、限流、provider 错误、空响应分类为结构化 `errorCode`/`retryable`/`retryAfterMs`，写入 task artifact 和事件；planner 在 replan 时收到 blocked/failed 任务及错误详情，可据此拆分、调整依赖或重新定义任务，而不是盲重试。
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。

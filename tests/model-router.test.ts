@@ -494,9 +494,9 @@ test("virtual model definitions expose conductor/auto and role aliases with stic
     { reason: "user", messages: [{ role: "user", content: "review the change" }] },
     ctx,
   );
-  assert.equal(review.model.id, "strong-1");
-  assert.equal(review.thinkingLevel, "medium");
-  assert.equal(review.state?.tier, "strong");
+  assert.equal(review.model.id, "std-1");
+  assert.equal(review.thinkingLevel, retried.thinkingLevel);
+  assert.equal(review.state?.tier, "standard");
 });
 
 test("model metadata never leaks pricing into routing decisions", async () => {

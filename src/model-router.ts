@@ -486,7 +486,7 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
   } else {
     let score = 1;
     const kind = input.taskKind ?? "general";
-    if (["planning", "review", "goal-review", "merge", "arbiter"].includes(kind)) {
+    if (["planning", "goal-review", "merge", "arbiter"].includes(kind)) {
       score = Math.max(score, 2);
       reasons.push(`task kind ${kind} requires strong tier`);
     } else if (["implementation", "refactor", "general", "documentation", "testing", "debugging"].includes(kind)) {
@@ -535,6 +535,7 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
       score += 1;
       signals.push("many_dependencies");
     }
+    if (kind === "review" || input.role === "reviewer") score = Math.max(score, input.risk === "high" || hasRisk ? 2 : 1);
     const clampedScore = Math.max(0, Math.min(2, score));
     baseTier = TIER_NAMES[clampedScore];
     reasons.push(`classified ${baseTier} from task signals`);
@@ -841,6 +842,7 @@ export class AdaptiveModelRouter {
     excludeRefs: readonly string[] = [],
     taskKind?: TaskKind,
     allowUnavailable = false,
+    preferDifferentFrom?: string,
   ): Promise<{ model: ModelDescriptor; tier: TierName }> {
     const candidates = await readRegistryCandidates(registry);
     const tried: string[] = [];
@@ -850,7 +852,18 @@ export class AdaptiveModelRouter {
       const available = excludeRefs.length > 0
         ? ranked.filter((candidate) => !excludeRefs.includes(modelRef(candidate.model)))
         : ranked;
-      if (available.length > 0) return { model: available[0].model, tier: candidateTier };
+      if (available.length > 0) {
+        const first = available[0];
+        const peer = preferDifferentFrom && modelRef(first.model) === preferDifferentFrom
+          ? available.find(other => other.model.id !== first.model.id &&
+              other.availabilityRank === first.availabilityRank && other.priorityRank === first.priorityRank &&
+              other.preferRank === first.preferRank &&
+              Math.abs(TIER_INDEX[inferredTier(other.model)] - TIER_INDEX[candidateTier]) ===
+              Math.abs(TIER_INDEX[inferredTier(first.model)] - TIER_INDEX[candidateTier]) &&
+              TIER_INDEX[inferredTier(other.model)] >= TIER_INDEX[inferredTier(first.model)])
+          : undefined;
+        return { model: (peer ?? first).model, tier: candidateTier };
+      }
       tried.push(`${candidateTier}:${available.length}`);
     }
     throw new NoEligibleModelError(tier, [
@@ -1255,7 +1268,7 @@ export class AdaptiveModelRouter {
     }
 
     const tierDecision = selectTier(input, this.config);
-    const {model, tier: actualTier} = await this.resolveModelForTierDetailed(tierDecision.tier, { registry, taskKind: input.taskKind });
+    const {model, tier: actualTier} = await this.resolveModelWithFallback(tierDecision.tier, registry, [], input.taskKind, false, input.preferDifferentFrom);
     const thinking = resolveThinkingForModel(model, actualTier, this.config, input.role);
     let state: RouterSessionState | undefined;
     if (sessionId) {

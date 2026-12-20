@@ -129,7 +129,7 @@ export const DEFAULT_ROLE_CONFIGS: Record<string, RoleConfig> = {
     readOnly: false,
   },
   reviewer: {
-    tier: "strong",
+    tier: "auto",
     tools: [...READ_ONLY_TOOLS],
     mcp: [],
     network: false,

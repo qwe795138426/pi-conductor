@@ -1,4 +1,4 @@
-import { selectTier } from "../model-router.ts";
+import { selectTier, taskCategory } from "../model-router.ts";
 import { type ConductorConfig, TIER_NAMES, type TierName } from "../types.ts";
 import type {
   BlastRadius,
@@ -145,11 +145,13 @@ export function taskGraphWaves(tasks: readonly GoalTask[]): GoalTask[][] {
 }
 
 export function baseTierForTask(task: GoalTask, config: Config): TierName {
+  // Planner suggestions are hints. Explicit operator policy remains authoritative.
+  const pinned = config.roles.worker?.tier;
+  if (pinned && pinned !== "auto") return pinned;
   const decision = selectTier(
     {
       role: "worker",
-      taskKind: "implementation",
-      suggestedTier: task.suggestedTier === "auto" ? undefined : task.suggestedTier,
+      taskKind: taskCategory(task),
       risk: task.risk,
       estimatedSize: task.blastRadius,
       title: task.title,
@@ -159,7 +161,28 @@ export function baseTierForTask(task: GoalTask, config: Config): TierName {
     },
     config,
   );
-  return decision.tier;
+  const text = [task.title, task.scope, ...task.acceptanceCriteria].join(" ");
+  const critical = decision.signals.includes("risk_keywords") ||
+    /竞态|并发|越权|跨聊天写回|数据损坏|安全漏洞|不可逆|事务一致性|权限边界|\brace conditions?\b/i.test(text);
+  if (task.risk === "high" || critical) return "strong";
+  const complex = decision.signals.includes("complexity_keywords");
+  // A read-only inventory often lists many inputs without changing any of them.
+  const inspection = /^(?:只读|审查|核对|盘点|识别|独立阅读|read[- ]only|inventory|inspect|audit|review)/i.test(task.title.trim());
+  const broad = task.blastRadius === "large" || (!inspection && task.predictedFiles.length >= 6);
+  if ((broad && (complex || task.risk === "medium")) || (complex && task.dependencies.length >= 2)) return "strong";
+  if (complex || broad || task.dependencies.length >= 2) return "standard";
+  const routine = decision.signals.includes("simple_keywords") ||
+    /收集日志|整理日志|查找调用|定位文件|列出文件|\b(?:collect logs|locate files)\b/i.test(task.title);
+  if (task.risk === "low" && (inspection || task.predictedFiles.length <= 3) &&
+      (routine || task.suggestedTier === "fast" || (task.blastRadius === "small" && task.suggestedTier !== "standard"))) return "fast";
+  return "standard";
+}
+
+export function reviewTierForTask(task: GoalTask, config: Config, workerTier?: TierName): TierName {
+  const pinned = config.roles.reviewer?.tier;
+  if (pinned && pinned !== "auto") return pinned;
+  return task.risk === "high" || workerTier === "strong" || baseTierForTask(task, config) === "strong"
+    ? "strong" : "standard";
 }
 
 export function createTaskState(task: GoalTask, config: Config): GoalTaskState {

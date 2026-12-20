@@ -206,6 +206,7 @@ export interface WorkerRequest extends RunnerRequestBase {
 }
 
 export interface ReviewerRequest extends RunnerRequestBase {
+  workerModel?: string;
   role: "reviewer";
   task: GoalTask;
   workerSummary?: string;

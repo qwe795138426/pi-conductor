@@ -66,6 +66,10 @@ async function selectModel(
   if (!options.router) return {};
   const override = roleOverrideFor(options, role);
   const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
+  // Do not reuse a standard reviewer after the worker escalates to strong.
+  if (role === "reviewer" && request.tier === "strong" && options.router.getSessionState(sessionId)?.tier === "standard") {
+    options.router.resetSession(sessionId);
+  }
   // A restarted router already receives the escalated tier from the checkpoint.
   const reason = role === "worker" && options.router.getSessionState(sessionId)
     ? (request as WorkerRequest).retryReason : undefined;
@@ -79,6 +83,7 @@ async function selectModel(
     reviewerRejected: reason === "review",
     registry: options.registry,
     suggestedTier: request.tier,
+    preferDifferentFrom: role === "reviewer" ? (request as ReviewerRequest).workerModel : undefined,
     ...(override?.tier && override.tier !== "auto" ? { suggestedTier: override.tier } : {}),
   });
   let thinkingLevel: string | undefined = decision.thinkingLevel;

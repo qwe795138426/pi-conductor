@@ -44,6 +44,45 @@ type ToolExec = (...args: unknown[]) => Promise<{
   isError?: boolean;
 }>;
 
+test("same RPC host reloads 8 to 15 waves before continuing the original 11-wave plan", async () => {
+  const temp = makeTempDir();
+  try {
+    const file = path.join(temp.dir,"pi-conductor.json");
+    const setLimit = (maxWaves:number) => writeFileSync(file, JSON.stringify({budgets:{maxWaves}}));
+    setLimit(8);
+    const o = createOrchestrator({cwd:temp.dir,agentDir:temp.dir,config:defaultConfig()});
+    const {pi,tools}=createFakePi();
+    piConductor(pi as never,{orchestrator:o});
+    let plans=0, workers=0;
+    const runners:GoalRunners={
+      planner:async()=>{plans++;return {tasks:Array.from({length:11},(_,i)=>({
+        id:"T"+i,title:"step "+i,scope:"test",acceptanceCriteria:["ok"],dependencies:i?["T"+(i-1)]:[],
+        risk:"low" as const,suggestedTier:"auto" as const,blastRadius:"small" as const,predictedFiles:[],checks:[],
+      }))};},
+      worker:async()=>{workers++;return {status:"done",summary:"done"};},
+      reviewer:async()=>({data:{decision:"pass",summary:"ok",criteria:[{criterion:"ok",passed:true,evidence:"observed"}]}}),
+      goalReviewer:async()=>({data:{decision:"complete",summary:"ok",remainingWork:[]}}),
+    };
+    const first=await o.runGoal({goal:"budget",runners});
+    assert.equal(first.state.status,"budget_exhausted");
+    assert.equal(workers,0);
+    const resume=o.continueGoal.bind(o);
+    o.continueGoal=(id,args)=>resume(id,{...args,runners});
+    const control=tools.get("conductor_control")!.execute as ToolExec;
+    const retry=()=>control("retry",{action:"continue",runId:first.state.runId},undefined,undefined,{cwd:temp.dir,mode:"rpc",hasUI:false});
+    assert.equal((await retry()).details.maxWaves,8);
+    setLimit(15);
+    assert.equal(o.configForRun(temp.dir).budgets.maxWaves,15);
+    assert.equal(o.getConfig().budgets.maxWaves,8);
+    const result=await retry();
+    assert.equal(result.details.status,"complete",result.content[0].text);
+    assert.equal(result.details.maxWaves,15);
+    assert.match(readFileSync(first.reportPath,"utf8"),/Waves: 11 \/ 15/);
+    assert.equal(plans,1);
+    assert.equal(workers,11);
+  } finally {temp.cleanup();}
+});
+
 test("headless conductor_control resumes a saved Goal with progress after host replacement", async () => {
   const temp = makeTempDir();
   try {
@@ -90,7 +129,9 @@ test("Paseo doctor and preview read live pools without logging or starting sessi
     const report = await doctor("doctor", {}, undefined, undefined, ctx);
     assert.equal((report.details.pools as Record<string,string>).fast,"local/mini");
     const decision = await preview("preview", {description:"review code",role:"reviewer"}, undefined, undefined, ctx);
-    assert.equal(decision.details.model,"local/pro");
+    assert.equal(decision.details.tier,"standard");
+    const risky = await preview("preview", {description:"review code",role:"reviewer",risk:"high"}, undefined, undefined, ctx);
+    assert.equal(risky.details.model,"local/pro");
     assert.equal(orchestrator.getRouter().getDecisions().length,0);
     assert.equal(existsSync(orchestrator.getRoutingLogPath()), false);
   } finally { temp.cleanup(); }
