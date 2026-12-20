@@ -19,6 +19,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     const runtime = await ModelRuntime.create({authPath:path.join(cwd,"auth.json"),modelsPath:path.join(cwd,"models.json")});
     const calls: string[] = [];
     let refuseQuota = false;
+    let refuseConcurrency = false;
     const prompts: string[] = [];
     const exposed:string[][]=[];
     const questions: string[] = [];
@@ -47,6 +48,13 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           usage:{...cost,totalTokens:0,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
           content:index === 1 ? [tool,help] : [{type:"text",text}],
         };
+        if (refuseConcurrency && index === 2) {
+          refuseConcurrency=false;
+          calls.pop(); // retry must resume this same model turn, not restart the worker
+          stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage:"gateway_concurrency_limit: Concurrency limit exceeded for user"}});
+          stream.end();
+          return stream;
+        }
         if (inject || refuseQuota) {
           const errorMessage=refuseQuota?"429 Daily usage quota exhausted for this platform":"unsupported operation";
           refuseQuota=false;
@@ -120,6 +128,15 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           assert.ok(tools.includes("read"),JSON.stringify(exposed.slice(-2)));
           assert.deepEqual(tools.filter(t=>!["read","find","ls","grep","request_help","send_message"].includes(t)),[]);
         }
+        calls.length=1;
+        refuseConcurrency=true;
+        const busy=await runner.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:8000});
+        assert.equal(busy.state.status,"complete",busy.state.tasks[0].error);
+        assert.equal(busy.state.tasks[0].attempts,1);
+        const busyLog=readFileSync(path.join(busy.runDir,"work.log"),"utf8");
+        assert.match(busyLog,/重试 · 并发受限/);
+        assert.equal(busyLog.match(/调用 · write/g)?.length,1);
+        assert.equal(runner.getRateLimiter().concurrencySnapshot()["offline-test"].limit,1);
         calls.length=1;
         refuseQuota=true;
         const rotated=await runner.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});

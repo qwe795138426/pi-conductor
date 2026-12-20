@@ -1,6 +1,15 @@
 import type { RateLimitRule, RateLimiterLike, RateLimitsConfig } from "./types.ts";
 import { sleepWithAbort } from "./retry.ts";
 
+interface ProviderGate {
+  active: number;
+  limit: number;
+  until: number;
+  successes: number;
+  timer?: ReturnType<typeof setTimeout>;
+  queue: Array<() => void>;
+}
+
 interface Bucket {
   rpm: number;
   configuredRpm: number;
@@ -11,6 +20,79 @@ interface Bucket {
 export class AdaptiveRateLimiter implements RateLimiterLike {
   private config: RateLimitsConfig;
   private readonly buckets = new Map<string, Bucket>();
+  private readonly gates = new Map<string, ProviderGate>();
+
+  private gate(provider: string): ProviderGate {
+    let gate = this.gates.get(provider);
+    if (!gate) {
+      gate = {active:0, limit:this.config.maxConcurrentPerProvider ?? 2, until:0, successes:0, queue:[]};
+      this.gates.set(provider,gate);
+    }
+    return gate;
+  }
+
+  private drain(gate: ProviderGate): void {
+    if (gate.timer) clearTimeout(gate.timer);
+    gate.timer = undefined;
+    while (gate.queue.length && gate.active < gate.limit) {
+      const wait = gate.until - this.now();
+      if (wait > 0) {
+        gate.timer = setTimeout(() => this.drain(gate), Math.min(wait, 2_147_483_647));
+        return;
+      }
+      gate.queue.shift()!();
+    }
+  }
+
+  // Slots are held for the full response stream, not for the following tool calls.
+  async enterProvider(provider: string, signal?: AbortSignal): Promise<() => void> {
+    signal?.throwIfAborted();
+    const gate = this.gate(provider);
+    return new Promise((resolve,reject) => {
+      const cancel = () => {
+        const i = gate.queue.indexOf(grant);
+        if (i >= 0) gate.queue.splice(i,1);
+        reject(signal?.reason);
+        this.drain(gate);
+      };
+      const grant = () => {
+        signal?.removeEventListener("abort",cancel);
+        gate.active++;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          gate.active--;
+          this.drain(gate);
+        });
+      };
+      signal?.addEventListener("abort",cancel,{once:true});
+      gate.queue.push(grant);
+      this.drain(gate);
+    });
+  }
+
+  onConcurrencyLimit(provider: string, retryAfterMs = 0): void {
+    const gate = this.gate(provider);
+    gate.limit = Math.max(1, Math.floor(gate.limit / 2));
+    gate.successes = 0;
+    gate.until = Math.max(gate.until, this.now() + Math.max(1000, retryAfterMs));
+    this.drain(gate);
+  }
+
+  onStreamSuccess(provider: string): void {
+    const gate = this.gate(provider);
+    if (this.now() >= gate.until && ++gate.successes >= 10) {
+      gate.successes = 0;
+      gate.limit = Math.min(this.config.maxConcurrentPerProvider ?? 2, gate.limit + 1);
+      this.drain(gate);
+    }
+  }
+
+  concurrencySnapshot() {
+    return Object.fromEntries([...this.gates].map(([provider,g])=>[provider,
+      {active:g.active,queued:g.queue.length,limit:g.limit,nextAllowedAt:g.until}]));
+  }
   private readonly now: () => number;
 
   constructor(config: RateLimitsConfig = {}, now: () => number = () => Date.now()) {
@@ -19,7 +101,13 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   }
 
   setConfig(config: RateLimitsConfig): void {
+    const previous = this.config.maxConcurrentPerProvider ?? 2;
+    const next = config.maxConcurrentPerProvider ?? 2;
     this.config = config;
+    if (previous !== next) for (const gate of this.gates.values()) {
+      gate.limit = gate.limit === previous ? next : Math.min(gate.limit, next);
+      this.drain(gate);
+    }
   }
 
   private resolve(provider: string, model: string): { key: string; rule: RateLimitRule } | undefined {

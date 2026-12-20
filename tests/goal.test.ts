@@ -1315,6 +1315,11 @@ test("planner suggestions yield to task risk and independent review floors", asy
   const simple=task({title:"修正文档错别字",suggestedTier:"strong"});
   const normal=task({title:"补充单元测试",risk:"medium",suggestedTier:"strong"});
   const risky=task({title:"修复保存竞态",suggestedTier:"fast"});
+  const restricted=task({title:"模块 CRC 核验",scope:"不得提交个人数据、镜像、原始快照、密钥；只读输入并补测试",risk:"low",blastRadius:"small",suggestedTier:"auto",predictedFiles:["a","b","c","d"]});
+  assert.equal(baseTierForTask(restricted,config),"standard");
+  assert.equal(baseTierForTask({...restricted,title:"配置基线对照"},config),"fast");
+  assert.equal(baseTierForTask({...restricted,scope:"不得提交密钥；修复并发死锁"},config),"strong");
+  assert.equal(baseTierForTask({...restricted,scope:"轮换密钥"},config),"strong");
   assert.deepEqual([simple,normal,risky].map(t=>baseTierForTask(t,config)),["fast","standard","strong"]);
   assert.deepEqual([simple,normal,risky].map(t=>reviewTierForTask(t,config)),["standard","standard","strong"]);
   assert.equal(reviewTierForTask(simple,config,"strong"),"strong");

@@ -26,6 +26,39 @@ test("adaptive RPM limiter enforces per-provider/model pacing and recovers gradu
   assert.equal(parseRetryAfterHeader("invalid"), undefined);
 });
 
+test("five workers share FIFO provider slots and a gateway rejection shrinks the window", async()=>{
+  const limiter=new AdaptiveRateLimiter();
+  const order:number[]=[];
+  let active=0, peak=0;
+  await Promise.all(Array.from({length:5},async(_,i)=>{
+    const leave=await limiter.enterProvider("p");
+    order.push(i);
+    peak=Math.max(peak,++active);
+    await new Promise(resolve=>setTimeout(resolve,10));
+    active--;leave();leave();
+  }));
+  assert.deepEqual(order,[0,1,2,3,4]);
+  assert.equal(peak,2);
+  const ac=new AbortController();
+  limiter.onConcurrencyLimit("p",1500);
+  const queued=limiter.enterProvider("p",ac.signal);
+  assert.equal(limiter.concurrencySnapshot().p.limit,1);
+  assert.equal(limiter.concurrencySnapshot().p.queued,1);
+  const other=await limiter.enterProvider("other"); other();
+  ac.abort();await assert.rejects(queued);
+  assert.equal(limiter.concurrencySnapshot().p.queued,0);
+  let now=1000;
+  const recovering=new AdaptiveRateLimiter({},()=>now);
+  recovering.onConcurrencyLimit("p");
+  now+=1001;
+  for(let i=0;i<9;i++) recovering.onStreamSuccess("p");
+  assert.equal(recovering.concurrencySnapshot().p.limit,1);
+  recovering.onStreamSuccess("p");
+  assert.equal(recovering.concurrencySnapshot().p.limit,2);
+  assert.equal(classifyFailure("gateway_concurrency_limit").code,"rate_limit");
+  assert.equal(classifyFailure("Concurrency limit exceeded for user").code,"rate_limit");
+});
+
 test("queued calls honor backoff received after queuing", async () => {
   const limiter = new AdaptiveRateLimiter({providers:{p:{rpm:3000}}});
   await limiter.acquire("p","fast");

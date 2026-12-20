@@ -472,6 +472,11 @@ export function rankModelsForTier(
   return ranked;
 }
 
+// Only strip bounded prohibitions from classification, never from the actual prompt.
+export function classificationText(text: string): string {
+  return text.replace(/(?:(?:严禁|不得|禁止|不允许|切勿|请勿|不要)\s*(?:提交|读取|接触|触碰|上传|打印|泄露|输出|记录|推送|使用|访问|运行|执行|修改)|(?:\bdo not\b|\bmust not\b|\bnever\b)\s+(?:commit|read|access|upload|print|expose|log|push|use|run|modify)\b)[^，,。；;！？!?\n.]{1,128}/gi, " ");
+}
+
 export function selectTier(input: TaskRoutingInput, config: ConductorConfig): TierDecision {
   const signals: string[] = [];
   const reasons: string[] = [];
@@ -503,7 +508,7 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
       signals.push("size_large");
     }
 
-    const text = [input.title, input.description, ...(input.keywords ?? [])].filter(Boolean).join("\n");
+    const text = classificationText([input.title, input.description, ...(input.keywords ?? [])].filter(Boolean).join("\n"));
     const hasRisk = RISK_KEYWORDS.test(text) || /死锁|鉴权|权限校验|身份认证|密钥|支付|生产部署|数据库迁移|数据丢失/.test(text);
     const hasComplex = COMPLEX_KEYWORDS.test(text) || /重构|架构|跨模块|并发|分布式|性能优化|端到端/.test(text);
     const hasSimple = SIMPLE_KEYWORDS.test(text) || /错别字|修正拼写|修改文档|更新文档|补充注释|格式化/.test(text);

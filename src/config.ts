@@ -76,7 +76,7 @@ const ROUTING_KEYS = [
   "modelCooldownMs",
 ] as const;
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
-const RATE_LIMIT_KEYS = ["default", "providers", "models"] as const;
+const RATE_LIMIT_KEYS = ["default", "providers", "models", "maxConcurrentPerProvider"] as const;
 const RATE_LIMIT_RULE_KEYS = ["rpm", "adaptive", "minRpm"] as const;
 const ARTIFACT_KEYS = ["root", "persistSessions"] as const;
 const ORCHESTRATOR_KEYS = ["gates", "roleOverrides", "modeOverrides", "phaseOverrides"] as const;
@@ -512,6 +512,7 @@ export function validateConfigObject(
       issues.push("rateLimits: expected an object");
     } else {
       checkKnownKeys(value.rateLimits, RATE_LIMIT_KEYS, "rateLimits", issues);
+      if ("maxConcurrentPerProvider" in value.rateLimits) checkPositiveInteger(value.rateLimits.maxConcurrentPerProvider, "rateLimits.maxConcurrentPerProvider", issues);
       if ("default" in value.rateLimits) checkRateLimitRule(value.rateLimits.default, "rateLimits.default", issues);
       for (const scope of ["providers", "models"] as const) {
         if (!(scope in value.rateLimits)) continue;

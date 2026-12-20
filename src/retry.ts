@@ -28,7 +28,12 @@ export function isQuotaExhausted(message?: string): boolean {
   return /(?:insufficient[_a-z]*quota|quota[_ ]exceeded|(?:daily|weekly|monthly)[ _-]+(?:usage[ _-]+)?quota[ _-]+(?:is[ _-]+)?exhausted|^quota[_ ]exhausted|out of budget|billing|usage[_ ]limit|weekly[_ ]limit[_ ]exceeded|insufficient[_ ](?:account[_ ])?balance|balance (?:is )?(?:zero|insufficient)|余额不足|额度(?:已)?(?:不足|用尽|耗尽)|欠费|subscription[_ ]sharing[_ ]usage[_ ]limit)/i.test(message);
 }
 
+export function isConcurrencyLimit(message?: string): boolean {
+  return /gateway[_ -]concurrency[_ -]limit|concurrency[_ -]limit[_ -]exceeded|too many concurrent requests|并发(?:数|请求)?(?:已达上限|超限|超过限制)/i.test(message ?? "");
+}
+
 export function isRateLimitError(message?: string): boolean {
+  if (isConcurrencyLimit(message)) return true;
   if (!message) return false;
   return /(?:\b429\b|rate.?limit|too many requests|throttl|quota exceeded|usage limit|retry[- ]after)/i.test(message);
 }

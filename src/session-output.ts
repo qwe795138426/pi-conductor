@@ -1,4 +1,4 @@
-import { classifyFailure, isAuthFailure, isQuotaExhausted } from "./retry.ts";
+import { classifyFailure, isAuthFailure, isConcurrencyLimit, isQuotaExhausted } from "./retry.ts";
 
 function stopBackoff(error?: string): boolean {
   return isQuotaExhausted(error) || isAuthFailure(error);
@@ -7,7 +7,7 @@ function stopBackoff(error?: string): boolean {
 function safeFailure(error?: string): string {
   const status = error?.match(/\b(?:401|403|429|5\d\d)\b/)?.[0];
   const code = classifyFailure(error).code;
-  const label = code === "quota_exhausted" ? "额度耗尽" : code === "auth_failed" ? "认证失败" :
+  const label = isConcurrencyLimit(error) ? "并发受限" : code === "quota_exhausted" ? "额度耗尽" : code === "auth_failed" ? "认证失败" :
     code === "rate_limit" ? "请求限流" : code === "timeout" ? "超时" : code;
   return [status,label].filter(Boolean).join(" ");
 }

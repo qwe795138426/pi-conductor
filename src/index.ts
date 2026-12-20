@@ -625,6 +625,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           budgets: orchestrator.configForRun(cwd).budgets,
           configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
+          concurrency: orchestrator.getRateLimiter().concurrencySnapshot(),
           providerConnectivity: "untested", mcpConnectivity: "untested",
         };
         return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };

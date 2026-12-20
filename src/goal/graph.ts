@@ -1,4 +1,4 @@
-import { selectTier, taskCategory } from "../model-router.ts";
+import { classificationText, selectTier, taskCategory } from "../model-router.ts";
 import { type ConductorConfig, TIER_NAMES, type TierName } from "../types.ts";
 import type {
   BlastRadius,
@@ -161,7 +161,7 @@ export function baseTierForTask(task: GoalTask, config: Config): TierName {
     },
     config,
   );
-  const text = [task.title, task.scope, ...task.acceptanceCriteria].join(" ");
+  const text = classificationText([task.title, task.scope, ...task.acceptanceCriteria].join("\n"));
   const critical = decision.signals.includes("risk_keywords") ||
     /竞态|并发|越权|跨聊天写回|数据损坏|安全漏洞|不可逆|事务一致性|权限边界|\brace conditions?\b/i.test(text);
   if (task.risk === "high" || critical) return "strong";
@@ -169,10 +169,10 @@ export function baseTierForTask(task: GoalTask, config: Config): TierName {
   // A read-only inventory often lists many inputs without changing any of them.
   const inspection = /^(?:只读|审查|核对|盘点|识别|独立阅读|read[- ]only|inventory|inspect|audit|review)/i.test(task.title.trim());
   const broad = task.blastRadius === "large" || (!inspection && task.predictedFiles.length >= 6);
-  if ((broad && (complex || task.risk === "medium")) || (complex && task.dependencies.length >= 2)) return "strong";
+  if (complex && (broad || task.dependencies.length >= 2)) return "strong";
   if (complex || broad || task.dependencies.length >= 2) return "standard";
-  const routine = decision.signals.includes("simple_keywords") ||
-    /收集日志|整理日志|查找调用|定位文件|列出文件|\b(?:collect logs|locate files)\b/i.test(task.title);
+  const routine = /收集日志|整理日志|查找调用|定位文件|列出文件|基线对照|错别字|拼写|补充注释|\b(?:typos?|collect logs|locate files)\b/i.test(task.title);
+  if (task.risk === "low" && routine && task.blastRadius === "small") return "fast";
   if (task.risk === "low" && (inspection || task.predictedFiles.length <= 3) &&
       (routine || task.suggestedTier === "fast" || (task.blastRadius === "small" && task.suggestedTier !== "standard"))) return "fast";
   return "standard";

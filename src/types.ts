@@ -90,12 +90,16 @@ export interface RateLimitRule {
 }
 
 export interface RateLimitsConfig {
+  maxConcurrentPerProvider?: number;
   default?: RateLimitRule;
   providers?: Record<string, RateLimitRule>;
   models?: Record<string, RateLimitRule>;
 }
 
 export interface RateLimiterLike {
+  enterProvider?(provider: string, signal?: AbortSignal): Promise<() => void>;
+  onConcurrencyLimit?(provider: string, retryAfterMs?: number): void;
+  onStreamSuccess?(provider: string): void;
   acquire(provider: string, model: string, signal?: AbortSignal): Promise<void>;
   onSuccess(provider: string, model: string): void;
   onRateLimit(provider: string, model: string, retryAfterMs?: number): void;
