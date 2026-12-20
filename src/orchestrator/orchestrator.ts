@@ -325,16 +325,16 @@ export class Orchestrator {
         const fd = openSync(path.join(dir,"work.log"), constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
         try { appendFileSync(fd, at + " " + message + "\n"); } finally { closeSync(fd); }
       } catch { /* Logging must not interrupt the run. */ }
-      const snapshot = {...update, recentWork:[...recent]};
+      const snapshot = {...update};
       try { callback?.(snapshot); } catch { /* UI disconnected */ }
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
-    const actions: Record<string,string> = {tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_response:"模型已回复", turn_start:"请求模型"};
+    const actions: Record<string,string> = {tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
     this.workFeeds.set(runId, event => {
       const action = actions[event.kind];
       if (!action) return;
-      const tool = event.kind.startsWith("tool_") ? event.detail : undefined;
-      const message = [event.taskId,event.role,action,tool].filter(Boolean).join(" · ");
+      const detail = event.kind.startsWith("tool_") || event.kind === "model_error" || event.kind === "retry" ? event.detail : undefined;
+      const message = [event.taskId,event.role,action,detail].filter(Boolean).join(" · ");
       publish({...latest,runId,mode,taskId:event.taskId,type:event.kind,message:sanitizeProgressText(message)});
     });
     return (update: RunProgressUpdate) => {

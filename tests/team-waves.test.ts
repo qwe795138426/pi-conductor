@@ -332,6 +332,22 @@ test("read-only quota rotation charges both attempts against one budget",async()
   } finally {repo.cleanup();}
 });
 
+test("a writable worker cannot replay a refusal after tool execution or without evidence",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    for (const beforeTools of [false,undefined]) {
+      let attempts=0;
+      const config=configWith(cfg=>{cfg.roles.worker.readOnly=false;cfg.retry.enabled=true;cfg.retry.maxRetries=3;});
+      const result=await runTeam({config,repoRoot:repo.repo,tasks:[task("T1")],worker:async()=>{
+        attempts++;
+        return {status:"failed",model:"test/a",turns:2,beforeTools,errorCode:"quota_exhausted"};
+      }});
+      assert.equal(result.state.status,"failed");
+      assert.equal(attempts,1);
+    }
+  } finally {repo.cleanup();}
+});
+
 test("required Team review cannot be bypassed by a custom worker",async()=>{
   const repo = createTempGitRepo();
   try {

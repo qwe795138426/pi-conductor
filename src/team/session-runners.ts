@@ -106,10 +106,10 @@ async function promptSession(
 
 function collectSessionText(session: {
   subscribe?: (listener: (event: unknown) => void) => () => void;
-}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void, limit?:number): { getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
+}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void, limit?:number): { beforeTools: () => boolean; getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
   const output = new SessionOutput(onActivity);
   const unsubscribe = output.subscribe(session,limit);
-  return { getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, describeFailure: () => output.describeFailure(), unsubscribe };
+  return { beforeTools: () => !output.toolStarted, getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, describeFailure: () => output.describeFailure(), unsubscribe };
 }
 
 function buildTeamPrompt(request: TeamWorkerRequest): string {
@@ -238,6 +238,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         status: "failed",
         summary: message,
         error: message,
+        beforeTools: collector.beforeTools(),
         errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
         turns: collector.getTurns() || 1,
         model: created.capabilities.model?.ref,

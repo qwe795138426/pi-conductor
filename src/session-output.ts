@@ -1,10 +1,23 @@
-import { isQuotaExhausted } from "./retry.ts";
+import { classifyFailure, isAuthFailure, isQuotaExhausted } from "./retry.ts";
+
+function stopBackoff(error?: string): boolean {
+  return isQuotaExhausted(error) || isAuthFailure(error);
+}
+
+function safeFailure(error?: string): string {
+  const status = error?.match(/\b(?:401|403|429|5\d\d)\b/)?.[0];
+  const code = classifyFailure(error).code;
+  const label = code === "quota_exhausted" ? "额度耗尽" : code === "auth_failed" ? "认证失败" :
+    code === "rate_limit" ? "请求限流" : code === "timeout" ? "超时" : code;
+  return [status,label].filter(Boolean).join(" ");
+}
 
 /** Pi sends final assistant content as blocks. Only the last turn is an answer. */
 export class SessionOutput {
   private readonly onActivity?: (event: { kind: string; at?: string; detail?: string }) => void;
   text = "";
   turns = 0;
+  toolStarted = false;
   private failed = false;
   lastError?: string;
   lastStopReason?: string;
@@ -42,7 +55,7 @@ export class SessionOutput {
         this.budgetReached = true;
         void Promise.resolve(session.abort?.()).catch(() => {});
       }
-      if ((event as {type?: string} | null)?.type === "auto_retry_start" && isQuotaExhausted(this.lastError)) {
+      if ((event as {type?: string} | null)?.type === "auto_retry_start" && stopBackoff(this.lastError)) {
         // Pi creates the backoff controller after emitting auto_retry_start.
         queueMicrotask(() => session.abortRetry?.());
       }
@@ -54,26 +67,31 @@ export class SessionOutput {
     const record = event as Record<string, unknown>;
     if (record.type === "auto_retry_start") {
       const attempt = typeof record.attempt === "number" && Number.isFinite(record.attempt) ? Math.max(1, Math.floor(record.attempt)) : 1;
+      if (typeof record.errorMessage === "string" && record.errorMessage.trim()) this.lastError = record.errorMessage;
+      if (stopBackoff(this.lastError)) {
+        this.failed = true;
+        this.text = "";
+        return;
+      }
       this.retryAttempts = Math.max(this.retryAttempts, attempt);
       if (typeof record.delayMs === "number" && Number.isFinite(record.delayMs) && record.delayMs >= 0) {
         this.lastRetryDelayMs = record.delayMs;
       }
-      if (typeof record.errorMessage === "string" && record.errorMessage.trim()) this.lastError = record.errorMessage;
       this.failed = false;
       this.text = "";
       this.lastStopReason = undefined;
-      this.activity("retry", typeof record.errorMessage === "string" ? record.errorMessage : undefined);
+      const wait = this.lastRetryDelayMs === undefined ? "" : " · 等待 " + Math.ceil(this.lastRetryDelayMs / 1000) + "s";
+      this.activity("retry", safeFailure(this.lastError) + " · 第" + attempt + "次" + wait);
       return;
     }
     if (record.type === "auto_retry_end") {
       if (record.success !== true) {
         this.failed = true;
         const finalError = typeof record.finalError === "string" && record.finalError.trim() ? record.finalError : undefined;
-        if (!isQuotaExhausted(this.lastError)) this.lastError = finalError ?? this.lastError ?? "auto retry failed";
+        if (!stopBackoff(this.lastError)) this.lastError = finalError ?? this.lastError ?? "auto retry failed";
       } else {
         this.failed = false;
       }
-      this.activity("retry", typeof record.finalError === "string" ? record.finalError : undefined);
       return;
     }
     if (record.type === "message_start") {
@@ -88,6 +106,7 @@ export class SessionOutput {
     if (record.type === "turn_start") this.activity("turn_start");
     if (record.type === "turn_end") this.turns++;
     if (record.type === "tool_execution_start" || record.type === "tool_execution_end") {
+      if (record.type === "tool_execution_start") this.toolStarted = true;
       const kind = record.type === "tool_execution_start" ? "tool_start" : record.isError ? "tool_failed" : "tool_end";
       this.activity(kind, typeof record.toolName === "string" ? record.toolName : undefined);
       return;
@@ -103,13 +122,14 @@ export class SessionOutput {
     if (record.type !== "message_end") return;
     const message = record.message as Record<string, unknown> | undefined;
     if (message?.role !== "assistant") return;
-    this.activity("model_response", typeof message.stopReason === "string" ? message.stopReason : undefined);
     if (typeof message.stopReason === "string") this.lastStopReason = message.stopReason;
     this.failed = message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "length";
     if (this.failed) {
       const messageError = typeof message.errorMessage === "string" && message.errorMessage.trim() ? message.errorMessage : undefined;
       this.lastError = messageError ?? this.lastError ?? "assistant turn ended with " + (this.lastStopReason ?? "error");
+      this.activity("model_error", safeFailure(this.lastError));
     } else {
+      this.activity("model_response");
       this.lastError = undefined;
       this.retryAttempts = 0;
       this.lastRetryDelayMs = undefined;

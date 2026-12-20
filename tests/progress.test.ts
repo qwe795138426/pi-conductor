@@ -97,6 +97,16 @@ test("progress reporter coalesces updates, flushes the latest, and ignores throw
   });
 });
 
+test("append-only clients get one current line, not a replay of the work feed",()=>{
+  const sent:unknown[]=[];
+  const reporter=createToolProgressReporter({minIntervalMs:0,onUpdate:v=>sent.push(v)});
+  for(let i=0;i<50;i++) reporter.onProgress(update({type:i?"heartbeat":"tool_end",message:i?"running "+i+"s":"完成 write",recentWork:["old work","完成 write"]}));
+  reporter.dispose();
+  assert.equal(sent.length,50);
+  assert.equal(JSON.stringify(sent).match(/完成 write/g)?.length,1);
+  assert.doesNotMatch(JSON.stringify(sent),/old work|recentWork/);
+});
+
 test("heartbeat reports elapsed time and latest progress while waiting", async () => {
   const updates: RunProgressUpdate[] = [];
   let clock = Date.parse("2026-01-01T00:00:00.000Z") + 15000;

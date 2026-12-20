@@ -171,6 +171,8 @@ export interface TeamWorkerResult {
   turns?: number;
   error?: string;
   errorCode?: string;
+  /** Built-in runner confirms no tool started before provider refusal. */
+  beforeTools?: boolean;
   retryable?: boolean;
   retryAfterMs?: number;
   timedOut?: boolean;

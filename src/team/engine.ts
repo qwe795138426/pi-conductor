@@ -521,15 +521,16 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
           const remainingTurns = state.limits.maxTurnsPerTask - taskState.turns;
           const response = await options.worker({...request, signal, attempt: taskState.attempts, remainingTurns});
           const consumed = Math.max(1, Math.floor(response.turns || 1));
-          if (!capabilities.readOnly || !config.retry.enabled || response.status !== "failed" ||
-              response.errorCode !== "quota_exhausted" || !response.model || consumed >= remainingTurns ||
+          const quotaExhausted = response.errorCode === "quota_exhausted";
+          if ((!capabilities.readOnly && !response.beforeTools) || !config.retry.enabled || response.status !== "failed" ||
+              (!quotaExhausted && response.errorCode !== "auth_failed") || !response.model || consumed >= remainingTurns ||
               taskState.attempts >= Math.min(config.budgets.maxAttemptsPerTask, config.retry.maxRetries + 1)) {
             return response;
           }
-          options.onOutcome?.({modelRef:response.model,taskKind:taskCategory(task),failure:true,quotaExhausted:true});
+          options.onOutcome?.({modelRef:response.model,taskKind:taskCategory(task),failure:true,quotaExhausted});
           taskState.turns += consumed;
           taskState.attempts++;
-          recordEvent({type:"task_retry_scheduled",taskId:task.id,waveIndex,message:"Read-only worker quota exhausted, rotating model"});
+          recordEvent({type:"task_retry_scheduled",taskId:task.id,waveIndex,message:quotaExhausted ? "Quota exhausted; rotating model" : "Authentication failed; rotating model"});
           persist();
         }
       }, "task " + task.id);

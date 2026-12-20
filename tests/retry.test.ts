@@ -4,7 +4,7 @@ import path from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { SessionOutput } from "../src/session-output.ts";
 import { createIsolatedWorkerSession } from "../src/session.ts";
-import { computeRetryDelayMs, extractRetryAfterMs, isRateLimitError, sleepWithAbort } from "../src/retry.ts";
+import { classifyFailure, computeRetryDelayMs, extractRetryAfterMs, isRateLimitError, sleepWithAbort } from "../src/retry.ts";
 import { createFakeSdk, makeTempDir } from "./helpers/fakes.ts";
 
 test("rate limit errors are recognized and exponential backoff honors retry-after", async () => {
@@ -34,6 +34,26 @@ test("quota errors interrupt SDK backoff and preserve the original failure", asy
   assert.equal(aborted,1);
   output.receive({type:"auto_retry_end", success:false, finalError:"cancelled"});
   assert.throws(() => output.answer(), /WEEKLY_LIMIT_EXCEEDED/);
+});
+
+test("provider refusals never look like replies or replay the provider message",async()=>{
+  for (const [errorMessage,code] of [["429 Daily usage quota exhausted for this platform", "quota_exhausted"],["401 Invalid token", "auth_failed"]]) {
+    const events:{kind:string;detail?:string}[]=[];
+    const output=new SessionOutput(e=>events.push(e));
+    let stopped=false;
+    output.subscribe({subscribe(receive){
+      receive({type:"message_end",message:{role:"assistant",stopReason:"error",errorMessage:errorMessage+" private-contents"}});
+      receive({type:"auto_retry_start",attempt:1,errorMessage});
+      return ()=>{};
+    },abortRetry(){stopped=true;}});
+    await Promise.resolve();
+    output.receive({type:"auto_retry_end",success:false,finalError:"cancelled"});
+    assert.ok(stopped);
+    assert.equal(classifyFailure(output.describeFailure()).code,code);
+    assert.deepEqual(events.map(e=>e.kind),["model_error"]);
+    assert.doesNotMatch(JSON.stringify(events),/private-contents|Invalid token/);
+  }
+  assert.equal(classifyFailure("429 requests per minute").code,"rate_limit");
 });
 
 test("session output reports provider errors and auto-retry diagnostics", () => {

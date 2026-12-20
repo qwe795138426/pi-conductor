@@ -55,18 +55,20 @@ export async function verifyRpc(root, extension) {
     try {
       pi.stdin.write(JSON.stringify({id:'qa',type:'prompt',message:'Run local smoke test'})+'\n');
       let status;
-      let ticks = 0;
+      let ticks = 0, writes = 0;
       for await (const line of createInterface({input:pi.stdout})) {
         const event = JSON.parse(line);
         if (event.type === 'response') assert.ok(event.success,event.error);
         if (event.type === 'tool_execution_update' && event.toolName === 'conductor_goal') {
           const partial = event.partialResult;
+          assert.equal(partial.details.recentWork, undefined);
+          assert.doesNotMatch(partial.content[0].text, /[\r\n]/);
+          if (/worker.*完成.*write/.test(partial.content[0].text)) writes++;
           if (partial?.details?.progress?.type === 'heartbeat') {
             ticks++;
             const text = partial.content[0].text;
             assert.equal(text.match(/running \d+s/g)?.length,1,text);
-            assert.match(text,/worker.*完成.*write/);
-            assert.ok(partial.details.recentWork.length <= 5);
+            assert.doesNotMatch(text,/worker.*完成.*write/);
             assert.doesNotMatch(text,/passed|write result.txt/);
           }
         }
@@ -78,6 +80,7 @@ export async function verifyRpc(root, extension) {
       }
       assert.equal(status,'complete');
       assert.ok(ticks >= 2, 'expected two live heartbeats, received ' + ticks);
+      assert.equal(writes,1, "one write completion, no replay on heartbeat");
       assert.equal(count,replies.length);
       assert.equal(readFileSync(path.join(cwd,'result.txt'),'utf8'),'passed');
       console.log('RPC goal verified with local provider, write tool and independent review');

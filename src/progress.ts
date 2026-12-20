@@ -108,14 +108,13 @@ export function startHeartbeat(options: HeartbeatOptions): () => void {
     const started = Date.parse(status.startedAt);
     const elapsed = Number.isFinite(started) ? Math.max(0, Math.round((now() - started) / 1000)) : 0;
     const last = status.lastUpdate?.type === "heartbeat" ? undefined : status.lastUpdate;
-    const detail = last?.message ? sanitizeProgressText(last.message, 120) : "waiting for model response";
+    const detail = last?.taskId ? ` · task ${sanitizeProgressToken(last.taskId)}` : "";
     const activityAge = status.activity?.lastActivityAt ? Math.max(0, Math.round((now() - Date.parse(status.activity.lastActivityAt)) / 1000)) : undefined;
     const modelAge = status.activity?.lastModelResponseAt ? Math.max(0, Math.round((now() - Date.parse(status.activity.lastModelResponseAt)) / 1000)) : undefined;
     const activity = activityAge !== undefined && Number.isFinite(activityAge) ? `last activity ${activityAge}s ago` : "no activity yet";
     const model = modelAge !== undefined && Number.isFinite(modelAge) ? `last model reply ${modelAge}s ago` : "no model reply yet";
     options.onUpdate({
       type: "heartbeat",
-      recentWork: last?.recentWork,
       runId: status.runId,
       mode: status.mode,
       phase: last?.phase,
@@ -123,7 +122,7 @@ export function startHeartbeat(options: HeartbeatOptions): () => void {
       taskId: last?.taskId,
       completedTasks: last?.completedTasks,
       totalTasks: last?.totalTasks,
-      message: `running ${elapsed}s · ${activity} · ${model}${last?.recentWork?.length ? "" : " · " + detail}`,
+      message: `running ${elapsed}s · ${activity} · ${model}${detail}`,
     });
   }, interval);
   (timer as unknown as { unref?: () => void }).unref?.();
@@ -161,12 +160,10 @@ export function createToolProgressReporter(options: ToolProgressReporterOptions)
 
   const emit = (update: RunProgressUpdate): void => {
     if (!onUpdate) return;
-    const recent = update.recentWork?.slice(-5).map(line => sanitizeProgressText(line, 100)) ?? [];
-    const headline = formatProgressUpdate(update);
-    const lines = ["heartbeat", "help_requested", "agent_message"].includes(update.type) ? [...recent] : recent.slice(0,-1);
-    const text = [headline, ...lines.reverse()].join("\n");
+    // Generic RPC clients may append or JSON-render the whole partial result.
+    // Send one event only. History belongs to status and work.log.
+    const text = formatProgressUpdate(update);
     const details = progressDetails(update);
-    if (recent.length) details.recentWork = recent;
     const key = `${text}\u0000${JSON.stringify(details)}`;
     if (key === lastKey) return;
     lastKey = key;
@@ -216,6 +213,10 @@ export function createToolProgressReporter(options: ToolProgressReporterOptions)
       emit(update);
       return;
     }
+    // A rapid next turn or timer must not hide the preceding tool result or failure.
+    if (pending && update.type === "heartbeat") return;
+    if (pending && ["tool_end","tool_failed","model_error","retry"].includes(pending.type) &&
+        ["turn_start","model_response"].includes(update.type)) return;
     pending = update;
     const elapsed = current - lastEmitAt;
     if (elapsed >= interval) {

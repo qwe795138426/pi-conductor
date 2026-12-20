@@ -18,6 +18,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
   try {
     const runtime = await ModelRuntime.create({authPath:path.join(cwd,"auth.json"),modelsPath:path.join(cwd,"models.json")});
     const calls: string[] = [];
+    let refuseQuota = false;
     const prompts: string[] = [];
     const exposed:string[][]=[];
     const questions: string[] = [];
@@ -46,8 +47,10 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           usage:{...cost,totalTokens:0,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
           content:index === 1 ? [tool,help] : [{type:"text",text}],
         };
-        if (inject) {
-          stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage:"unsupported operation"}});
+        if (inject || refuseQuota) {
+          const errorMessage=refuseQuota?"429 Daily usage quota exhausted for this platform":"unsupported operation";
+          refuseQuota=false;
+          stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage}});
           stream.end();
           return stream;
         }
@@ -117,6 +120,15 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           assert.ok(tools.includes("read"),JSON.stringify(exposed.slice(-2)));
           assert.deepEqual(tools.filter(t=>!["read","find","ls","grep","request_help","send_message"].includes(t)),[]);
         }
+        calls.length=1;
+        refuseQuota=true;
+        const rotated=await runner.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
+        assert.equal(rotated.state.status,"complete",rotated.state.tasks[0].error);
+        assert.equal(rotated.state.tasks[0].attempts,2);
+        assert.notEqual(calls[1],calls[2]);
+        const log=readFileSync(path.join(rotated.runDir,"work.log"),"utf8");
+        assert.match(log,/请求失败 · 429 额度耗尽/);
+        assert.doesNotMatch(log,/Daily usage| · 重试/);
         calls.length=0;
         config.budgets.maxTurnsPerTask=1;
         const limited=await runner.runGoal({goal:"one turn only",taskTimeoutMs:3000});
