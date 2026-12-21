@@ -18,6 +18,8 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
   try {
     const runtime = await ModelRuntime.create({authPath:path.join(cwd,"auth.json"),modelsPath:path.join(cwd,"models.json")});
     const calls: string[] = [];
+    let verifying = false;
+    const checks = ["git diff --check", "node -e 'require(\"node:assert/strict\").equal(2+2,4)'"];
     let refuseQuota = false;
     let refuseConcurrency = false;
     const prompts: string[] = [];
@@ -48,6 +50,17 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           usage:{...cost,totalTokens:0,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
           content:index === 1 ? [tool,help] : [{type:"text",text}],
         };
+        if (verifying && index === 6) {
+          message.content=checks.map((command,i)=>({type:"toolCall",id:"verify"+i,name:"bash",arguments:{command}}));
+          message.stopReason="toolUse";
+          stream.push({type:"start",partial:message});
+          message.content.forEach((block,i)=>{
+            if (block.type==="toolCall") stream.push({type:"toolcall_end",contentIndex:i,toolCall:block,partial:message});
+          });
+          stream.push({type:"done",reason:"toolUse",message});
+          stream.end();
+          return stream;
+        }
         if (refuseConcurrency && index === 2) {
           refuseConcurrency=false;
           calls.pop(); // retry must resume this same model turn, not restart the worker
@@ -107,6 +120,32 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     if (!failFirst) {
       const repo = createTempGitRepo();
       try {
+        verifying=true;
+        calls.length=0;
+        const start=prompts.length;
+        const complete=replies[4];
+        replies[4]=JSON.stringify({decision:"blocked",needsVerification:true,remainingWork:["Git and test evidence"],summary:"missing checks"});
+        replies.push(JSON.stringify({tasks:[{id:"verify",title:"Collect evidence",acceptanceCriteria:["tests pass"],risk:"low",checks}]}),
+          "","TASK_RESULT:\nstatus: done\nsummary: checks completed",
+          JSON.stringify({decision:"pass",summary:"checked",criteria:[{criterion:"tests pass",passed:true,evidence:"two matching tool receipts"}]}),complete);
+        const verified=await runner.runGoal({cwd:repo.repo,goal:"Write and verify result.txt",taskTimeoutMs:5000});
+        assert.equal(verified.state.status,"complete",verified.state.error);
+        assert.equal(verified.state.iterations,2);
+        assert.equal(verified.state.tasks.find(t=>t.id==="t")?.workerAttempts,1);
+        assert.deepEqual(verified.state.tasks.find(t=>t.id==="verify")?.checkReceipts?.map(r=>[r.checkIndex,r.outcome]),[[0,"ok"],[1,"ok"]]);
+        assert.match(prompts[start+5],/Evidence gap only/);
+        assert.ok(exposed[start+6].includes("bash"));
+        assert.ok(!exposed[start+6].some(tool=>["write","edit"].includes(tool)));
+        assert.match(prompts[start+9],/two matching tool receipts/);
+        assert.match(prompts[start+9],/worker-attempt-1.json/);
+        assert.match(prompts[start+9],/Tool receipts/);
+        for(const i of [3,4,8,9]) assert.equal(exposed[start+i].includes("bash"),false);
+        assert.doesNotMatch(readFileSync(path.join(verified.runDir,"work.log"),"utf8"),/git diff|node:assert/);
+        verifying=false;
+        replies[4]=complete;
+        replies.length=5;
+        const {unlinkSync}=await import("node:fs");
+        unlinkSync(path.join(repo.repo,"result.txt"));
         config.team.worktreeRoot=repo.worktreeRoot;
         for (const passed of [false,true]) {
           calls.length=1;

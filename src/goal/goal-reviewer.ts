@@ -21,6 +21,13 @@ function stringList(value: unknown): string[] {
 }
 
 function finalizeGoalReview(result: GoalReviewResult): GoalReviewResult {
+  if (result.needsVerification) {
+    // A request for evidence is never a pass. Actual runner failures are not requests.
+    if (result.decision !== "failed" && result.remainingWork.length) {
+      return {...result,decision:"incomplete",replanScope:"targeted"};
+    }
+    return {...result,needsVerification:false,decision:result.decision === "failed" ? "failed" : "blocked"};
+  }
   if (result.decision === "complete" && result.remainingWork.length > 0) {
     return {
       ...result,
@@ -35,6 +42,7 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
   if (isGoalReviewResult(result)) {
     return finalizeGoalReview({
       decision: result.decision,
+      needsVerification: result.needsVerification === true,
       summary: result.summary || `${result.decision} goal review`,
       rationale: result.rationale,
       remainingWork: stringList(result.remainingWork),
@@ -100,6 +108,7 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
           : runnerResult.summary ?? `${decision} goal review`,
       rationale: typeof raw.rationale === "string" ? raw.rationale : undefined,
       remainingWork: stringList(raw.remainingWork ?? raw.remaining_work),
+      needsVerification: raw.needsVerification === true,
       replanScope: raw.replanScope === "full" || raw.replan_scope === "full" ? "full" : "targeted",
       turns: runnerResult.turns,
       model: runnerResult.model,

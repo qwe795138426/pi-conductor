@@ -576,6 +576,24 @@ test("goal review incomplete triggers targeted replan and completes on the secon
   }
 });
 
+test("missing evidence cannot bypass a read-only plan or the final iteration limit",async()=>{
+  for(const readOnly of [true,false]) {
+    const temp=makeTempDir();
+    try {
+      const config=configWith(c=>{c.budgets.maxIterations=readOnly?3:1;});
+      let calls=0;
+      const result=await runGoal({config,cwd:temp.dir,goal:"inspect",runners:{
+        planner:async()=>{calls++;return {tasks:[task({readOnly})]};},
+        worker:async()=>({status:"done",summary:"inspected"}),reviewer:async r=>verifiedReview(r),
+        goalReviewer:async()=>goalReview("blocked",{needsVerification:true,remainingWork:["test evidence"]}),
+      }});
+      assert.equal(result.state.status,"blocked");
+      assert.equal(calls,1);
+      assert.equal(result.state.tasks[0].status,"completed");
+    } finally {temp.cleanup();}
+  }
+});
+
 test("goal review replan limit ends with unmet status", async () => {
   const temp = makeTempDir();
   try {

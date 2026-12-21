@@ -18,6 +18,9 @@ export class SessionOutput {
   text = "";
   turns = 0;
   toolStarted = false;
+  declaredChecks: readonly string[] = [];
+  readonly checkReceipts: import("./goal/types.ts").CheckReceipt[] = [];
+  private readonly pendingChecks = new Map<string, number>();
   private failed = false;
   lastError?: string;
   lastStopReason?: string;
@@ -107,6 +110,25 @@ export class SessionOutput {
     if (record.type === "turn_end") this.turns++;
     if (record.type === "tool_execution_start" || record.type === "tool_execution_end") {
       if (record.type === "tool_execution_start") this.toolStarted = true;
+      // Record only the index into the existing plan. Never persist tool args or output.
+      if (record.toolName === "bash" && typeof record.toolCallId === "string" && this.declaredChecks.length) {
+        const id = record.toolCallId;
+        if (record.type === "tool_execution_start") {
+          this.pendingChecks.delete(id);
+          const command = (record.args as {command?:unknown} | undefined)?.command;
+          if (typeof command === "string" && command.trim()) {
+            const index = this.declaredChecks.indexOf(command);
+            if (index >= 0) this.pendingChecks.set(id,index);
+          }
+        } else {
+          const checkIndex = this.pendingChecks.get(id);
+          this.pendingChecks.delete(id);
+          if (checkIndex !== undefined && typeof record.isError === "boolean") {
+            this.checkReceipts.push({checkIndex,outcome:record.isError ? "error" : "ok",at:new Date().toISOString()});
+            if (this.checkReceipts.length > 64) this.checkReceipts.shift();
+          }
+        }
+      }
       const kind = record.type === "tool_execution_start" ? "tool_start" : record.isError ? "tool_failed" : "tool_end";
       this.activity(kind, typeof record.toolName === "string" ? record.toolName : undefined);
       return;

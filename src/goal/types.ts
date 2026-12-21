@@ -75,6 +75,7 @@ export interface ReviewResult {
 }
 
 export interface GoalReviewResult {
+  needsVerification?: boolean;
   decision: "complete" | "incomplete" | "blocked" | "failed";
   summary: string;
   rationale?: string;
@@ -99,6 +100,7 @@ export interface GoalTaskState extends GoalTask {
   turns: number;
   reviewerFeedback: string[];
   lastWorkerSummary?: string;
+  checkReceipts?: CheckReceipt[];
   lastWorkerStatus?: string;
   lastReview?: ReviewResult;
   blockedReason?: string;
@@ -200,6 +202,7 @@ export interface PlannerRequest extends RunnerRequestBase {
 
 export interface WorkerRequest extends RunnerRequestBase {
   predecessorNotes?: string[];
+  verificationOnly?: boolean;
   role: "worker";
   task: GoalTask;
   attempt: number;
@@ -223,6 +226,8 @@ export interface ReviewerRequest extends RunnerRequestBase {
 }
 
 export interface GoalReviewerRequest extends RunnerRequestBase {
+  evidencePaths?: Record<string, string[]>;
+  canDelegateChecks?: boolean;
   role: "goal-reviewer";
   tasks: GoalTaskState[];
   iterations: number;
@@ -232,7 +237,14 @@ export interface GoalReviewerRequest extends RunnerRequestBase {
 
 export type RunnerRole = "planner" | "worker" | "reviewer" | "goal-reviewer";
 
+export interface CheckReceipt {
+  checkIndex: number;
+  outcome: "ok" | "error";
+  at: string;
+}
+
 export interface RunnerResult {
+  checkReceipts?: CheckReceipt[];
   status?: "done" | "partial" | "blocked" | "failed";
   summary?: string;
   text?: string;

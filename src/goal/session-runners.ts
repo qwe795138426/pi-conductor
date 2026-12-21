@@ -120,6 +120,10 @@ async function runSession(
   const capabilityOverrides: Partial<RoleConfig> | undefined = inspectOnly ? {
     ...roleOverride, readOnly:true, network:false, mcp:[], extensions:[],
     tools:(roleOverride?.tools ?? request.capabilities?.tools ?? options.config.roles[role].tools ?? []).filter(t=>["read","grep","find","ls"].includes(t)),
+  } : role === "worker" && (request as WorkerRequest).verificationOnly ? {
+    ...roleOverride,network:false,mcp:[],extensions:[],
+    tools:(roleOverride?.tools ?? request.capabilities?.tools ?? []).filter(t=>
+      ["read","grep","find","ls","bash"].includes(t) && request.capabilities?.tools.includes(t)),
   } : readOnlyRole || roleOverride
       ? { ...(roleOverride ?? {}), ...(readOnlyRole ? { readOnly: true } : {}) }
       : undefined;
@@ -143,6 +147,7 @@ async function runSession(
   });
 
   const output = new SessionOutput(event => options.onActivity?.({...event, role, taskId}));
+  if (role === "worker") output.declaredChecks = (request as WorkerRequest).task.checks;
   const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
   const recipient = taskId ? `${role}:${taskId}` : role;
   const messageBus = request.artifactDir && typeof sessionResult.session.steer === "function"
@@ -236,6 +241,7 @@ async function runSession(
     if (modelRef) options.onOutcome?.({modelRef,sessionId,success:true,taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
     return {
       status: parsedTaskResult?.status ?? "done",
+      checkReceipts: output.checkReceipts,
       summary: parsedTaskResult?.summary || output.text.trim().slice(0, 500),
       text: output.text,
       turns: output.turns || 1,

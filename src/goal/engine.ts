@@ -349,6 +349,9 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
     .filter((task) => task.status === "blocked" || task.status === "failed")
     .map((task) => `${task.id} (${task.status}): ${task.error ?? task.blockedReason ?? "failed"}`);
   const replanFeedback = isReplan ? [...(ctx.state.goalReview?.remainingWork ?? []), ...failedTaskFeedback] : [];
+  if (isReplan && ctx.state.goalReview?.needsVerification) {
+    replanFeedback.unshift("Evidence gap only. Plan a NEW task ID for a verification worker to collect the missing Git/test evidence on the integrated checkout. No source changes, no commit or publishing. Respect the original scope and restrictions. Use only authorized checks; no readOnly:true for checks requiring bash. Do not replay completed work.");
+  }
   const request: PlannerRequest = {
     ...base,
     role: "planner",
@@ -421,6 +424,13 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   const taskStates = isReplan
     ? mergeReplannedTasks(ctx.state.tasks, result.tasks, scope ?? "targeted", ctx.config)
     : result.tasks.map((task) => createTaskState(task, ctx.config));
+  if (isReplan && ctx.state.goalReview?.needsVerification) {
+    if (!taskStates.some(t=>t.status === "pending" && !t.readOnly)) {
+      stopWith(ctx,"blocked","Verification requires a new authorized task with a distinct ID");
+      return;
+    }
+    ctx.executionGateApproved = false;
+  }
   const waves = taskGraphWaves(taskStates);
   ctx.state.waves = waves.length;
   if (waves.length > ctx.state.limits.maxWaves) {
@@ -463,7 +473,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
 async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<void> {
   if (!ctx.options.commit) return;
   const task = getTask(ctx.state, taskId);
-  if (task.readOnly) return;
+  if (task.readOnly || ctx.state.goalReview?.needsVerification) return;
   const hook = ctx.options.gitCommit ?? (() => defaultGitCommit(ctx, task));
   let outcome: { hash?: string; error?: string; skipped?: boolean };
   try {
@@ -596,8 +606,14 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   const base = baseRequest(ctx, "worker");
   if (task.readOnly) base.capabilities = {...base.capabilities, readOnly:true, network:false, mcp:[],
     tools:base.capabilities.tools.filter(t=>["read","grep","find","ls"].includes(t))};
+  const verificationOnly = ctx.state.goalReview?.needsVerification === true;
+  if (verificationOnly) {
+    base.capabilities = {...base.capabilities,network:false,mcp:[],
+      tools:base.capabilities.tools.filter(t=>["read","grep","find","ls","bash"].includes(t))};
+  }
   const workerRequest: WorkerRequest = {
     ...base,
+    verificationOnly,
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "worker",
     task: stripTaskState(task),
@@ -728,6 +744,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     status: workerResult.status,
   });
   task = getTask(ctx.state, taskId);
+  task.checkReceipts = workerResult.checkReceipts;
   recordEvent(ctx, {
     type: "task_worker_done",
     message: `task ${task.id} worker finished: ${workerResult.summary || "(no summary)"}`,
@@ -911,8 +928,14 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
 
 async function handleGoalReview(ctx: EngineContext): Promise<void> {
   const base = baseRequest(ctx, "goal-reviewer");
+  const worker = roleCapabilities(ctx.config,"worker");
   const request: GoalReviewerRequest = {
     ...base,
+    canDelegateChecks: !worker.readOnly && worker.tools.includes("bash") && ctx.state.tasks.some(t=>!t.readOnly),
+    evidencePaths: Object.fromEntries(ctx.state.tasks.filter(t=>t.workerAttempts>0).map(t=>{
+      const file = ctx.store.workerArtifactPath(t.id,t.workerAttempts);
+      return [t.id,[file,path.join(path.dirname(file),"review-"+t.workerAttempts+".json")]];
+    })),
     role: "goal-reviewer",
     tasks: ctx.state.tasks,
     iterations: ctx.state.iterations,
@@ -951,6 +974,13 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
       }
       throw error;
     }
+  }
+  if (review.needsVerification) {
+    const canRetry = request.canDelegateChecks && allTasksCompleted(ctx.state.tasks) &&
+      ctx.state.iterations < ctx.state.limits.maxIterations;
+    recordEvent(ctx,{type:canRetry ? "verification_requested" : "verification_blocked",
+      message:canRetry ? "Final review requested targeted evidence collection" : "Missing verification evidence; check permissions, unfinished tasks and iteration budget"});
+    if (!canRetry) review = {...review,decision:"blocked" as const};
   }
   addTurns(ctx, undefined, review.turns);
   ctx.store.writeTaskArtifact("_goal-review", `review-iter-${ctx.state.iterations}.json`, {
