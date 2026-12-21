@@ -681,7 +681,7 @@ export class Orchestrator {
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
       const review = options.reviewer ?? (!options.worker && this.config.review.requireIndependentReview
-          ? createSessionGoalRunners({config:runConfig,router:this.router,registry:this.registry,
+          ? createSessionGoalRunners({config:runConfig,router:this.router,registry:this.registry,inspectionOnly:options.readOnly,
               trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
               modelRuntime:this.modelRuntime,modelRegistry:this.modelRegistry ?? this.registry,sdk:this.sdk,
               rateLimiter:this.rateLimiter,onActivity:event=>this.recordActivity(runId,event),
@@ -691,7 +691,7 @@ export class Orchestrator {
                   tools:policy.grants.directTools.filter(t=>["read","grep","find","ls"].includes(t)),
                   mcp:[],network:false,readOnly:true,extensions:[]};
                 return {tier:policy.tier,thinking:policy.thinking,tools:[...policy.grants.directTools],
-                  mcp:[...policy.grants.mcpToolPatterns],network:policy.network,readOnly:true,extensions:[...policy.extensions]};
+                  mcp:[...policy.grants.mcpToolPatterns],network:policy.network,readOnly:role === "worker" ? policy.readOnly : true,extensions:[...policy.extensions]};
               },
               onOutcome:outcome=>this.router.recordOutcome(outcome)}).reviewer : undefined);
       const result = await runTeam({

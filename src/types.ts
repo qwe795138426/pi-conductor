@@ -72,6 +72,7 @@ export interface BudgetsConfig {
 }
 
 export interface ReviewConfig {
+  sandboxChecks?: boolean;
   maxReworks: number;
   requireIndependentReview: boolean;
 }
@@ -454,6 +455,7 @@ export interface PiSdkLike {
 }
 
 export interface WorkerSessionOptions {
+  reviewChecks?: boolean;
   config: ConductorConfig;
   role: RoleName;
   cwd: string;

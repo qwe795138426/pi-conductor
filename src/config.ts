@@ -58,7 +58,7 @@ const TIER_CONFIG_KEYS = [
 ] as const;
 const ROLE_CONFIG_KEYS = ["tier", "thinking", "tools", "mcp", "network", "readOnly", "extensions"] as const;
 const BUDGET_KEYS = ["maxIterations", "maxWaves", "maxTurnsPerTask", "maxAttemptsPerTask"] as const;
-const REVIEW_KEYS = ["maxReworks", "requireIndependentReview"] as const;
+const REVIEW_KEYS = ["maxReworks", "requireIndependentReview", "sandboxChecks"] as const;
 const TEAM_KEYS = ["maxConcurrency", "worktrees", "worktreeRoot", "mergeStrategy"] as const;
 const ROUTING_KEYS = [
   "stickyPerSession",
@@ -422,6 +422,7 @@ export function validateConfigObject(
       if ("maxReworks" in value.review) {
         checkPositiveInteger(value.review.maxReworks, "review.maxReworks", issues, true);
       }
+      if ("sandboxChecks" in value.review) checkBoolean(value.review.sandboxChecks,"review.sandboxChecks",issues);
       if ("requireIndependentReview" in value.review) {
         checkBoolean(value.review.requireIndependentReview, "review.requireIndependentReview", issues);
       }

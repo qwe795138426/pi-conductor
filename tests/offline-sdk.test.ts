@@ -5,6 +5,7 @@ import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type Api } from "@earendil-works/pi-ai";
 import { ModelRuntime, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { hasReviewSandbox } from "../src/review-check.ts";
 import { defaultConfig } from "../src/config.ts";
 import { Orchestrator } from "../src/orchestrator/orchestrator.ts";
 import { createTempGitRepo } from "./helpers/team-git.ts";
@@ -50,8 +51,10 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           usage:{...cost,totalTokens:0,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
           content:index === 1 ? [tool,help] : [{type:"text",text}],
         };
-        if (verifying && index === 6) {
-          message.content=checks.map((command,i)=>({type:"toolCall",id:"verify"+i,name:"bash",arguments:{command}}));
+        if (verifying && (index === 6 || (index === 9 && hasReviewSandbox()))) {
+          message.content=index === 9
+            ? [{type:"toolCall",id:"verify-head",name:"verify_workspace",arguments:{operation:"revision"}}]
+            : checks.map((command,i)=>({type:"toolCall",id:"verify"+i,name:"bash",arguments:{command}}));
           message.stopReason="toolUse";
           stream.push({type:"start",partial:message});
           message.content.forEach((block,i)=>{
@@ -128,7 +131,12 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
         replies.push(JSON.stringify({tasks:[{id:"verify",title:"Collect evidence",acceptanceCriteria:["tests pass"],risk:"low",checks}]}),
           "","TASK_RESULT:\nstatus: done\nsummary: checks completed",
           JSON.stringify({decision:"pass",summary:"checked",criteria:[{criterion:"tests pass",passed:true,evidence:"two matching tool receipts"}]}),complete);
+        if (hasReviewSandbox()) replies.push(complete);
         const verified=await runner.runGoal({cwd:repo.repo,goal:"Write and verify result.txt",taskTimeoutMs:5000});
+        if (hasReviewSandbox()) {
+          assert.match(prompts[start+10],/exitCode=0 truncated=false/);
+          assert.ok(prompts[start+10].includes(repo.baseRef));
+        }
         assert.equal(verified.state.status,"complete",verified.state.error);
         assert.equal(verified.state.iterations,2);
         assert.equal(verified.state.tasks.find(t=>t.id==="t")?.workerAttempts,1);
@@ -139,7 +147,11 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
         assert.match(prompts[start+9],/two matching tool receipts/);
         assert.match(prompts[start+9],/worker-attempt-1.json/);
         assert.match(prompts[start+9],/Tool receipts/);
-        for(const i of [3,4,8,9]) assert.equal(exposed[start+i].includes("bash"),false);
+        for(const i of [3,4,8,9]) {
+          assert.equal(exposed[start+i].includes("bash"),false);
+          assert.equal(exposed[start+i].includes("verify_workspace"),hasReviewSandbox());
+        }
+        for(const i of [0,1,5,6]) assert.equal(exposed[start+i].includes("verify_workspace"),false);
         assert.doesNotMatch(readFileSync(path.join(verified.runDir,"work.log"),"utf8"),/git diff|node:assert/);
         verifying=false;
         replies[4]=complete;
@@ -153,6 +165,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           const team=await runner.runTeam({repoRoot:repo.repo,worktrees:true,
             tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
           assert.equal(calls.length,4,JSON.stringify([team.state.error,team.state.tasks[0].error,calls]));
+          assert.equal(exposed.at(-1)?.includes("verify_workspace"),hasReviewSandbox());
           assert.equal(repo.exists("result.txt"),passed);
           assert.equal(existsSync(path.join(team.runDir,"intermediates.json.gz")),passed);
           assert.equal(existsSync(path.join(team.runDir,"tasks","t","worker-result.json")),!passed);

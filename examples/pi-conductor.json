@@ -130,7 +130,8 @@
   },
   "review": {
     "maxReworks": 3,
-    "requireIndependentReview": true
+    "requireIndependentReview": true,
+    "sandboxChecks": true
   },
   "team": {
     "maxConcurrency": 4,

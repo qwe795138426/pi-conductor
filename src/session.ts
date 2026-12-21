@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Type } from "typebox";
+import { hasReviewSandbox, reviewCheckFactory } from "./review-check.ts";
 
 import { loadFilteredMcpConfig } from "./mcp-config.ts";
 import { parseRetryAfterHeader } from "./rate-limit.ts";
@@ -628,6 +629,13 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     thinkingLevel = resolveThinkingForModel(model, tier, config, role).effective;
   }
 
+  const reviewChecks = options.reviewChecks && config.review.sandboxChecks !== false &&
+    (role === "reviewer" || role === "goal-reviewer") && grants.readOnly && grants.directTools.includes("read") &&
+    !options.resourceLoader && !!sdk.DefaultResourceLoader && hasReviewSandbox();
+  if (reviewChecks) {
+    grants.tools = dedupe([...grants.tools,"verify_workspace"]);
+    grants.directTools = dedupe([...grants.directTools,"verify_workspace"]);
+  }
   const messagingTools = options.artifactDir ? ["request_help", "send_message"] : [];
   if (messagingTools.length > 0) {
     grants.tools = dedupe([...grants.tools, ...messagingTools]);
@@ -644,6 +652,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     systemPromptSource: options.systemPrompt ? "provided" : "generated",
   };
   const baseSystemPrompt = (options.systemPrompt ?? buildWorkerSystemPrompt(role, modelCapabilities)) +
+    (reviewChecks ? "\nUse verify_workspace directly for authorized Git inspection, syntax, lint, and tests when required. The checkout is read-only and network is isolated. Respect no-execution instructions. A sandbox/environment error is not a failing project test. Never expose secrets in reports." : "") +
     (role === "worker" && !grants.readOnly ? "\nBefore reporting success, stop temporary processes you started and remove only your own disposable test files and scratch directories. Keep deliverables, logs, user files and recovery data." : "");
   const systemPrompt = messagingTools.length > 0
     ? baseSystemPrompt + "\nCoordination tools: request_help, send_message. Use request_help for upward help/escalation and send_message for peer coordination. Incoming messages are pushed into your session as steering; do not poll for them."
@@ -654,6 +663,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   if (!resourceLoader) {
     if (sdk.DefaultResourceLoader) {
       const extensionFactories: unknown[] = [];
+      if (reviewChecks) extensionFactories.push(reviewCheckFactory(cwd,options.signal));
       if (messagingTools.length > 0 && options.artifactDir) {
         extensionFactories.push(createWorkerMessagingFactory(options.artifactDir, role, options.taskId));
       }

@@ -2,7 +2,7 @@ import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
 import { getMessageBus, messageFilePath, formatMessageForPrompt, type AgentMessage } from "../messaging.ts";
-import { createIsolatedWorkerSession } from "../session.ts";
+import { createIsolatedWorkerSession, resolveCapabilityGrants } from "../session.ts";
 import type { ConductorConfig, ModelDescriptor, ModelRegistryLike, PiSdkLike, RoleConfig } from "../types.ts";
 import { GoalOutputError, buildGoalReviewerPrompt, buildPlannerPrompt, buildReviewerPrompt, buildWorkerPrompt, extractStructuredOutput, parseTaskResultBlock } from "./prompts.ts";
 import type {
@@ -21,6 +21,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionGoalRunnerOptions {
+  inspectionOnly?: boolean;
   config: ConductorConfig;
   router?: AdaptiveModelRouter;
   registry?: ModelRegistryLike;
@@ -127,7 +128,12 @@ async function runSession(
   } : readOnlyRole || roleOverride
       ? { ...(roleOverride ?? {}), ...(readOnlyRole ? { readOnly: true } : {}) }
       : undefined;
+  const reviewer = role === "reviewer" || role === "goal-reviewer";
+  const mayVerify = reviewer && !options.inspectionOnly && !inspectOnly &&
+    (role !== "goal-reviewer" || (request as GoalReviewerRequest).canDelegateChecks === true);
+  const workerGrants = mayVerify ? resolveCapabilityGrants(options.config,"worker",{overrides:roleOverrideFor(options,"worker")}) : undefined;
   const sessionResult = await createIsolatedWorkerSession({
+    reviewChecks: !!workerGrants && !workerGrants.readOnly && workerGrants.directTools.includes("bash"),
     config: options.config,
     role,
     cwd: request.cwd,
