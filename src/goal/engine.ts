@@ -1,3 +1,4 @@
+import { reviewAttempts, reviewFailure, retryDelay } from "./review-retry.ts";
 import { taskCategory } from "../model-router.ts";
 import { classifyFailure, computeRetryDelayMs, sleepWithAbort, isToolProtocolFailure } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
@@ -123,7 +124,7 @@ function roleCapabilities(config: ConductorConfig, role: RunnerRole): RunnerCapa
   };
 }
 
-function emitProgress(ctx: EngineContext, input: { type: string; taskId?: string }): void {
+function emitProgress(ctx: EngineContext, input: { type: string; taskId?: string; details?: Record<string,unknown> }): void {
   const callback = ctx.options.onProgress;
   if (!callback) return;
   const completedTasks = ctx.state.tasks.filter((task) => task.status === "completed").length;
@@ -138,7 +139,7 @@ function emitProgress(ctx: EngineContext, input: { type: string; taskId?: string
     iterations: ctx.state.iterations,
     completedTasks,
     totalTasks,
-    message: formatProgressMessage(input.type, { taskId: input.taskId, completedTasks, totalTasks }),
+    message: formatProgressMessage(input.type, { taskId: input.taskId, completedTasks, totalTasks, retry:input.details }),
   };
   try {
     callback(update);
@@ -383,7 +384,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
       }
       plannerAttempts += 1;
       const retryablePlannerFailure = error instanceof GoalRunnerError || error instanceof RunnerTimeoutError;
-      if (retryablePlannerFailure && plannerAttempts < maxPlannerAttempts) {
+      if (ctx.config.retry.enabled && retryablePlannerFailure && plannerAttempts < maxPlannerAttempts) {
         const message = error instanceof RunnerTimeoutError
           ? `planner timed out after ${ctx.state.limits.taskTimeoutMs}ms`
           : error.message;
@@ -394,8 +395,8 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
           details: { attempt: plannerAttempts, errorCode: failure.code, retryable: failure.retryable },
         });
         persist(ctx);
-        if (failure.code === "rate_limit") {
-          const delayMs = computeRetryDelayMs(ctx.config.retry, plannerAttempts, message);
+        if (failure.code === "rate_limit" || (failure.code === "provider_error" && /\b5\d\d\b|overloaded|ECONN|unavailable/i.test(message))) {
+          const delayMs = retryDelay(ctx.config.retry, plannerAttempts, failure);
           if (!await waitForRetry(ctx, delayMs)) return;
           if (checkControl(ctx, "planner retry backoff")) return;
         }
@@ -704,7 +705,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     persist(ctx);
     if (workerResult.status === "failed" && task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
       if (failure.code === "rate_limit") {
-        const delayMs = failure.retryAfterMs ?? computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error);
+        const delayMs = Math.min(ctx.config.retry.maxAgentDelayMs,Math.max(failure.retryAfterMs ?? 0, computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error)));
         recordEvent(ctx, {
           type: "task_retry_backoff",
           message: `task ${taskId} rate-limited; waiting ${delayMs}ms before retry`,
@@ -784,66 +785,30 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
     allowedChecks: [...task.checks],
     prompt: "",
   };
-  let review: ReviewResult;
-  const maxRoleRetries = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      review = await runWithTimeout(
-        ctx,
-        signal => runIndependentReview({ ...reviewerRequest, signal }, ctx.options.runners.reviewer),
-        "reviewer",
-      );
-      if (review.decision === "failed" && attempt < maxRoleRetries && ctx.config.retry.enabled &&
-          (isToolProtocolFailure(review.summary) || classifyFailure(review.error ?? review.summary).retryable)) {
-        const current = getTask(ctx.state,taskId);
-        addTurns(ctx,current,review.turns);
-        reviewerRequest.remainingTurns = ctx.state.limits.maxTurnsPerTask - current.turns;
-        if (reviewerRequest.remainingTurns <= 0) {
-          if (!checkAbort(ctx,"review retry")) stopWith(ctx,"budget_exhausted","turn budget exhausted before review retry for " + taskId);
-          return;
-        }
-        reviewerRequest.previousFailure = true;
-        recordEvent(ctx, { type: "reviewer_retry", message: `reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, taskId, details: { attempt, error: review.error ?? review.summary } });
+  const remaining = () => ctx.state.limits.maxTurnsPerTask-getTask(ctx.state,taskId).turns;
+  const failed = (error:string):ReviewResult => ({
+    decision:"failed",summary:error,error,criteria:task.acceptanceCriteria.map(criterion=>({criterion,passed:false})),
+    requiredChanges:[],reviewedAt:nowIso(ctx),turns:1,
+  });
+  let review:ReviewResult;
+  try {
+    review=await runWithTimeout(ctx,signal=>reviewAttempts<ReviewResult>({
+      config:ctx.config.retry,signal,remaining,failed,
+      execute:previousFailure=>runIndependentReview({...reviewerRequest,signal,previousFailure,remainingTurns:remaining()},ctx.options.runners.reviewer),
+      onRetry:(notice,prior)=>{
+        addTurns(ctx,getTask(ctx.state,taskId),prior.turns);
+        recordEvent(ctx,{type:"reviewer_retry",taskId,message:"Rotating independent reviewer",details:{...notice}});
         persist(ctx);
-        continue;
-      }
-      break;
-    } catch (error) {
-      if (error instanceof RunAbortedError) {
-        checkAbort(ctx, `reviewer aborted for task ${taskId}`);
-        persist(ctx);
-        return;
-      }
-      if (error instanceof RunnerTimeoutError) {
-        review = {
-          decision: "failed",
-          summary: `reviewer timed out after ${ctx.state.limits.taskTimeoutMs}ms`,
-          criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
-          requiredChanges: [],
-          error: error.message,
-          reviewedAt: nowIso(ctx),
-        };
-        break;
-      }
-      if (error instanceof GoalRunnerError && attempt < maxRoleRetries) {
-        reviewerRequest.previousFailure = true;
-        recordEvent(ctx, { type: "reviewer_retry", message: `reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, taskId, details: { attempt, error: error.message } });
-        persist(ctx);
-        continue;
-      }
-      if (error instanceof GoalRunnerError) {
-        review = {
-          decision: "failed",
-          summary: error.message,
-          criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
-          requiredChanges: [],
-          error: error.message,
-          reviewedAt: nowIso(ctx),
-        };
-        break;
-      }
-      throw error;
+      },
+    }),"reviewer");
+  } catch (error) {
+    if (error instanceof RunAbortedError) {
+      checkAbort(ctx,"reviewer aborted for task "+taskId);
+      persist(ctx);
+      return;
     }
+    if (!(error instanceof RunnerTimeoutError)) throw error;
+    review=failed(error.message);
   }
   task = getTask(ctx.state, taskId);
   addTurns(ctx, task, review.turns);
@@ -945,35 +910,28 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   };
   recordEvent(ctx, { type: "goal_review_started", message: "goal review started" });
   persist(ctx);
-  let review;
-  const maxRoleRetries = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      review = await runWithTimeout(ctx, signal => runGoalReview({ ...request, signal }, ctx.options.runners.goalReviewer), "goal reviewer");
-      if (review.decision === "failed" && attempt < maxRoleRetries && classifyFailure(review.error ?? review.summary).retryable) {
-        request.previousFailure = true;
-        recordEvent(ctx, { type: "goal_review_retry", message: `goal reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, details: { attempt, error: review.error ?? review.summary } });
+  let review:GoalReviewResult;
+  try {
+    review=await runWithTimeout(ctx,signal=>reviewAttempts<GoalReviewResult>({
+      config:ctx.config.retry,signal,
+      execute:previousFailure=>runGoalReview({...request,signal,previousFailure},ctx.options.runners.goalReviewer),
+      failed:error=>({decision:"failed",summary:error,error,remainingWork:[],replanScope:"targeted",turns:1}),
+      onRetry:(notice,prior)=>{
+        addTurns(ctx,undefined,prior.turns);
+        recordEvent(ctx,{type:"goal_review_retry",message:"Rotating final reviewer",details:{...notice}});
         persist(ctx);
-        continue;
-      }
-      break;
-    } catch (error) {
-      if (error instanceof RunAbortedError) {
-        checkAbort(ctx, "goal review aborted");
-        return;
-      }
-      if (error instanceof RunnerTimeoutError) {
-        stopWith(ctx, "timeout", `goal reviewer timed out after ${ctx.state.limits.taskTimeoutMs}ms`);
-        return;
-      }
-      if (error instanceof GoalRunnerError && attempt < maxRoleRetries) {
-        request.previousFailure = true;
-        recordEvent(ctx, { type: "goal_review_retry", message: `goal reviewer failed; retrying with another model (${attempt}/${maxRoleRetries - 1})`, details: { attempt, error: error.message } });
-        persist(ctx);
-        continue;
-      }
-      throw error;
+      },
+    }),"goal reviewer");
+  } catch(error) {
+    if (error instanceof RunAbortedError) {
+      checkAbort(ctx,"goal review aborted");
+      return;
     }
+    if (error instanceof RunnerTimeoutError) {
+      stopWith(ctx,"timeout",error.message);
+      return;
+    }
+    throw error;
   }
   if (review.needsVerification) {
     const canRetry = request.canDelegateChecks && allTasksCompleted(ctx.state.tasks) &&
@@ -1288,12 +1246,14 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     const previous = task.status;
     if (previous === "reviewing" && task.lastWorkerStatus === "done") { task.turns = 0; continue; }
     if (previous === "blocked" && task.lastWorkerStatus === "done" && task.lastReview?.decision === "failed" &&
-        (isToolProtocolFailure(task.lastReview.summary) || isToolProtocolFailure(task.lastReview.error))) {
+        reviewFailure(task.lastReview).retryable) {
       task.status = "reviewing";
       task.turns = 0;
       task.blockedReason = undefined;
-      if (task.lastReview.model) options.onOutcome?.({modelRef:task.lastReview.model, failure:true, taskKind:"review", errorCode:"tool_protocol"});
-      recovered.push({taskId:task.id,message:"Retry incompatible review using saved worker output"});
+      if (task.lastReview.model && !task.lastReview.errorCode && isToolProtocolFailure(task.lastReview.summary)) {
+        options.onOutcome?.({modelRef:task.lastReview.model,failure:true,taskKind:"review",errorCode:"tool_protocol"});
+      }
+      recovered.push({taskId:task.id,message:"Retry failed review using saved worker output"});
       continue;
     }
     if (previous === "blocked" || previous === "failed" || previous === "executing" || previous === "reviewing") {

@@ -1,3 +1,4 @@
+import { reviewMetadata } from "./review-retry.ts";
 import { GoalRunnerError } from "./errors.ts";
 import { buildReviewerPrompt, extractStructuredOutput } from "./prompts.ts";
 import type {
@@ -75,6 +76,7 @@ export function normalizeReviewResult(
 ): ReviewResult {
   if (isReviewResult(result)) {
     return finalizeReview({
+      ...reviewMetadata(result),
       decision: result.decision,
       summary: result.summary || `${result.decision} review`,
       rationale: result.rationale,
@@ -91,6 +93,8 @@ export function normalizeReviewResult(
   if (runnerResult.timedOut) {
     return {
       decision: "failed",
+      ...reviewMetadata(runnerResult),
+      errorCode: "timeout",model:runnerResult.model,
       summary: runnerResult.summary ?? "reviewer timed out",
       criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),
       requiredChanges: [],
@@ -101,6 +105,8 @@ export function normalizeReviewResult(
   }
   if (runnerResult.status === "failed" || runnerResult.status === "blocked" || runnerResult.status === "partial") {
     return {
+      ...reviewMetadata(runnerResult),
+      retryable: runnerResult.status === "partial" ? false : runnerResult.retryable,
       decision: runnerResult.status === "blocked" ? "blocked" : "failed",
       summary: runnerResult.summary ?? runnerResult.error ?? `reviewer ${runnerResult.status}`,
       criteria: task.acceptanceCriteria.map((criterion) => ({ criterion, passed: false })),

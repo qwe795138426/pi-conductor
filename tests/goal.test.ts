@@ -1327,6 +1327,30 @@ for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes r
   } finally {temp.cleanup();}
 });
 
+test("Goal task and final reviews use the same structured retry protocol with independent limits",async()=>{
+  const temp=makeTempDir();
+  try {
+    const config=configWith(c=>{c.retry.maxRetries=1;c.retry.enabled=true;c.retry.baseDelayMs=1;});
+    let workers=0,reviews=0,finals=0;
+    const updates:string[]=[];
+    const result=await runGoal({config,cwd:temp.dir,goal:"audit",onProgress:e=>{
+      if(e.type.endsWith("review_retry")||e.type==="reviewer_retry") updates.push(e.message);
+    },runners:{
+      planner:async()=>({tasks:[task()]}),worker:async()=>{workers++;return {status:"done",summary:"saved",turns:1};},
+      reviewer:async req=>{
+        if(++reviews===1)return {status:"failed",summary:"redacted",errorCode:"quota_exhausted",turns:2};
+        assert.ok(req.previousFailure);return verifiedReview(req);
+      },goalReviewer:async req=>{
+        if(++finals===1)return {status:"failed",summary:"redacted",errorCode:"rate_limit",retryAfterMs:15,turns:2};
+        assert.ok(req.previousFailure);return goalReview("complete");
+      },
+    }});
+    assert.equal(result.state.status,"complete");assert.deepEqual([workers,reviews,finals],[1,2,2]);
+    assert.match(updates[0],/立即轮换/);assert.match(updates[1],/等待 15ms/);
+    assert.equal(result.state.tasks[0].turns,4);
+  } finally {temp.cleanup();}
+});
+
 test("incompatible reviewer is rotated without replaying the worker and prior turns count",async()=>{
   const temp=makeTempDir();
   try {

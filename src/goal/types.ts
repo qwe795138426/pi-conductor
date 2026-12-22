@@ -61,7 +61,7 @@ export interface ReviewCriterionResult {
   evidence?: string;
 }
 
-export interface ReviewResult {
+export interface ReviewResult extends Pick<RunnerResult,"errorCode"|"retryable"|"retryAfterMs"> {
   decision: "pass" | "reject" | "blocked" | "failed";
   summary: string;
   rationale?: string;
@@ -74,7 +74,7 @@ export interface ReviewResult {
   reviewedAt?: string;
 }
 
-export interface GoalReviewResult {
+export interface GoalReviewResult extends Pick<RunnerResult,"errorCode"|"retryable"|"retryAfterMs"> {
   needsVerification?: boolean;
   decision: "complete" | "incomplete" | "blocked" | "failed";
   summary: string;

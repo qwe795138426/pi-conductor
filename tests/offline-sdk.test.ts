@@ -22,6 +22,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     let verifying = false;
     const checks = ["git diff --check", "node -e 'require(\"node:assert/strict\").equal(2+2,4)'"];
     let refuseQuota = false;
+    let reviewer403 = false;
     let refuseConcurrency = false;
     const prompts: string[] = [];
     const exposed:string[][]=[];
@@ -68,6 +69,12 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           refuseConcurrency=false;
           calls.pop(); // retry must resume this same model turn, not restart the worker
           stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage:"gateway_concurrency_limit: Concurrency limit exceeded for user"}});
+          stream.end();
+          return stream;
+        }
+        if (reviewer403 && index===3) {
+          reviewer403=false;
+          stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage:"403 insufficient_user_quota 免费模型额度已用尽"}});
           stream.end();
           return stream;
         }
@@ -189,6 +196,28 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
         assert.match(busyLog,/重试 · 并发受限/);
         assert.equal(busyLog.match(/调用 · write/g)?.length,1);
         assert.equal(runner.getRateLimiter().concurrencySnapshot()["offline-test"].limit,1);
+        // Separate health history: one exhausted reviewer must not poison the worker quota case below.
+        const rotation = new Orchestrator({cwd,agentDir:path.join(cwd,"review-403"),config});
+        rotation.setRegistry(new ModelRegistry(runtime) as never);
+        calls.length=1;
+        reviewer403=true;
+        const originalFinal=replies[4];
+        replies[4]=replies[3];
+        const recovered=await rotation.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
+        replies[4]=originalFinal;
+        replies.length=5;
+        assert.equal(recovered.state.status,"complete",recovered.state.tasks[0].error);
+        assert.equal(recovered.state.tasks[0].attempts,1);
+        assert.equal(calls.length,5);
+        assert.notEqual(calls[3],calls[4]);
+        const health=rotation.getRouter().getModelHealthSnapshot()["offline-test/"+calls[3]];
+        assert.equal(health.failures,1);
+        assert.ok(health.cooldownUntil!>Date.now());
+        const reviewLog=readFileSync(path.join(recovered.runDir,"work.log"),"utf8");
+        assert.match(reviewLog,/403 额度耗尽/);
+        assert.match(reviewLog,/额度耗尽.*换模型.*立即轮换/);
+        assert.doesNotMatch(reviewLog,/insufficient_user_quota|免费模型/);
+        assert.equal(reviewLog.match(/调用 · write/g)?.length,1);
         calls.length=1;
         refuseQuota=true;
         const rotated=await runner.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});

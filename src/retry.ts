@@ -17,6 +17,7 @@ export function classifyFailure(message?: string, timedOut = false): FailureClas
   if (isToolProtocolFailure(text)) return {code:"tool_protocol",retryable:true};
   if (isQuotaExhausted(text)) return { code: "quota_exhausted", retryable: true };
   if (isAuthFailure(text)) return { code: "auth_failed", retryable: true };
+  if (/\b403\b/.test(text) && !isRateLimitError(text)) return {code:"unknown",retryable:false};
   if (isRateLimitError(text)) return { code: "rate_limit", retryable: true, retryAfterMs };
   if (timedOut || /timed?\s*out|timeout/i.test(text)) return { code: "timeout", retryable: true, retryAfterMs };
   if (/empty response|empty output/i.test(text)) return { code: "empty_response", retryable: true };
@@ -30,7 +31,7 @@ export function isAuthFailure(message?: string): boolean {
 
 export function isQuotaExhausted(message?: string): boolean {
   if (!message) return false;
-  return /(?:insufficient[_a-z]*quota|quota[_ ]exceeded|(?:daily|weekly|monthly)[ _-]+(?:usage[ _-]+)?quota[ _-]+(?:is[ _-]+)?exhausted|^quota[_ ]exhausted|out of budget|billing|usage[_ ]limit|weekly[_ ]limit[_ ]exceeded|insufficient[_ ](?:account[_ ])?balance|balance (?:is )?(?:zero|insufficient)|余额不足|额度(?:已)?(?:不足|用尽|耗尽)|欠费|subscription[_ ]sharing[_ ]usage[_ ]limit)/i.test(message);
+  return /(?:insufficient[_a-z]*quota|quota[_ ]exceeded|(?:daily|weekly|monthly)[ _-]+(?:usage[ _-]+)?quota[ _-]+(?:is[ _-]+)?exhausted|\bquota[_ -]exhausted|out of budget|billing|usage[_ ]limit|weekly[_ ]limit[_ ]exceeded|insufficient[_ ](?:account[_ ])?balance|balance (?:is )?(?:zero|insufficient)|余额不足|额度(?:已)?(?:不足|用尽|耗尽)|欠费|subscription[_ ]sharing[_ ]usage[_ ]limit)/i.test(message);
 }
 
 export function isConcurrencyLimit(message?: string): boolean {

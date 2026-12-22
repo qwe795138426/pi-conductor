@@ -371,6 +371,83 @@ test("cancellation during merge approval prevents the final merge", {timeout:300
   } finally { repo.cleanup(); }
 });
 
+test("Team reviewer retries structured quota, Retry-After and thrown 503 with one artifact and turn budget",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();
+    Object.assign(config.retry,{enabled:true,maxRetries:3,baseDelayMs:2,maxAgentDelayMs:25});
+    config.budgets.maxTurnsPerTask=10;
+    let workers=0;
+    const artifacts:string[]=[],remaining:number[]=[],updates:string[]=[];
+    const result=await runTeam({config,repoRoot:repo.repo,readOnly:true,tasks:[task("A")],
+      onProgress:e=>{if(e.type==="reviewer_retry") updates.push(e.message);},
+      worker:async()=>{workers++;return {status:"done",summary:"ok",turns:2};},
+      reviewer:async r=>{
+        assert.equal(r.previousFailure,remaining.length>0);
+        remaining.push(r.remainingTurns!);artifacts.push(r.workerArtifactPaths[0]);
+        if(remaining.length===1) return {status:"failed",errorCode:"quota_exhausted",summary:"redacted",turns:2};
+        if(remaining.length===2) return {status:"failed",errorCode:"rate_limit",retryAfterMs:17,turns:1};
+        if(remaining.length===3) throw new Error("503 unavailable");
+        return {data:{decision:"pass",summary:"ok",criteria:[{criterion:"A works",passed:true,evidence:"file"}]}};
+      }});
+    assert.equal(result.state.status,"complete",result.state.tasks[0].error);
+    assert.equal(workers,1);assert.equal(new Set(artifacts).size,1);
+    assert.deepEqual(remaining,[8,6,5,4]);assert.equal(result.state.tasks[0].turns,7);
+    assert.equal(updates.length,3);assert.match(updates[0],/立即轮换/);assert.match(updates[1],/17ms/);assert.match(updates[2],/8ms/);
+  } finally {repo.cleanup();}
+});
+
+test("Team reviewer never rotates on real rejection, blocked, disabled, exhausted turns or permanent permission errors",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    for(const mode of ["reject","blocked","disabled","turns","permission","explicit","partial"]) {
+      const config=defaultConfig();config.retry.enabled=mode!=="disabled";config.retry.baseDelayMs=1;
+      config.budgets.maxTurnsPerTask=mode==="turns"?2:8;
+      let reviews=0;
+      const result=await runTeam({config,repoRoot:repo.repo,readOnly:true,tasks:[task("A")],
+        worker:async()=>({status:"done",turns:1}),reviewer:async()=>{
+          reviews++;
+          if(mode==="reject"||mode==="blocked") return {decision:mode,summary:"503 test failed",criteria:[],requiredChanges:[]};
+          if(mode==="permission") return {status:"failed",error:"403 forbidden"};
+          return {status:mode==="partial"?"partial":"failed",errorCode:"quota_exhausted",retryable:mode!=="explicit",turns:1};
+        }});
+      assert.notEqual(result.state.status,"complete");assert.equal(reviews,1,mode);
+    }
+  } finally {repo.cleanup();}
+});
+
+test("repeated quota refusals stop at the configured reviewer limit and do not merge",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();config.team.worktreeRoot=repo.worktreeRoot;
+    Object.assign(config.retry,{enabled:true,maxRetries:2});
+    let reviews=0;
+    const result=await runTeam({config,repoRoot:repo.repo,tasks:[task("A"),task("B",["A"])],
+      worker:async req=>{writeFileSync(path.join(req.cwd,"A.txt"),"recoverable");return {status:"done",turns:1};},
+      reviewer:async()=>{reviews++;return {status:"failed",error:"403 insufficient_user_quota",turns:1};}});
+    assert.equal(reviews,3);assert.equal(result.state.tasks[0].attempts,1);
+    assert.equal(result.state.tasks[0].turns,4);
+    assert.equal(result.state.tasks[1].attempts,0);
+    assert.ok(!repo.exists("A.txt"));
+    assert.equal(readFileSync(path.join(result.state.tasks[0].worktreePath!,"A.txt"),"utf8"),"recoverable");
+  } finally {repo.cleanup();}
+});
+
+test("Team cancellation or timeout interrupts review backoff without launching a new attempt",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    for(const cancel of [true,false]) {
+      const controller=new GoalController();const config=defaultConfig();config.retry.baseDelayMs=10000;
+      let reviews=0;
+      const result=await runTeam({config,controller,repoRoot:repo.repo,readOnly:true,taskTimeoutMs:cancel?1000:100,tasks:[task("A")],
+        onProgress:e=>{if(cancel && e.type==="reviewer_retry")controller.cancel("stop");},
+        worker:async()=>({status:"done"}),reviewer:async()=>{reviews++;return {status:"failed",error:"429 Retry-After: 10"};}});
+      assert.equal(reviews,1);assert.notEqual(result.state.status,"complete");
+      if(cancel) assert.equal(result.state.status,"cancelled");else assert.match(result.state.tasks[0].error!,/timed out/);
+    }
+  } finally {repo.cleanup();}
+});
+
 test("read-only quota rotation charges both attempts against one budget",async()=>{
   const repo=createTempGitRepo();
   try {

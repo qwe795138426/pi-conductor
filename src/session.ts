@@ -600,18 +600,20 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
 
   const projectTrusted = options.projectTrusted === true;
   const retry = config.retry ?? DEFAULT_RETRY;
+  // The shared review loop owns retries; avoid multiplying SDK and role attempts.
+  const reviewLoop = role === "reviewer" || role === "goal-reviewer";
   const settingsManager =
     options.settingsManager ??
     (sdk.SettingsManager?.inMemory
       ? sdk.SettingsManager.inMemory(
           {
             retry: {
-              enabled: retry.enabled,
+              enabled: retry.enabled && !reviewLoop,
               maxRetries: retry.maxRetries,
               baseDelayMs: retry.baseDelayMs,
               maxAgentDelayMs: retry.maxAgentDelayMs,
               provider: {
-                maxRetries: options.rateLimiter && model && (config.rateLimits.models?.[`${model.provider}/${model.id}`] ?? config.rateLimits.providers?.[model.provider] ?? config.rateLimits.default) ? 0 : retry.providerMaxRetries,
+                maxRetries: reviewLoop || options.rateLimiter && model && (config.rateLimits.models?.[`${model.provider}/${model.id}`] ?? config.rateLimits.providers?.[model.provider] ?? config.rateLimits.default) ? 0 : retry.providerMaxRetries,
                 maxRetryDelayMs: retry.providerMaxRetryDelayMs,
                 ...(retry.providerTimeoutMs !== undefined ? { timeoutMs: retry.providerTimeoutMs } : {}),
               },

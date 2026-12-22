@@ -40,6 +40,7 @@ export function formatProgressMessage(
     totalTasks?: number;
     completedWaves?: number;
     totalWaves?: number;
+    retry?:Record<string,unknown>;
   } = {},
 ): string {
   const parts: string[] = [sanitizeProgressToken(type, "progress").replace(/_/g, " ")];
@@ -56,6 +57,14 @@ export function formatProgressMessage(
     const completed = Math.max(0, Math.trunc(details.completedWaves ?? 0));
     const total = Math.max(0, Math.trunc(details.totalWaves));
     parts.push(`${completed}/${total} waves`);
+  }
+  const retry = details.retry;
+  if ((type === "reviewer_retry" || type === "goal_review_retry") && retry) {
+    const label = new Map([ ["quota_exhausted","额度耗尽"],["auth_failed","认证失败"],["rate_limit","请求限流"],
+      ["provider_error","上游故障"],["timeout","超时"],["empty_response","空响应"],["tool_protocol","工具格式不兼容"] ]);
+    parts.push(label.get(String(retry.errorCode)) ?? "评审通道故障");
+    if (typeof retry.attempt === "number" && typeof retry.maxRetries === "number") parts.push(`换模型 ${retry.attempt}/${retry.maxRetries}`);
+    if (typeof retry.delayMs === "number") parts.push(retry.delayMs ? "等待 "+retry.delayMs+"ms" : "立即轮换");
   }
   return sanitizeProgressText(parts.join(" · "));
 }

@@ -1,3 +1,4 @@
+import { reviewMetadata } from "./review-retry.ts";
 import { GoalRunnerError } from "./errors.ts";
 import { buildGoalReviewerPrompt, extractStructuredOutput } from "./prompts.ts";
 import type {
@@ -41,6 +42,7 @@ function finalizeGoalReview(result: GoalReviewResult): GoalReviewResult {
 export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResult): GoalReviewResult {
   if (isGoalReviewResult(result)) {
     return finalizeGoalReview({
+      ...reviewMetadata(result),
       decision: result.decision,
       needsVerification: result.needsVerification === true,
       summary: result.summary || `${result.decision} goal review`,
@@ -58,6 +60,8 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
   if (runnerResult.timedOut) {
     return {
       decision: "failed",
+      ...reviewMetadata(runnerResult),
+      errorCode:"timeout",model:runnerResult.model,
       summary: runnerResult.summary ?? "goal reviewer timed out",
       remainingWork: [],
       replanScope: "targeted",
@@ -68,6 +72,8 @@ export function normalizeGoalReviewResult(result: RunnerResult | GoalReviewResul
   }
   if (runnerResult.status === "failed" || runnerResult.status === "blocked" || runnerResult.status === "partial") {
     return {
+      ...reviewMetadata(runnerResult),
+      retryable: runnerResult.status === "partial" ? false : runnerResult.retryable,
       decision: runnerResult.status === "blocked" ? "blocked" : "failed",
       summary: runnerResult.summary ?? runnerResult.error ?? `goal reviewer ${runnerResult.status}`,
       remainingWork: [],

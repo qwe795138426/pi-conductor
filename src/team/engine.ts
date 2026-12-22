@@ -2,7 +2,8 @@ import path from "node:path";
 import { existsSync } from "node:fs";
 import { reviewTierForTask } from "../goal/graph.ts";
 import { runIndependentReview } from "../goal/reviewer.ts";
-import { isToolProtocolFailure } from "../retry.ts";
+import { reviewAttempts } from "../goal/review-retry.ts";
+import type { ReviewResult } from "../goal/types.ts";
 import { taskCategory } from "../model-router.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 
@@ -183,7 +184,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     steering: [],
   };
 
-  const notifyProgress = (input: { type: string; taskId?: string; waveIndex?: number }): void => {
+  const notifyProgress = (input: { type: string; taskId?: string; waveIndex?: number; details?:Record<string,unknown> }): void => {
     const callback = options.onProgress;
     if (!callback) return;
     const completedTasks = state.tasks.filter((task) => task.status === "completed").length;
@@ -203,6 +204,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       completedWaves,
       totalWaves,
       message: formatProgressMessage(input.type, {
+        retry:input.details,
         taskId: input.taskId,
         waveIndex: input.waveIndex,
         completedTasks,
@@ -226,7 +228,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     details?: Record<string, unknown>;
   }): TeamEvent => {
     const event = store.appendEvent(state, input, now);
-    notifyProgress({ type: input.type, taskId: input.taskId, waveIndex: input.waveIndex });
+    notifyProgress(input);
     return event;
   };
 
@@ -633,24 +635,31 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     if (reviewer) {
       onReview();
       const artifact = store.writeTaskArtifact(task.id,"worker-result.json",result);
-      let review;
-      for (let attempt=0;;attempt++) {
-        review = await runWorkerWithTimeout(signal => runIndependentReview({
-        previousFailure:attempt>0,
-        role:"reviewer", runId, task, cwd, artifactDir:store.runDir, goal:task.title,
-        tier:reviewTierForTask(task,config, taskState.attempts > 1 ? "strong" : undefined), workerModel:result.model,
-        remainingTurns:state.limits.maxTurnsPerTask-taskState.turns,
-        acceptanceCriteria:task.acceptanceCriteria, workerStatus:result.status, workerSummary:taskState.summary,
-        workerArtifactPaths:[artifact], freshContext:true, readOnly:true, allowedChecks:task.checks,
-        signal, steering:initialSteering, timeoutMs:taskTimeoutMs, prompt:"",
-      },reviewer), "review " + task.id);
-        taskState.turns += Math.max(1,review.turns ?? 1);
-        if (review.decision !== "failed" || !config.retry.enabled || isCancelled() ||
-            (!isToolProtocolFailure(review.error) && !isToolProtocolFailure(review.summary)) ||
-            attempt >= Math.min(11,config.retry.maxRetries) || taskState.turns >= state.limits.maxTurnsPerTask) break;
-        recordEvent({type:"reviewer_retry",taskId:task.id,waveIndex,message:"Unsupported tool format; rotating reviewer"});
-        persist();
+      const remaining = () => state.limits.maxTurnsPerTask-taskState.turns;
+      const charge = (turns?:number) => { taskState.turns += Number.isFinite(turns) && turns!>0 ? turns! : 1; };
+      const failed = (error:string):ReviewResult => ({decision:"failed",summary:error,error,criteria:[],requiredChanges:[],turns:1});
+      let review:ReviewResult;
+      try {
+        review = await runWorkerWithTimeout(signal => reviewAttempts<ReviewResult>({
+          config:config.retry, signal, remaining, failed,
+          execute:previousFailure=>runIndependentReview({
+            previousFailure,role:"reviewer",runId,task,cwd,artifactDir:store.runDir,goal:task.title,
+            tier:reviewTierForTask(task,config,taskState.attempts>1 ? "strong" : undefined),workerModel:result.model,
+            remainingTurns:remaining(),acceptanceCriteria:task.acceptanceCriteria,workerStatus:result.status,
+            workerSummary:taskState.summary,workerArtifactPaths:[artifact],freshContext:true,readOnly:true,
+            allowedChecks:task.checks,signal,steering:initialSteering,timeoutMs:taskTimeoutMs,prompt:"",
+          },reviewer),
+          onRetry:(notice,prior)=>{
+            charge(prior.turns);
+            recordEvent({type:"reviewer_retry",taskId:task.id,waveIndex,message:"Rotating independent reviewer",details:{...notice}});
+            persist();
+          },
+        }),"review "+task.id);
+      } catch(error) {
+        if (!(error instanceof TeamTimeoutError || error instanceof TeamAbortedError)) throw error;
+        review=failed(error.message);
       }
+      charge(review.turns);
       store.writeTaskArtifact(task.id,"review.json",review);
       if (review.decision !== "pass" || isCancelled() || taskState.turns > state.limits.maxTurnsPerTask) {
         taskState.status = "blocked";
