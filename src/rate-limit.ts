@@ -73,6 +73,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     });
     try {
       const global = await this.resources?.providerSlot(provider, this.config.maxConcurrentPerProvider ?? 2, signal);
+      if (signal?.aborted) { global?.(); signal.throwIfAborted(); }
       let released = false;
       return () => {
         if (released) return;

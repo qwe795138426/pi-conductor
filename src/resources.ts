@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, ftruncateSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ModelDescriptor, RateLimitsConfig } from "./types.ts";
@@ -11,38 +11,134 @@ type Release = () => void;
 const key = (text: string) => createHash("sha256").update(text).digest("hex").slice(0,24);
 const fileFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-// A fixed number of reusable slot files. The kernel owns the lease, not the
-// diagnostic record. Closing the fd (also on process death) releases ownership.
-function openSlot(file: string): number {
-  const fd = openSync(file,fileFlags,0o600);
-  const stat = fstatSync(fd);
-  if (stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.()) return fd;
-  closeSync(fd);
-  throw new Error("Unsafe scheduler slot");
+function prepare(dir:string,queue?:string) {
+  const parent=path.dirname(dir);
+  const root=path.dirname(parent);
+  mkdirSync(root,{recursive:true,mode:0o700});
+  if(realpathSync(root)!==root) throw new Error("Unsafe scheduler path");
+  const folders=[root,parent,dir];
+  if(queue) folders.push(queue);
+  for(const folder of folders) {
+    if(folder!==root) mkdirSync(folder,{recursive:true,mode:0o700});
+    const stat=lstatSync(folder);
+    const mask=folder===dir || folder===queue ? 0o077 : 0o022;
+    if(!stat.isDirectory() || stat.uid!==process.getuid?.() || (stat.mode & mask)) {
+      throw new Error("Unsafe scheduler directory");
+    }
+  }
 }
 
-function lock(fd:number): boolean {
-  const result = spawnSync("flock",["-n","-E","75","3"],{stdio:["ignore","ignore","ignore",fd]});
-  if (result.status === 75) return false;
-  if (result.status !== 0) throw result.error ?? new Error("Cannot lock scheduler slot");
-  return true;
+function openSlot(file:string, flags=fileFlags):number {
+  const fd=openSync(file,flags,0o600);
+  try {
+    const stat=fstatSync(fd);
+    if (!stat.nlink && !(flags & constants.O_CREAT)) {
+      throw Object.assign(new Error("Ticket already removed"),{code:"ENOENT"});
+    }
+    if (!stat.isFile() || stat.nlink!==1 || stat.uid!==process.getuid?.() || (stat.mode & 0o077)) {
+      throw new Error("Unsafe scheduler slot");
+    }
+    return fd;
+  } catch(error) { closeSync(fd); throw error; }
+}
+
+// flock inherits our open file description. Only the explicit conflict code
+// means "busy"; missing binaries, signals and filesystem errors must surface.
+function lock(fd:number, wait=false):Promise<boolean> {
+  return new Promise((resolve,reject)=>{
+    const child=spawn("flock",[...(wait ? ["-w","0.1"] : ["-n"]),"-E","75","3"],
+      {stdio:["ignore","ignore","ignore",fd]});
+    child.once("error",reject);
+    child.once("exit",code=>{
+      if(code===0 || code===75) resolve(code===0);
+      else reject(new Error(`Cannot lock scheduler slot (flock: ${code})`));
+    });
+  });
 }
 
 async function lease(dir:string, name:string, cap:number, signal?:AbortSignal) {
-  mkdirSync(dir,{recursive:true,mode:0o700});
   for (;;) {
-    signal?.throwIfAborted();
     for (let i=0;i<cap;i++) {
+      signal?.throwIfAborted();
       const fd=openSlot(path.join(dir,`${name}-${i}`));
       let held=false;
       try {
-        held=lock(fd);
-        if (held) return fd;
+        if(await lock(fd)) {
+          signal?.throwIfAborted();
+          ftruncateSync(fd,0);
+          held=true;
+          return fd;
+        }
       } finally { if (!held) closeSync(fd); }
     }
-    // Only contended cross-process capacity waits here, never agent messages.
-    await delay(150,undefined,{signal});
+    // Only the elected run waits for worker/reviewer capacity, never under
+    // the queue mutex. Provider streams use the same fixed kernel slots.
+    try { await delay(50,undefined,{signal}); }
+    catch(error) { signal?.throwIfAborted(); throw error; }
   }
+}
+
+function remove(file:string) {
+  try { unlinkSync(file); }
+  catch(error) { if((error as NodeJS.ErrnoException).code!=="ENOENT") throw error; }
+}
+
+// The only ordering state is in names in this private role directory. A grant
+// atomically turns the winning ticket into a tail marker for its run. New
+// arrivals cannot pass an existing head, even while it waits for capacity.
+function queueState(dir:string) {
+  const turns=new Map<string,bigint>();
+  const tickets=new Map<string,{order:bigint;file:string}>();
+  const backlog=new Set<string>();
+  let next=1n;
+  for(const name of readdirSync(dir)) {
+    const match=/^([1-9][0-9]{0,39})\.([a-f0-9]{24})\.(turn|[a-f0-9-]{36})$/.exec(name);
+    if(!match) continue;
+    const [,number,run,id]=match;
+    const order=BigInt(number);
+    if(order>=next) next=order+1n;
+    if(id==="turn") turns.set(run,order);
+    else {
+      const prior=tickets.get(run);
+      if(prior) backlog.add(run);
+      if(!prior || order<prior.order) tickets.set(run,{order,file:path.join(dir,name)});
+    }
+  }
+  let head:string|undefined;
+  let first=next;
+  for(const [run,order] of turns) if(!tickets.has(run)) remove(path.join(dir,`${order}.${run}.turn`));
+  for(const [run,ticket] of tickets) {
+    const position=turns.get(run) ?? ticket.order;
+    if(position<first) { first=position; head=ticket.file; }
+  }
+  return {next,head,turns,backlog};
+}
+
+async function coordinate<T>(dir:string,signal:AbortSignal|undefined,action:()=>Promise<T>) {
+  const fd=openSlot(path.join(dir,"mutex"));
+  try {
+    signal?.throwIfAborted();
+    while(!await lock(fd,true)) signal?.throwIfAborted();
+    signal?.throwIfAborted();
+    return await action();
+  } finally { closeSync(fd); }
+}
+
+// Wait on the actual ticket lock, not PID/mtime. A dead or cancelled head
+// cannot block the next run. UUIDs prevent late cleanup deleting a new ticket.
+async function waitForHead(file:string,signal?:AbortSignal) {
+  let fd:number;
+  try { fd=openSlot(file,fileFlags & ~constants.O_CREAT); }
+  catch(error) { if((error as NodeJS.ErrnoException).code==="ENOENT") return; throw error; }
+  try {
+    // While the same ticket lives, avoid taking the queue mutex on every
+    // timeout. Bounded waits also let orphaned flock helpers exit on SIGKILL.
+    while(!await lock(fd,true)) {
+      signal?.throwIfAborted();
+      if(!lstatSync(file,{throwIfNoEntry:false})) return;
+    }
+    remove(file);
+  } finally { closeSync(fd); }
 }
 
 interface Waiter { run:string; grant:()=>void }
@@ -93,9 +189,10 @@ const current=new AsyncLocalStorage<Assignment>();
 export class ResourceScheduler {
   private readonly dir?:string;
   private readonly pools={worker:new FairPool(5),reviewer:new FairPool(2)};
+  private readonly registration={worker:new FairPool(1),reviewer:new FairPool(1)};
   private readonly assignments=new Set<Assignment>();
   constructor(agentDir:string,config:RateLimitsConfig={}) {
-    if(process.platform==="linux") this.dir=path.join(agentDir,"pi-conductor","slots");
+    if(process.platform==="linux") this.dir=path.resolve(agentDir,"pi-conductor","slots");
     this.configure(config);
   }
   configure(config:RateLimitsConfig) {
@@ -105,12 +202,57 @@ export class ResourceScheduler {
   snapshot() {
     return Object.fromEntries(Object.entries(this.pools).map(([k,p])=>[k,{active:p.active,queued:p.queue.length,limit:p.limit}]));
   }
+  private async fairLease(job:Assignment,role:Pool,run:string,signal?:AbortSignal) {
+    const slots=this.dir;
+    if(!slots) return;
+    const dir=path.join(slots,role+"-queue");
+    const hash=key(run);
+    let ticket:string|undefined;
+    let owner:number|undefined;
+    try {
+      // Serialize local entry only through publication: async flock helpers
+      // can otherwise finish in reverse order for siblings of the same run.
+      const registered=await this.registration[role].enter(run,signal);
+      let head:string|undefined;
+      try {
+        prepare(slots,dir);
+        head=await coordinate(dir,signal,async()=>{
+          const state=queueState(dir);
+          const file=path.join(dir,`${state.next}.${hash}.${randomUUID()}`);
+          owner=openSlot(file,fileFlags | constants.O_EXCL);
+          ticket=file;
+          if(!await lock(owner)) throw new Error("Scheduler ticket already locked");
+          return state.head ?? file;
+        });
+      } finally { registered(); }
+      while(head!==ticket) {
+        signal?.throwIfAborted();
+        if(!head) throw new Error("Scheduler ticket disappeared");
+        await waitForHead(head,signal);
+        head=await coordinate(dir,signal,async()=>queueState(dir).head);
+      }
+      // run() owns the slot from here, even if commit or ticket cleanup fails.
+      job.fd=await lease(slots,role,this.pools[role].limit,signal);
+      await coordinate(dir,signal,async()=>{
+        const {head,next,turns,backlog}=queueState(dir);
+        if(!ticket || head!==ticket) throw new Error("Scheduler ticket lost its turn");
+        const old=turns.get(hash);
+        if(old!==undefined) remove(path.join(dir,`${old}.${hash}.turn`));
+        if(backlog.has(hash)) renameSync(ticket,path.join(dir,`${next}.${hash}.turn`));
+        else unlinkSync(ticket);
+        ticket=undefined;
+      });
+    } finally {
+      try { if(ticket) remove(ticket); }
+      finally { if(owner!==undefined) closeSync(owner); }
+    }
+  }
   async run<T>(role:Pool,run:string,signal:AbortSignal|undefined,work:()=>Promise<T>):Promise<T> {
     const pool=this.pools[role];
     const release=await pool.enter(run,signal);
     const job:Assignment={owner:this};
     try {
-      if (this.dir) job.fd=await lease(this.dir,role,pool.limit,signal);
+      await this.fairLease(job,role,run,signal);
       signal?.throwIfAborted();
       this.assignments.add(job);
       return await current.run(job,work);
@@ -126,8 +268,12 @@ export class ResourceScheduler {
   }
   async providerSlot(provider:string,limit:number,signal?:AbortSignal):Promise<Release> {
     if(!this.dir) return ()=>{};
+    prepare(this.dir);
     const fd=await lease(this.dir,"stream-"+key(provider),limit,signal);
-    return ()=>closeSync(fd);
+    let closed=false;
+    const release=()=>{ if(!closed) { closed=true; closeSync(fd); } };
+    if(signal?.aborted) { release(); signal.throwIfAborted(); }
+    return release;
   }
   private loads():Map<string,number> {
     const counts=new Map<string,number>();
@@ -143,7 +289,10 @@ export class ResourceScheduler {
         const n=readSync(fd,bytes,0,bytes.length,0);
         const match=/^(\d+):([a-f0-9]{24})$/.exec(bytes.toString("ascii",0,n));
         if (!match) continue;
-        try { process.kill(Number(match[1]),0); add(match[2]); } catch { /* stale diagnostic after a crash */ }
+        // A PID may have been reused. An unlocked slot never counts as load.
+        const probe=spawnSync("flock",["-n","-E","75","3"],{stdio:["ignore","ignore","ignore",fd]});
+        if(probe.status===75) add(match[2]);
+        else if(probe.status!==0) throw probe.error ?? new Error("Cannot inspect scheduler slot");
       } finally {closeSync(fd);}
     }
     return counts;

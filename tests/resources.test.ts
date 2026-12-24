@@ -1,6 +1,9 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
+import {createHash} from "node:crypto";
+import {chmodSync,closeSync,linkSync,lstatSync,openSync,readdirSync,symlinkSync,unlinkSync,utimesSync,writeFileSync} from "node:fs";
+import path from "node:path";
+import {spawn,spawnSync} from "node:child_process";
 import {once} from "node:events";
 import {setTimeout as delay} from "node:timers/promises";
 import {ResourceScheduler} from "../src/resources.ts";
@@ -64,18 +67,237 @@ test("Linux Paseo processes share worker, model load and stream slots; SIGKILL r
       console.log("ready");
       await new Promise(resolve=>setTimeout(resolve,4500));
     });`,temp.dir],{stdio:["ignore","pipe","inherit"]});
+  const signal=AbortSignal.timeout(5500);
+  const exited=once(child,"exit");
+  const pending:Promise<unknown>[]=[];
   try {
-    await once(child.stdout,"data");
+    await once(child.stdout,"data",{signal});
     const pool=new ResourceScheduler(temp.dir,{maxWorkers:1});
-    const chosen=await pool.run("reviewer","second",undefined,()=>router().route({suggestedTier:"fast"}));
+    const chosen=await pool.run("reviewer","second",signal,()=>router().route({suggestedTier:"fast"}));
     assert.equal(chosen.model.provider,"b");
     const order:string[]=[];
-    const w=pool.run("worker","second",undefined,async()=>{order.push("worker");});
-    const p=pool.providerSlot("a",1).then(release=>{order.push("provider");release();});
-    await delay(100);
+    pending.push(pool.run("worker","second",signal,async()=>{order.push("worker");}),
+      pool.providerSlot("a",1,signal).then(release=>{order.push("provider");release();}));
+    await until(()=>tickets(temp.dir,"worker").length===1,signal);
+    const stream=readdirSync(slots(temp.dir)).find(name=>name.startsWith("stream-"))!;
+    const file=path.join(slots(temp.dir),stream);
+    assert.equal(spawnSync("flock",["-n","-E","75",file,"true"]).status,75);
     assert.deepEqual(order,[]);
-    const exited=once(child,"exit");child.kill("SIGKILL");await exited;
-    await Promise.all([w,p]);
+    child.kill("SIGKILL");
+    assert.deepEqual(await exited,[null,"SIGKILL"]);
+    await Promise.all(pending);
     assert.deepEqual(order.sort(),["provider","worker"]);
-  } finally {child.kill();temp.cleanup();}
+    assert.equal(spawnSync("flock",["-n",file,"true"]).status,0);
+  } finally {
+    if(child.exitCode===null && !child.signalCode) child.kill("SIGKILL");
+    await Promise.allSettled([exited,...pending]);
+    temp.cleanup();
+  }
+});
+
+const linux={skip:process.platform!=="linux",timeout:20_000};
+const roles=["worker","reviewer"] as const;
+const slots=(root:string)=>path.join(root,"pi-conductor","slots");
+const queue=(root:string,role:string)=>path.join(slots(root),role+"-queue");
+function tickets(root:string,role:string) {
+  return readdirSync(queue(root,role)).filter(name=>name!=="mutex" && !name.endsWith(".turn"));
+}
+async function until(predicate:()=>boolean,signal:AbortSignal) {
+  while(!predicate()) await delay(10,undefined,{signal});
+}
+
+// Each child submits a full backlog to both pools, but cannot finish even
+// one job until the test sends its exact token back over IPC.
+function contender(root:string,id:string,count:number,run=id) {
+  const child=spawn(process.execPath,["--input-type=module","-e",`
+    import {ResourceScheduler} from ${JSON.stringify(new URL("../src/resources.ts",import.meta.url).href)};
+    const [dir,id,count]=process.argv.slice(1);
+    const pool=new ResourceScheduler(dir,{maxWorkers:2,maxReviewers:1});
+    const gates=new Map();
+    process.on("message",token=>gates.get(token)());
+    process.on("disconnect",()=>process.exit(1));
+    await Promise.all(["worker","reviewer"].flatMap(role=>Array.from({length:+count},(_,i)=>
+      pool.run(role,id,undefined,async()=>{
+        const token=role+":"+i;
+        await new Promise(resolve=>{gates.set(token,resolve);process.send(token);});
+        gates.delete(token);
+      })
+    )));
+    process.removeAllListeners("disconnect");
+    process.disconnect();`,root,run,String(count)],{stdio:["ignore","ignore","inherit","ipc"]});
+  const exited=once(child,"exit");
+  const grants:string[]=[];
+  child.on("message",token=>grants.push(String(token)));
+  return {child,exited,grants,id};
+}
+
+async function stop(children:ReturnType<typeof contender>[]) {
+  for(const {child} of children) if(child.exitCode===null && !child.signalCode) child.kill("SIGKILL");
+  await Promise.all(children.map(c=>c.exited));
+}
+
+async function verifyReusable(root:string,signal:AbortSignal) {
+  const pool=new ResourceScheduler(root,{maxWorkers:2,maxReviewers:1});
+  await pool.run("worker","reuse",signal,()=>pool.run("worker","reuse",signal,()=>
+    pool.run("reviewer","reuse",signal,async()=>{
+      assert.equal(pool.snapshot().worker.active,2);
+      assert.equal(pool.snapshot().reviewer.active,1);
+    })));
+  for(const role of roles) assert.deepEqual(readdirSync(queue(root,role)),["mutex"]);
+  for(const name of readdirSync(slots(root),{recursive:true,encoding:"utf8"})) {
+    const file=path.join(slots(root),name);
+    const stat=lstatSync(file);
+    assert.equal(stat.mode&0o777,stat.isDirectory()?0o700:0o600);
+    if(stat.isDirectory()) continue;
+    assert.equal(stat.size,0);
+    assert.equal(spawnSync("flock",["-n",file,"true"]).status,0,`still locked: ${name}`);
+  }
+}
+
+test("Linux backlogs rotate by run, not by process poll order, and refill both pools",linux,async t=>{
+  const temp=makeTempDir();
+  const signal=AbortSignal.timeout(15_000);
+  const children=[contender(temp.dir,"A",8)];
+  try {
+    await until(()=>children[0].grants.length===3,signal);
+    // Two processes register run B before C. A global task FIFO or a
+    // process-level rotation would both admit B twice before C.
+    children.push(contender(temp.dir,"B",2),contender(temp.dir,"D",1,"B"));
+    await until(()=>tickets(temp.dir,"worker").length===3 && tickets(temp.dir,"reviewer").length===2,signal);
+    children.push(contender(temp.dir,"C",3));
+    await until(()=>tickets(temp.dir,"worker").length===5 && tickets(temp.dir,"reviewer").length===3,signal);
+    const history={worker:"",reviewer:""};
+    for(const role of roles) {
+      const cap=role==="worker" ? 2 : 1;
+      const active:Array<()=>void>=[];
+      const counts=new Map<string,number>();
+      for(let sent=0;sent<14;sent++) {
+        const want=Math.min(cap,14-sent);
+        const collect=()=>{
+          for(const c of children) {
+            for(const token of c.grants.filter(x=>x.startsWith(role+":"))) {
+              c.grants.splice(c.grants.indexOf(token),1);
+              const index=counts.get(c.id) ?? 0;
+              assert.equal(token,`${role}:${index}`,"same-run FIFO, no duplicate grants");
+              counts.set(c.id,index+1);
+              history[role]+=c.id==="D" ? "B" : c.id;
+              active.push(()=>c.child.send(token));
+            }
+          }
+          assert.ok(active.length<=want,`${role} exceeded capacity`);
+          return active.length===want;
+        };
+        await until(collect,signal);
+        active.shift()!();
+      }
+      assert.equal(history[role].slice(0,cap),"A".repeat(cap));
+      assert.equal(history[role].slice(cap,cap+2),"BC");
+      assert.deepEqual([...counts].sort(),[["A",8],["B",2],["C",3],["D",1]]);
+    }
+    t.diagnostic(`worker cap=2 ${history.worker}; reviewer cap=1 ${history.reviewer}`);
+    await until(()=>children.every(c=>c.child.exitCode!==null),signal);
+    for(const c of children) assert.deepEqual(await c.exited,[0,null]);
+    await verifyReusable(temp.dir,signal);
+  } finally { await stop(children);temp.cleanup(); }
+});
+
+test("Linux dead heads, old live tickets, cancellation and killed holders recover",linux,async()=>{
+  const temp=makeTempDir();
+  const signal=AbortSignal.timeout(12_000);
+  const children=[contender(temp.dir,"holder",2)];
+  const cancel=new AbortController();
+  const pending:Promise<void>[]=[];
+  try {
+    await until(()=>children[0].grants.length===3,signal);
+    children.push(contender(temp.dir,"dead",2));
+    await until(()=>tickets(temp.dir,"worker").length===2 && tickets(temp.dir,"reviewer").length===1,signal);
+    const pool=new ResourceScheduler(temp.dir,{maxWorkers:2,maxReviewers:1});
+    for(const role of roles) pending.push(assert.rejects(pool.run(role,"cancel",AbortSignal.any([signal,cancel.signal]),async()=>{
+      assert.fail("cancelled waiter ran");
+    }),/cancelled/));
+    await until(()=>tickets(temp.dir,"worker").length===3 && tickets(temp.dir,"reviewer").length===2,signal);
+    children[1].child.kill("SIGKILL");
+    assert.deepEqual(await children[1].exited,[null,"SIGKILL"]);
+    await until(()=>roles.every(role=>tickets(temp.dir,role).length===1),signal);
+    for(const role of roles) utimesSync(path.join(queue(temp.dir,role),tickets(temp.dir,role)[0]),1,1);
+    children.push(contender(temp.dir,"survivor",2));
+    await until(()=>tickets(temp.dir,"worker").length===3 && tickets(temp.dir,"reviewer").length===2,signal);
+    cancel.abort(new Error("cancelled"));
+    await Promise.all(pending);
+    assert.deepEqual(children[2].grants,[]);
+    children[0].child.kill("SIGKILL");
+    assert.deepEqual(await children[0].exited,[null,"SIGKILL"]);
+    await until(()=>children[2].grants.length===3,signal);
+    children[2].child.kill("SIGKILL");
+    assert.deepEqual(await children[2].exited,[null,"SIGKILL"]);
+    await verifyReusable(temp.dir,signal);
+  } finally {
+    cancel.abort(new Error("cancelled"));
+    await Promise.allSettled(pending);
+    await stop(children);
+    temp.cleanup();
+  }
+});
+
+test("Linux stale diagnostics do not reserve load; unsafe files fail closed",linux,async()=>{
+  const temp=makeTempDir();
+  const signal=AbortSignal.timeout(8000);
+  try {
+    const pool=new ResourceScheduler(temp.dir,{maxWorkers:2,maxReviewers:1});
+    await pool.run("worker","init",signal,async()=>{});
+    const file=path.join(slots(temp.dir),"worker-0");
+    writeFileSync(file,`${process.pid}:${createHash("sha256").update("a").digest("hex").slice(0,24)}`);
+    const chosen=await pool.run("reviewer","choose",signal,()=>router().route({suggestedTier:"fast"}));
+    assert.equal(chosen.model.provider,"a");
+    const attempt=()=>pool.run("worker","unsafe",signal,async()=>assert.fail("unsafe slot admitted"));
+    chmodSync(file,0o644);
+    await assert.rejects(attempt(),/Unsafe scheduler slot/);
+    chmodSync(file,0o600);
+    const alias=path.join(temp.dir,"alias");
+    linkSync(file,alias);
+    await assert.rejects(attempt(),/Unsafe scheduler slot/);
+    unlinkSync(file);
+    symlinkSync(alias,file);
+    await assert.rejects(attempt(),/ELOOP/);
+    unlinkSync(file);
+    chmodSync(queue(temp.dir,"worker"),0o755);
+    await assert.rejects(attempt(),/Unsafe scheduler directory/);
+    chmodSync(queue(temp.dir,"worker"),0o700);
+    await verifyReusable(temp.dir,signal);
+  } finally {temp.cleanup();}
+});
+
+test("Linux abort after slot acquisition does not wait for the commit mutex or run work",linux,async()=>{
+  const temp=makeTempDir();
+  const signal=AbortSignal.timeout(8000);
+  const cancel=new AbortController();
+  const pending:Promise<unknown>[]=[];
+  let mutex:number|undefined;
+  try {
+    const holder=new ResourceScheduler(temp.dir,{maxWorkers:1});
+    const pool=new ResourceScheduler(temp.dir,{maxWorkers:1});
+    await holder.run("worker","holder",signal,async()=>{
+      pending.push(assert.rejects(pool.run("worker","waiting",AbortSignal.any([signal,cancel.signal]),async()=>{
+        assert.fail("work started after cancellation");
+      }),/boundary/));
+      await until(()=>tickets(temp.dir,"worker").length===1,signal);
+      mutex=openSync(path.join(queue(temp.dir,"worker"),"mutex"),"r+");
+      const fd=mutex;
+      await until(()=>spawnSync("flock",["-n","3"],{stdio:["ignore","ignore","ignore",fd]}).status===0,signal);
+    });
+    const slot=path.join(slots(temp.dir),"worker-0");
+    await until(()=>spawnSync("flock",["-n","-E","75",slot,"true"]).status===75,signal);
+    cancel.abort(new Error("boundary"));
+    await Promise.all(pending);
+    assert.equal(pool.snapshot().worker.active,0);
+    assert.deepEqual(tickets(temp.dir,"worker"),[]);
+    assert.equal(spawnSync("flock",["-n",slot,"true"]).status,0);
+    closeSync(mutex!);mutex=undefined;
+    await verifyReusable(temp.dir,signal);
+  } finally {
+    if(mutex!==undefined) closeSync(mutex);
+    cancel.abort(new Error("boundary"));
+    await Promise.allSettled(pending);
+    temp.cleanup();
+  }
 });

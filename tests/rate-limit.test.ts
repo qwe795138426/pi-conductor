@@ -178,3 +178,24 @@ test("providerInclude restricts models only for the configured provider", async 
   assert.ok(selected.every((model) => `${model.provider}/${model.id}` === "sub2api/gpt-6.3-astra" || `${model.provider}/${model.id}` === "other/any-model"));
   assert.ok(selected.some((model) => `${model.provider}/${model.id}` === "sub2api/gpt-6.3-astra"));
 });
+
+test("cancellation at provider grant releases local and shared capacity once",async()=>{
+  const {ResourceScheduler}=await import("../src/resources.ts");
+  const temp=makeTempDir();
+  try {
+    const shared=new ResourceScheduler(temp.dir);
+    const cancel=new AbortController();
+    let releases=0;
+    shared.providerSlot=async()=>{
+      cancel.abort(new Error("cancel at grant"));
+      return ()=>{releases++;};
+    };
+    const limiter=new AdaptiveRateLimiter({maxConcurrentPerProvider:1},Date.now,shared);
+    await assert.rejects(limiter.enterProvider("one",cancel.signal),/cancel at grant/);
+    assert.equal(releases,1);
+    assert.equal(limiter.concurrencySnapshot().one.active,0);
+    const release=await limiter.enterProvider("one");
+    release();release();
+    assert.equal(releases,2);
+  } finally {temp.cleanup();}
+});
