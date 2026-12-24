@@ -232,7 +232,7 @@ export const DEFAULT_CONFIG: ConductorConfig = {
   team: { ...DEFAULT_TEAM },
   routing: { ...DEFAULT_ROUTING },
   retry: { ...DEFAULT_RETRY },
-  rateLimits: { providers: {}, models: {} },
+  rateLimits: { ...DEFAULT_RATE_LIMITS, providers: {}, models: {} },
   artifacts: { ...DEFAULT_ARTIFACTS },
   orchestrator: cloneValue(DEFAULT_ORCHESTRATOR),
 };
