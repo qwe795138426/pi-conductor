@@ -38,7 +38,7 @@ test("five workers share FIFO provider slots and a gateway rejection shrinks the
     active--;leave();leave();
   }));
   assert.deepEqual(order,[0,1,2,3,4]);
-  assert.equal(peak,2);
+  assert.equal(peak,3);
   const ac=new AbortController();
   limiter.onConcurrencyLimit("p",1500);
   const queued=limiter.enterProvider("p",ac.signal);

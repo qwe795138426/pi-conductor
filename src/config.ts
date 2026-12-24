@@ -200,6 +200,7 @@ export const DEFAULT_RETRY: RetryConfig = {
 };
 
 export const DEFAULT_RATE_LIMITS: RateLimitsConfig = {
+  maxConcurrentPerProvider: 3,
   providers: {},
   models: {},
 };

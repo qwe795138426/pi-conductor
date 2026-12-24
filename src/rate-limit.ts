@@ -26,7 +26,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   private gate(provider: string): ProviderGate {
     let gate = this.gates.get(provider);
     if (!gate) {
-      gate = {active:0, limit:this.config.maxConcurrentPerProvider ?? 2, until:0, successes:0, queue:[]};
+      gate = {active:0, limit:this.config.maxConcurrentPerProvider ?? 3, until:0, successes:0, queue:[]};
       this.gates.set(provider,gate);
     }
     return gate;
@@ -72,7 +72,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
       this.drain(gate);
     });
     try {
-      const global = await this.resources?.providerSlot(provider, this.config.maxConcurrentPerProvider ?? 2, signal);
+      const global = await this.resources?.providerSlot(provider, this.config.maxConcurrentPerProvider ?? 3, signal);
       if (signal?.aborted) { global?.(); signal.throwIfAborted(); }
       let released = false;
       return () => {
@@ -95,7 +95,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     const gate = this.gate(provider);
     if (this.now() >= gate.until && ++gate.successes >= 10) {
       gate.successes = 0;
-      gate.limit = Math.min(this.config.maxConcurrentPerProvider ?? 2, gate.limit + 1);
+      gate.limit = Math.min(this.config.maxConcurrentPerProvider ?? 3, gate.limit + 1);
       this.drain(gate);
     }
   }
@@ -114,8 +114,8 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   }
 
   setConfig(config: RateLimitsConfig): void {
-    const previous = this.config.maxConcurrentPerProvider ?? 2;
-    const next = config.maxConcurrentPerProvider ?? 2;
+    const previous = this.config.maxConcurrentPerProvider ?? 3;
+    const next = config.maxConcurrentPerProvider ?? 3;
     this.config = config;
     if (previous !== next) for (const gate of this.gates.values()) {
       gate.limit = gate.limit === previous ? next : Math.min(gate.limit, next);
