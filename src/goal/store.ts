@@ -140,11 +140,13 @@ export function createGoalState(options: {
   });
   const deadlineAt = new Date(startedAt.getTime() + limits.maxDurationMs).toISOString();
   const acceptanceCriteria = (options.acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean);
-  const workspace = workspaceIdentity(options.cwd);
+  let workspace: WorkspaceIdentity | undefined;
+  try { workspace = workspaceIdentity(options.cwd); }
+  catch { /* An unidentified checkout can run, but never resume. */ }
   return {
     schemaVersion: GOAL_STATE_SCHEMA_VERSION,
     workspace,
-    initialWorkspaceBase: workspace.base ?? null,
+    initialWorkspaceBase: workspace?.base ?? null,
     runId,
     goal: options.goal,
     acceptanceCriteria,
@@ -466,14 +468,14 @@ export class GoalStore {
     return existsSync(this.paths.statePath);
   }
 
-  saveState(state: GoalState): void {
+  saveState(state: GoalState, checkpoint: "progress" | "recovery" = "recovery"): void {
     validateGoalState(state);
     state.schemaVersion = GOAL_STATE_SCHEMA_VERSION;
     const saved = state as RecoverableGoalState;
-    if (saved.workspace) {
-      saved.taskGraphDigest = goalGraphDigest(state);
-      saved.workspaceSnapshot = workspaceSnapshot(state.cwd, state.runDir);
-    }
+    saved.taskGraphDigest = goalGraphDigest(state);
+    // Progress writes invalidate prior proof; never attach an older digest to a new state.
+    saved.workspaceSnapshot = checkpoint === "recovery" && saved.workspace
+      ? workspaceSnapshot(state.cwd, state.runDir, saved.workspace) : undefined;
     this.init();
     atomicWrite(this.paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
   }
@@ -545,8 +547,8 @@ export class GoalStore {
     atomicWrite(this.paths.reportPath, renderReport(state, this.paths));
   }
 
-  saveAll(state: GoalState): void {
-    this.saveState(state);
+  saveAll(state: GoalState, checkpoint: "progress" | "recovery" = "recovery"): void {
+    this.saveState(state, checkpoint);
     this.writeDerived(state);
   }
 }

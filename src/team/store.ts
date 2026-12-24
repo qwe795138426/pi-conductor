@@ -241,7 +241,7 @@ export class TeamStore {
   verifyCheckpoint(state: TeamState, worktreeRoot?: string): void {
     validateTeamState(state, { repoRoot: this.repoRoot, runDir: this.runDir, runId: this.runId });
     const saved = state as RecoverableTeamState & { initialBaseRef?: string };
-    try { verifyWorkspaceIdentity(saved.workspace!, this.repoRoot); }
+    try { verifyWorkspaceIdentity(saved.workspace!, this.repoRoot, "team"); }
     catch (error) { throw new TeamStoreError(`checkpoint workspace mismatch: ${(error as Error).message}`); }
     if (!saved.workspace?.gitDir || !saved.workspace.base || !saved.workspace.branch) throw new TeamStoreError("recovery requires an identified Git branch and baseline");
     if (!saved.initialBaseRef || state.baseRef !== saved.initialBaseRef || !/^[0-9a-f]{40,64}$/.test(saved.initialBaseRef)) throw new TeamStoreError("checkpoint fixed baseline mismatch");

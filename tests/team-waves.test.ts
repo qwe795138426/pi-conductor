@@ -1023,3 +1023,16 @@ test("Team refuses changed autoCommit, missing policy proof and a replaced check
   cpSync(old, repo.repo, { recursive: true });
   await assert.rejects(continueTeam(options), /workspace identity/);
 });
+
+test("Team still rejects a Git subdirectory as repoRoot before dispatch", async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const repoRoot = path.join(repo.repo, "nested");
+  mkdirSync(repoRoot);
+  let dispatched = false;
+  const result = await runTeam({config:configWith(() => {}), repoRoot, tasks:[task("A")], worktrees:false,
+    worker:async () => { dispatched = true; return {status:"done"}; }});
+  assert.equal(dispatched, false);
+  assert.equal(result.state.status, "failed");
+  assert.match(result.state.error ?? "", /repository root/);
+});

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { existsSync, mkdirSync, readdirSync, readFileSync, cpSync, symlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, cpSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -48,7 +48,7 @@ import type {
 } from "../src/goal/index.ts";
 import type { ConductorConfig, RunProgressUpdate } from "../src/types.ts";
 import { createFakeSdk, makeTempDir } from "./helpers/fakes.ts";
-import { createTempGitRepo } from "./helpers/team-git.ts";
+import { createTempGitRepo, git } from "./helpers/team-git.ts";
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
   const config = defaultConfig();
@@ -2165,5 +2165,246 @@ for (const [label, answer] of [
       assert.equal(successes.filter(id => id.includes(":worker:")).length, done ? 2 : 0);
       if (!done) assert.doesNotMatch(readFileSync(result.eventsPath, "utf8"), /"type":"task_worker_done"/);
     } finally { temp.cleanup(); }
+  });
+}
+
+test("Goal runs and resumes in a Git subdirectory but rejects a replaced checkout", async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const cwd = path.join(repo.repo, "sub");
+  mkdirSync(cwd);
+  const { runners } = fakeRunners();
+  const options = { config:defaultConfig(), cwd, goal:"nested", runId:"nested", runners };
+  const controller = new GoalController();
+  controller.pause();
+  const paused = await runGoal({...options, controller});
+  assert.equal(paused.state.status, "paused");
+  const recovery = {...options, runDir:paused.runDir};
+  repo.write("README.md", "outside cwd");
+  await assert.rejects(resumeGoal(recovery), /workspace changed/);
+  repo.write("README.md", "# temp repo\n");
+  const gitDir = path.join(repo.repo, ".git"), old = path.join(repo.dir, "old-git");
+  renameSync(gitDir, old);
+  cpSync(old, gitDir, {recursive:true});
+  await assert.rejects(continueGoal(recovery), /workspace identity/);
+  renameSync(gitDir, path.join(repo.dir, "replacement"));
+  renameSync(old, gitDir);
+  const result = await resumeGoal(recovery);
+  assert.equal(result.state.status, "complete", result.state.error);
+});
+
+test("Goal progress invalidates old proof; an unsafe checkpoint preserves evidence but cannot resume", async t => {
+  const temp = makeTempDir();
+  t.after(temp.cleanup);
+  const { runners } = fakeRunners();
+  const options = { config:defaultConfig(), cwd:temp.dir, goal:"bounded", runId:"bounded", runners };
+  const controller = new GoalController();
+  const result = await runGoal({...options, controller, onProgress:event => {
+    if (event.type === "task_review_passed") controller.pause();
+  }});
+  assert.equal(result.state.status, "paused");
+  const store = new GoalStore(options);
+  const state = store.loadState() as import("../src/goal/store.ts").RecoverableGoalState;
+  assert.ok(state.workspaceSnapshot);
+  store.saveState(state, "progress");
+  assert.equal(JSON.parse(readFileSync(result.statePath, "utf8")).workspaceSnapshot, undefined);
+  await assert.rejects(resumeGoal({...options, runDir:result.runDir}), /snapshot unavailable/);
+  const secret = path.join(temp.dir, ".ssh");
+  mkdirSync(secret);
+  writeFileSync(path.join(secret, "key"), "untouched");
+  store.saveState(state);
+  assert.equal(state.workspaceSnapshot, undefined);
+  assert.ok(existsSync(store.workerArtifactPath("T1", 1)));
+  await assert.rejects(continueGoal({...options, runDir:result.runDir}), /snapshot unavailable/);
+  assert.equal(readFileSync(path.join(secret, "key"), "utf8"), "untouched");
+});
+
+test("Goal refuses recovery when separate Git metadata is inside the worktree", async t => {
+  const temp = makeTempDir();
+  t.after(temp.cleanup);
+  const cwd = path.join(temp.dir, "repo");
+  const metadata = path.join(cwd, "private-metadata");
+  mkdirSync(cwd);
+  git(temp.dir, ["init", "-q", "--separate-git-dir", metadata, cwd]);
+  git(cwd, ["config", "user.email", "goal-test@example.com"]);
+  git(cwd, ["config", "user.name", "Goal Test"]);
+  writeFileSync(path.join(cwd, "README.md"), "# safe workspace\n");
+  git(cwd, ["add", "README.md"]);
+  git(cwd, ["commit", "-q", "-m", "base"]);
+
+  const { runners } = fakeRunners();
+  const controller = new GoalController();
+  const options = { config: defaultConfig(), cwd, goal: "separate metadata", runId: "separate-metadata", runners };
+  const result = await runGoal({ ...options, controller, onProgress: event => {
+    if (event.type === "task_review_passed") controller.pause();
+  } });
+  assert.equal(result.state.status, "paused");
+  const store = new GoalStore(options);
+  const saved = store.loadState() as import("../src/goal/store.ts").RecoverableGoalState;
+  assert.equal(saved.workspaceSnapshot, undefined);
+  assert.ok(existsSync(store.workerArtifactPath("T1", 1)));
+  await assert.rejects(resumeGoal({ ...options, runDir: result.runDir }), /snapshot unavailable/);
+});
+
+test("Goal preserves evidence and refuses recovery when temporary HOME keyrings are in the workspace", async t => {
+  const temp = makeTempDir();
+  t.after(temp.cleanup);
+  const home = path.join(temp.dir, "home");
+  const cwd = path.join(home, ".local", "share");
+  mkdirSync(cwd, { recursive: true });
+  git(cwd, ["init", "-q"]);
+  git(cwd, ["config", "user.email", "goal-test@example.com"]);
+  git(cwd, ["config", "user.name", "Goal Test"]);
+  writeFileSync(path.join(cwd, "README.md"), "# safe workspace\n");
+  git(cwd, ["add", "README.md"]);
+  git(cwd, ["commit", "-q", "-m", "base"]);
+  const key = path.join(cwd, "keyrings", "mock.keyring");
+  mkdirSync(path.dirname(key));
+  writeFileSync(key, "mock credential");
+
+  const originalHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  });
+  const { runners } = fakeRunners();
+  const controller = new GoalController();
+  const options = { config: defaultConfig(), cwd, goal: "keyring checkpoint", runId: "keyring-checkpoint", runners };
+  const result = await runGoal({ ...options, controller, onProgress: event => {
+    if (event.type === "task_review_passed") controller.pause();
+  } });
+  assert.equal(result.state.status, "paused");
+  const store = new GoalStore(options);
+  const saved = store.loadState() as import("../src/goal/store.ts").RecoverableGoalState;
+  assert.equal(saved.workspaceSnapshot, undefined);
+  assert.ok(existsSync(store.workerArtifactPath("T1", 1)));
+  await assert.rejects(resumeGoal({ ...options, runDir: result.runDir }), /snapshot unavailable/);
+  assert.equal(readFileSync(key, "utf8"), "mock credential");
+});
+
+test("routine Goal writes skip Git status and failed status cannot authorize a later resume", { skip: process.platform === "win32" }, async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const original = process.env.PATH;
+  t.after(() => { process.env.PATH = original; });
+  const wrapper = path.join(repo.dir, "git");
+  const calls = path.join(repo.dir, "calls");
+  writeFileSync(wrapper, `#!/bin/sh
+if [ "$1" = status ]; then echo status >> "$(dirname "$0")/calls"; exit 128; fi
+PATH="\${PATH#*:}"; exec git "$@"
+`, { mode:0o700 });
+  process.env.PATH = `${repo.dir}:${original}`;
+  const { runners } = fakeRunners();
+  const options = { config:defaultConfig(), cwd:repo.repo, goal:"progress", runId:"progress", runners };
+  const controller = new GoalController();
+  const paused = await runGoal({...options, controller, onProgress:event => {
+    if (event.type === "task_review_passed") controller.pause();
+  }});
+  assert.equal(paused.state.status, "paused");
+  // Only the successful worker boundary and final pause, not every event/phase.
+  assert.equal(readFileSync(calls, "utf8"), "status\nstatus\n");
+  process.env.PATH = original;
+  await assert.rejects(resumeGoal({...options, runDir:paused.runDir}), /snapshot unavailable/);
+});
+
+for (const kind of ["bare", "kwalletd"]) {
+  test(`Goal never enumerates ${kind} storage in a non-Git workspace and refuses unverified recovery`, async t => {
+    const temp = makeTempDir();
+    t.after(temp.cleanup);
+    const home = path.join(temp.dir, "home");
+    const cwd = kind === "bare" ? path.join(temp.dir, "project") : path.join(home, ".local", "share");
+    mkdirSync(cwd, { recursive: true });
+    const guarded = kind === "bare" ? path.join(cwd, "archive", "objects") : path.join(cwd, "kwalletd");
+    if (kind === "bare") git(cwd, ["init", "--bare", "-q", "archive"]);
+    else {
+      mkdirSync(guarded);
+      const original = process.env.HOME;
+      process.env.HOME = home;
+      t.after(() => {
+        if (original === undefined) delete process.env.HOME;
+        else process.env.HOME = original;
+      });
+    }
+    const sentinel = path.join(guarded, "sentinel");
+    writeFileSync(sentinel, "private data");
+    utimesSync(guarded, new Date(0), new Date());
+    const { runners } = fakeRunners();
+    const controller = new GoalController();
+    const options = { config: defaultConfig(), cwd, goal: kind, runId: kind, runners };
+    const result = await runGoal({ ...options, controller, onProgress: event => {
+      if (event.type === "task_review_passed") controller.pause();
+    } });
+    assert.equal(result.state.status, "paused");
+    const store = new GoalStore(options);
+    const artifact = store.workerArtifactPath("T1", 1);
+    const evidence = readFileSync(artifact);
+    await assert.rejects(resumeGoal({ ...options, runDir: result.runDir }), /snapshot unavailable/);
+    assert.deepEqual(readFileSync(artifact), evidence);
+    if (process.platform === "linux") assert.equal(lstatSync(guarded).atimeMs, 0);
+    assert.equal(readFileSync(sentinel, "utf8"), "private data");
+  });
+}
+
+for (const kind of ["credential", "config-link", "oversized", "info-link", "info-parent-link", "default-home"]) {
+  test(`Goal refuses recovery without reading unsafe ${kind} ignore rules`, async t => {
+    const repo = createTempGitRepo();
+    t.after(repo.cleanup);
+    const oldHome = process.env.HOME, oldXdg = process.env.XDG_CONFIG_HOME;
+    const home = path.join(repo.dir, "home");
+    mkdirSync(home);
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    t.after(() => {
+      if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldXdg;
+    });
+    const { runners } = fakeRunners();
+    const controller = new GoalController();
+    const options = { config:defaultConfig(), cwd:repo.repo, goal:kind, runId:kind, runners };
+    const result = await runGoal({ ...options, controller, onProgress: event => {
+      if (event.type === "task_review_passed") controller.pause();
+    } });
+    assert.equal(result.state.status, "paused");
+    const store = new GoalStore(options);
+    assert.ok((store.loadState() as import("../src/goal/store.ts").RecoverableGoalState).workspaceSnapshot);
+    const artifact = store.workerArtifactPath("T1", 1);
+    const evidence = readFileSync(artifact);
+    let rule: string;
+    if (kind === "oversized") {
+      rule = path.join(repo.repo, "large-rules");
+      writeFileSync(rule, "");
+      truncateSync(rule, 8 * 1024 * 1024 + 1);
+      repo.git(["config", "core.excludesFile", rule]);
+    } else if (kind === "default-home") {
+      rule = path.join(home, ".config", "git", "ignore");
+      mkdirSync(path.dirname(rule), { recursive:true });
+      writeFileSync(rule, "mock private default rules\n");
+    } else {
+      rule = path.join(home, ".ssh", kind === "info-parent-link" ? "exclude" : "mock-key");
+      mkdirSync(path.dirname(rule));
+      writeFileSync(rule, "mock credential\n");
+      if (kind === "credential") repo.git(["config", "core.excludesFile", rule]);
+      else if (kind === "config-link") {
+        symlinkSync(rule, path.join(repo.repo, "rule-link"));
+        repo.git(["config", "core.excludesFile", "rule-link"]);
+      } else if (kind === "info-parent-link") {
+        const info = path.join(repo.repo, ".git", "info");
+        renameSync(info, path.join(repo.dir, "original-info"));
+        symlinkSync(path.dirname(rule), info, "dir");
+      } else {
+        const info = path.join(repo.repo, ".git", "info", "exclude");
+        unlinkSync(info);
+        symlinkSync(rule, info);
+      }
+    }
+    utimesSync(rule, new Date(0), new Date());
+    await assert.rejects(resumeGoal({ ...options, runDir:result.runDir }), /snapshot unavailable/);
+    const saved = store.loadState() as import("../src/goal/store.ts").RecoverableGoalState;
+    store.saveState(saved);
+    assert.equal(saved.workspaceSnapshot, undefined);
+    await assert.rejects(continueGoal({ ...options, runDir:result.runDir }), /snapshot unavailable/);
+    if (process.platform === "linux") assert.equal(lstatSync(rule).atimeMs, 0);
+    assert.deepEqual(readFileSync(artifact), evidence);
   });
 }

@@ -839,7 +839,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       state.baseRef = currentBaseRef;
       state.currentBaseRef = currentBaseRef;
       Object.assign(state, {
-        workspace: workspaceIdentity(repoRoot),
+        workspace: workspaceIdentity(repoRoot, "team"),
         initialBaseRef: currentBaseRef,
         taskGraphDigest: teamGraphDigest(state.tasks),
         reviewRequired: Boolean(options.reviewer),

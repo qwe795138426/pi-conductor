@@ -176,9 +176,9 @@ function recordEvent(
   emitProgress(ctx, input);
 }
 
-function persist(ctx: EngineContext): void {
+function persist(ctx: EngineContext, checkpoint: "progress" | "recovery" = "progress"): void {
   ctx.state.updatedAt = nowIso(ctx);
-  ctx.store.saveAll(ctx.state);
+  ctx.store.saveAll(ctx.state, checkpoint);
 }
 
 function transition(ctx: EngineContext, next: GoalTransition): void {
@@ -739,7 +739,8 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     taskId: task.id,
     details: { artifact: workerArtifact, model: workerResult.model, thinkingLevel: workerResult.thinkingLevel },
   });
-  persist(ctx);
+  // An interrupted review must be resumable without replaying the worker.
+  persist(ctx, "recovery");
 
   if (checkAbort(ctx, "before review")) {
     // Preserve the successful worker checkpoint so continuation only reviews.
@@ -1152,7 +1153,7 @@ async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
       }
     }
   }
-  persist(ctx);
+  persist(ctx, ctx.state.status === "complete" ? "progress" : "recovery");
   return resultFor(ctx.store, ctx.state);
 }
 
@@ -1186,10 +1187,9 @@ async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
     maxDurationMs: options.maxDurationMs,
     taskTimeoutMs: options.taskTimeoutMs,
   });
-  const workspace = workspaceIdentity(cwd);
-  Object.assign(state, {workspace, initialWorkspaceBase: workspace.base ?? null, taskGraphDigest:goalGraphDigest(state), strictEvidence:true, evidence:{}});
+  Object.assign(state, {strictEvidence:true, evidence:{}});
   store.init();
-  store.saveAll(state);
+  store.saveAll(state, "progress");
   const ctx: EngineContext = {
     options,
     config: options.config,
@@ -1231,8 +1231,8 @@ function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeG
   } else if (saved.strictEvidence !== true || !saved.evidence || typeof saved.evidence !== "object" || Array.isArray(saved.evidence)) {
     throw new GoalStateError("Goal checkpoint evidence policy is missing or invalid");
   }
-  const snapshot = workspaceSnapshot(cwd, store.paths.runDir);
   if (legacySchema) {
+    const snapshot = workspaceSnapshot(cwd, store.paths.runDir);
     if (!snapshot || snapshot.dirty) throw new GoalStateError("legacy checkpoint lacks a clean workspace snapshot for safe migration");
     saved.schemaVersion = GOAL_STATE_SCHEMA_VERSION;
     saved.strictEvidence = true;
@@ -1249,7 +1249,9 @@ function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeG
   try { verifyWorkspaceIdentity(expectedWorkspace, cwd); }
   catch (error) { throw new GoalStateError(`goal checkpoint workspace mismatch: ${(error as Error).message}`); }
   if (saved.taskGraphDigest !== goalGraphDigest(state)) throw new GoalStateError("goal checkpoint task graph digest mismatch");
-  if (!snapshot || !saved.workspaceSnapshot || JSON.stringify(snapshot) !== JSON.stringify(saved.workspaceSnapshot)) {
+  const snapshot = saved.workspaceSnapshot && workspaceSnapshot(cwd, store.paths.runDir, expectedWorkspace);
+  if (!snapshot || !saved.workspaceSnapshot) throw new GoalStateError("workspace snapshot unavailable; cannot safely recover goal");
+  if (JSON.stringify(snapshot) !== JSON.stringify(saved.workspaceSnapshot)) {
     throw new GoalStateError("goal workspace changed since checkpoint");
   }
   const artifact = (task: GoalTaskState, kind: string) => {
