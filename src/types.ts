@@ -143,15 +143,26 @@ export interface RoutingConfig {
 }
 
 export interface ArtifactsCleanupConfig {
+  /** Run bounded cleanup at run boundaries. Defaults to true; explicit false disables it. */
   enabled?: boolean;
+  /** Maximum candidates inspected per cleanup pass. Positive safe integer; defaults to 50. */
   maxBatch?: number;
+  /** Minimum age before an orphaned temporary file is eligible. Non-negative safe integer; defaults to one hour and preserves explicit 0. */
   minAgeMs?: number;
 }
+
+/** Effective cleanup settings after defaults have been applied. */
+export type ResolvedArtifactsCleanupConfig = Required<ArtifactsCleanupConfig>;
 
 export interface ArtifactsConfig {
   root: string;
   persistSessions: boolean;
   cleanup?: ArtifactsCleanupConfig;
+}
+
+/** Effective artifacts settings safe for lifecycle callers to consume directly. */
+export interface ResolvedArtifactsConfig extends ArtifactsConfig {
+  cleanup: ResolvedArtifactsCleanupConfig;
 }
 
 export interface GatesConfig {
@@ -184,6 +195,11 @@ export interface ConductorConfig {
   orchestrator: OrchestratorConfig;
 }
 
+/** Effective config returned by loadConfig/defaultConfig/validateConfig. */
+export interface ResolvedConductorConfig extends ConductorConfig {
+  artifacts: ResolvedArtifactsConfig;
+}
+
 export interface ConfigSources {
   defaults: string;
   user?: string;
@@ -191,7 +207,7 @@ export interface ConfigSources {
 }
 
 export interface LoadedConfig {
-  config: ConductorConfig;
+  config: ResolvedConductorConfig;
   sources: ConfigSources;
   userConfigPath: string;
   projectConfigPath: string;

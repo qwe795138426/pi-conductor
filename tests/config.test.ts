@@ -6,12 +6,18 @@ import { fileURLToPath } from "node:url";
 
 import {
   ConfigValidationError,
+  DEFAULT_ARTIFACTS,
+  DEFAULT_ARTIFACTS_CLEANUP,
   DEFAULT_CONFIG,
   defaultConfig,
   loadConfig,
+  resolveArtifactsCleanupConfig,
+  resolveEffectiveArtifactsConfig,
+  resolveEffectiveConfig,
   resolveProjectConfigPath,
   resolveRoleConfig,
   resolveUserConfigPath,
+  validateConfig,
   validateConfigObject,
 } from "../src/config.ts";
 import { makeTempDir } from "./helpers/fakes.ts";
@@ -45,6 +51,10 @@ test("built-in defaults match documented safe defaults", () => {
     assert.deepEqual(config.routing.exclude, []);
     assert.deepEqual(config.rateLimits.providers, {});
     assert.deepEqual(config.rateLimits.models, {});
+    assert.equal(config.artifacts.root, "tmp/pi-conductor");
+    assert.equal(config.artifacts.persistSessions, false);
+    assert.deepEqual(config.artifacts.cleanup, { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+    assert.deepEqual(DEFAULT_ARTIFACTS.cleanup, DEFAULT_ARTIFACTS_CLEANUP);
   } finally {
     temp.cleanup();
   }
@@ -271,4 +281,229 @@ test("unknown roles resolve to safe read-only defaults", () => {
   assert.equal(role.readOnly, true);
   assert.deepEqual(role.tools, ["read", "grep", "find", "ls"]);
   assert.equal(role.network, false);
+});
+
+test("legacy configs without artifacts.cleanup inherit effective cleanup defaults", () => {
+  const temp = makeTempDir();
+  try {
+    const missingProject = path.join(temp.dir, "missing-project.json");
+    const legacyUser = path.join(temp.dir, "legacy-user.json");
+    writeFileSync(legacyUser, JSON.stringify({ artifacts: { root: "custom-artifacts", persistSessions: true } }));
+    const loaded = loadConfig({
+      cwd: temp.dir,
+      homeDir: temp.dir,
+      env: {},
+      userConfigPath: legacyUser,
+      projectConfigPath: missingProject,
+    });
+    assert.equal(loaded.sources.user, legacyUser);
+    assert.equal(loaded.sources.project, "skipped (untrusted project)");
+    assert.equal(loaded.config.artifacts.root, "custom-artifacts");
+    assert.equal(loaded.config.artifacts.persistSessions, true);
+    assert.deepEqual(loaded.config.artifacts.cleanup, { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+
+    const noArtifactsUser = path.join(temp.dir, "no-artifacts.json");
+    writeFileSync(noArtifactsUser, JSON.stringify({ budgets: { maxIterations: 4 } }));
+    const fallback = loadConfig({
+      cwd: temp.dir,
+      homeDir: temp.dir,
+      env: {},
+      userConfigPath: noArtifactsUser,
+      projectConfigPath: missingProject,
+    });
+    assert.equal(fallback.config.budgets.maxIterations, 4);
+    assert.equal(fallback.config.artifacts.root, "tmp/pi-conductor");
+    assert.equal(fallback.config.artifacts.persistSessions, false);
+    assert.deepEqual(fallback.config.artifacts.cleanup, { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("cleanup overrides deep-merge per layer and preserve explicit false and zero", () => {
+  const temp = makeTempDir();
+  try {
+    const agentDir = path.join(temp.dir, "home", ".pi", "agent");
+    const cwd = path.join(temp.dir, "project");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      path.join(agentDir, "pi-conductor.json"),
+      JSON.stringify({ artifacts: { root: "user-artifacts", persistSessions: true, cleanup: { maxBatch: 7 } } }),
+    );
+    writeFileSync(
+      path.join(cwd, ".pi", "pi-conductor.json"),
+      JSON.stringify({ artifacts: { cleanup: { enabled: false, minAgeMs: 0 } } }),
+    );
+
+    const untrusted = loadConfig({ cwd, homeDir: path.join(temp.dir, "home"), env: {} });
+    assert.equal(untrusted.config.artifacts.root, "user-artifacts");
+    assert.equal(untrusted.config.artifacts.persistSessions, true);
+    assert.deepEqual(untrusted.config.artifacts.cleanup, { enabled: true, maxBatch: 7, minAgeMs: 60 * 60 * 1000 });
+
+    const loaded = loadConfig({ cwd, homeDir: path.join(temp.dir, "home"), env: {}, projectTrusted: true });
+    assert.equal(loaded.sources.user, path.join(agentDir, "pi-conductor.json"));
+    assert.equal(loaded.sources.project, path.join(cwd, ".pi", "pi-conductor.json"));
+    assert.equal(loaded.config.artifacts.root, "user-artifacts");
+    assert.equal(loaded.config.artifacts.persistSessions, true);
+    assert.deepEqual(loaded.config.artifacts.cleanup, { enabled: false, maxBatch: 7, minAgeMs: 0 });
+    // Loading overrides never mutates shared built-in defaults.
+    assert.deepEqual(DEFAULT_CONFIG.artifacts.cleanup, { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+    assert.deepEqual(DEFAULT_ARTIFACTS.cleanup, { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("effective cleanup config is directly usable for legacy and partial direct construction", () => {
+  assert.deepEqual(resolveArtifactsCleanupConfig(), { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  assert.deepEqual(resolveArtifactsCleanupConfig(null), { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  assert.deepEqual(resolveArtifactsCleanupConfig({}), { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  assert.deepEqual(resolveArtifactsCleanupConfig({ enabled: false }), { enabled: false, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  assert.deepEqual(resolveArtifactsCleanupConfig({ minAgeMs: 0 }), { enabled: true, maxBatch: 50, minAgeMs: 0 });
+  assert.deepEqual(resolveArtifactsCleanupConfig({ maxBatch: 1, minAgeMs: 0, enabled: true }), { enabled: true, maxBatch: 1, minAgeMs: 0 });
+  assert.deepEqual(resolveEffectiveArtifactsConfig(undefined), {
+    root: "tmp/pi-conductor",
+    persistSessions: false,
+    cleanup: { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 },
+  });
+
+  const legacy = { ...defaultConfig(), artifacts: { root: "direct-root", persistSessions: true } };
+  const effectiveLegacy = resolveEffectiveConfig(legacy);
+  assert.deepEqual(effectiveLegacy.artifacts, {
+    root: "direct-root",
+    persistSessions: true,
+    cleanup: { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 },
+  });
+  assert.equal("cleanup" in legacy.artifacts, false);
+
+  const partial = { ...defaultConfig(), artifacts: { root: "direct-root", persistSessions: false, cleanup: { enabled: false } } };
+  assert.deepEqual(resolveEffectiveConfig(partial).artifacts.cleanup, { enabled: false, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  assert.deepEqual(
+    validateConfig({ ...defaultConfig(), artifacts: { root: "direct-root", persistSessions: false } }).artifacts.cleanup,
+    { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 },
+  );
+  assert.deepEqual(
+    validateConfig({ ...defaultConfig(), artifacts: { root: "direct-root", persistSessions: false, cleanup: { enabled: false, minAgeMs: 0 } } }).artifacts.cleanup,
+    { enabled: false, maxBatch: 50, minAgeMs: 0 },
+  );
+});
+
+test("cleanup defaults are isolated from returned and shared default objects", () => {
+  assert.equal(Object.isFrozen(DEFAULT_ARTIFACTS_CLEANUP), true);
+  const first = defaultConfig();
+  first.artifacts.cleanup.maxBatch = 999;
+  first.artifacts.cleanup.enabled = false;
+  assert.equal(DEFAULT_CONFIG.artifacts.cleanup.maxBatch, 50);
+  assert.equal(DEFAULT_CONFIG.artifacts.cleanup.enabled, true);
+  assert.equal(DEFAULT_ARTIFACTS.cleanup.maxBatch, 50);
+  assert.equal(DEFAULT_ARTIFACTS_CLEANUP.maxBatch, 50);
+  const second = defaultConfig();
+  assert.deepEqual(second.artifacts.cleanup, { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 });
+  assert.notEqual(second.artifacts.cleanup, DEFAULT_CONFIG.artifacts.cleanup);
+});
+
+test("cleanup validation enforces types, ranges, and rejects unknown keys", () => {
+  const validCleanup = [
+    {},
+    { enabled: true },
+    { enabled: false },
+    { maxBatch: 1 },
+    { maxBatch: 50 },
+    { maxBatch: 100000 },
+    { maxBatch: Number.MAX_SAFE_INTEGER },
+    { minAgeMs: 0 },
+    { minAgeMs: 1 },
+    { minAgeMs: 60 * 60 * 1000 },
+    { minAgeMs: Number.MAX_SAFE_INTEGER },
+    { enabled: false, maxBatch: 1, minAgeMs: 0 },
+  ];
+  for (const cleanup of validCleanup) {
+    assert.doesNotThrow(
+      () => validateConfigObject({ artifacts: { cleanup } }, { source: "test", partial: true }),
+      `expected valid cleanup: ${JSON.stringify(cleanup)}`,
+    );
+  }
+
+  const invalid: Array<[unknown, RegExp]> = [
+    [null, /artifacts\.cleanup: expected an object/],
+    [[], /artifacts\.cleanup: expected an object/],
+    ["disabled", /artifacts\.cleanup: expected an object/],
+    [true, /artifacts\.cleanup: expected an object/],
+    [{ enabled: "false" }, /artifacts\.cleanup\.enabled/],
+    [{ enabled: 0 }, /artifacts\.cleanup\.enabled/],
+    [{ enabled: null }, /artifacts\.cleanup\.enabled/],
+    [{ maxBatch: 0 }, /artifacts\.cleanup\.maxBatch/],
+    [{ maxBatch: -1 }, /artifacts\.cleanup\.maxBatch/],
+    [{ maxBatch: 1.5 }, /artifacts\.cleanup\.maxBatch/],
+    [{ maxBatch: "10" }, /artifacts\.cleanup\.maxBatch/],
+    [{ maxBatch: Number.NaN }, /artifacts\.cleanup\.maxBatch/],
+    [{ maxBatch: Number.POSITIVE_INFINITY }, /artifacts\.cleanup\.maxBatch/],
+    [{ maxBatch: Number.MAX_SAFE_INTEGER + 1 }, /artifacts\.cleanup\.maxBatch/],
+    [{ minAgeMs: -1 }, /artifacts\.cleanup\.minAgeMs/],
+    [{ minAgeMs: 1.5 }, /artifacts\.cleanup\.minAgeMs/],
+    [{ minAgeMs: "0" }, /artifacts\.cleanup\.minAgeMs/],
+    [{ minAgeMs: Number.NaN }, /artifacts\.cleanup\.minAgeMs/],
+    [{ minAgeMs: Number.POSITIVE_INFINITY }, /artifacts\.cleanup\.minAgeMs/],
+    [{ minAgeMs: Number.MAX_SAFE_INTEGER + 1 }, /artifacts\.cleanup\.minAgeMs/],
+    [{ unknown: true }, /artifacts\.cleanup.*unknown/],
+    [{ maxBatch: 10, minAge: 0 }, /artifacts\.cleanup.*minAge/],
+  ];
+  for (const [cleanup, pattern] of invalid) {
+    assert.throws(
+      () => validateConfigObject({ artifacts: { cleanup } }, { source: "test", partial: true }),
+      (error: unknown) => error instanceof ConfigValidationError && pattern.test(error.message),
+      `expected invalid cleanup: ${JSON.stringify(cleanup)}`,
+    );
+  }
+});
+
+test("invalid cleanup files fail closed and other artifacts validation is unchanged", () => {
+  const temp = makeTempDir();
+  try {
+    const userPath = path.join(temp.dir, "bad-cleanup.json");
+    writeFileSync(userPath, JSON.stringify({ artifacts: { cleanup: { maxBatch: 0 } } }));
+    assert.throws(
+      () => loadConfig({
+        cwd: temp.dir,
+        homeDir: temp.dir,
+        env: {},
+        userConfigPath: userPath,
+        projectConfigPath: path.join(temp.dir, "missing-project.json"),
+      }),
+      (error: unknown) =>
+        error instanceof ConfigValidationError && /artifacts\.cleanup\.maxBatch/.test(error.message),
+    );
+
+    const cwd = path.join(temp.dir, "project");
+    mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    const projectPath = path.join(cwd, ".pi", "pi-conductor.json");
+    writeFileSync(projectPath, JSON.stringify({ artifacts: { cleanup: { minAgeMs: -1 } } }));
+    assert.throws(
+      () => loadConfig({
+        cwd,
+        homeDir: temp.dir,
+        env: {},
+        userConfigPath: path.join(temp.dir, "missing-user.json"),
+        projectTrusted: true,
+      }),
+      (error: unknown) =>
+        error instanceof ConfigValidationError && /artifacts\.cleanup\.minAgeMs/.test(error.message),
+    );
+
+    for (const [value, pattern] of [
+      [{ artifacts: { root: "" } }, /artifacts\.root/],
+      [{ artifacts: { root: "bad\0root" } }, /artifacts\.root/],
+      [{ artifacts: { persistSessions: "yes" } }, /artifacts\.persistSessions/],
+      [{ artifacts: { extra: true } }, /artifacts.*extra/],
+      [{ artifacts: { cleanup: {}, extra: true } }, /artifacts.*extra/],
+    ] as const) {
+      assert.throws(
+        () => validateConfigObject(value, { source: "test", partial: true }),
+        (error: unknown) => error instanceof ConfigValidationError && pattern.test(error.message),
+      );
+    }
+  } finally {
+    temp.cleanup();
+  }
 });

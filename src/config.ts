@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  type ArtifactsCleanupConfig,
   type ArtifactsConfig,
   type BudgetsConfig,
   type ConductorConfig,
@@ -12,6 +13,9 @@ import {
   type OrchestratorConfig,
   type RateLimitRule,
   type RateLimitsConfig,
+  type ResolvedArtifactsCleanupConfig,
+  type ResolvedArtifactsConfig,
+  type ResolvedConductorConfig,
   type ReviewConfig,
   type RetryConfig,
   type RoleConfig,
@@ -206,11 +210,45 @@ export const DEFAULT_RATE_LIMITS: RateLimitsConfig = {
   models: {},
 };
 
-export const DEFAULT_ARTIFACTS: ArtifactsConfig = {
+export const DEFAULT_ARTIFACTS_CLEANUP: Readonly<ResolvedArtifactsCleanupConfig> = Object.freeze({
+  enabled: true,
+  maxBatch: 50,
+  minAgeMs: 60 * 60 * 1000,
+});
+
+export const DEFAULT_ARTIFACTS: ResolvedArtifactsConfig = {
   root: "tmp/pi-conductor",
   persistSessions: false,
-  cleanup: { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 },
+  cleanup: { ...DEFAULT_ARTIFACTS_CLEANUP },
 };
+
+/**
+ * Resolve legacy or partial cleanup settings into the effective config used by
+ * lifecycle callers. Missing values use config defaults; explicit `false` and
+ * `minAgeMs: 0` are preserved rather than treated as absent.
+ */
+export function resolveArtifactsCleanupConfig(
+  cleanup?: ArtifactsCleanupConfig | null,
+): ResolvedArtifactsCleanupConfig {
+  return {
+    enabled: cleanup?.enabled ?? DEFAULT_ARTIFACTS_CLEANUP.enabled,
+    maxBatch: cleanup?.maxBatch ?? DEFAULT_ARTIFACTS_CLEANUP.maxBatch,
+    minAgeMs: cleanup?.minAgeMs ?? DEFAULT_ARTIFACTS_CLEANUP.minAgeMs,
+  };
+}
+
+export function resolveEffectiveArtifactsConfig(artifacts?: ArtifactsConfig | null): ResolvedArtifactsConfig {
+  return {
+    ...artifacts,
+    root: artifacts?.root ?? DEFAULT_ARTIFACTS.root,
+    persistSessions: artifacts?.persistSessions ?? DEFAULT_ARTIFACTS.persistSessions,
+    cleanup: resolveArtifactsCleanupConfig(artifacts?.cleanup),
+  };
+}
+
+export function resolveEffectiveConfig(config: ConductorConfig): ResolvedConductorConfig {
+  return { ...config, artifacts: resolveEffectiveArtifactsConfig(config.artifacts) };
+}
 
 export const DEFAULT_GATES: GatesConfig = {
   beforeExecution: false,
@@ -226,7 +264,7 @@ export const DEFAULT_ORCHESTRATOR: OrchestratorConfig = {
   phaseOverrides: {},
 };
 
-export const DEFAULT_CONFIG: ConductorConfig = {
+export const DEFAULT_CONFIG: ResolvedConductorConfig = {
   tiers: cloneValue(DEFAULT_TIER_CONFIGS),
   roles: cloneValue(DEFAULT_ROLE_CONFIGS),
   budgets: { ...DEFAULT_BUDGETS },
@@ -235,11 +273,11 @@ export const DEFAULT_CONFIG: ConductorConfig = {
   routing: { ...DEFAULT_ROUTING },
   retry: { ...DEFAULT_RETRY },
   rateLimits: { ...DEFAULT_RATE_LIMITS, providers: {}, models: {} },
-  artifacts: { ...DEFAULT_ARTIFACTS },
+  artifacts: cloneValue(DEFAULT_ARTIFACTS),
   orchestrator: cloneValue(DEFAULT_ORCHESTRATOR),
 };
 
-export function defaultConfig(): ConductorConfig {
+export function defaultConfig(): ResolvedConductorConfig {
   return cloneValue(DEFAULT_CONFIG);
 }
 
@@ -284,6 +322,14 @@ function checkPositiveInteger(value: unknown, pathPrefix: string, issues: string
 function checkBoolean(value: unknown, pathPrefix: string, issues: string[]): void {
   if (typeof value !== "boolean") {
     issues.push(`${pathPrefix}: expected a boolean; got ${JSON.stringify(value)}`);
+  }
+}
+
+function checkSafeIntegerAtLeast(value: unknown, pathPrefix: string, issues: string[], minimum: number): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
+    issues.push(
+      `${pathPrefix}: expected ${minimum === 0 ? "a non-negative" : "a positive"} safe integer; got ${JSON.stringify(value)}`,
+    );
   }
 }
 
@@ -607,12 +653,14 @@ export function validateConfigObject(
         checkBoolean(value.artifacts.persistSessions, "artifacts.persistSessions", issues);
       }
       if ("cleanup" in value.artifacts) {
-        if (!isPlainObject(value.artifacts.cleanup)) issues.push("artifacts.cleanup: expected an object");
-        else {
-          checkKnownKeys(value.artifacts.cleanup, ARTIFACT_CLEANUP_KEYS, "artifacts.cleanup", issues);
-          if ("enabled" in value.artifacts.cleanup) checkBoolean(value.artifacts.cleanup.enabled, "artifacts.cleanup.enabled", issues);
-          if ("maxBatch" in value.artifacts.cleanup) checkPositiveInteger(value.artifacts.cleanup.maxBatch, "artifacts.cleanup.maxBatch", issues);
-          if ("minAgeMs" in value.artifacts.cleanup) checkPositiveInteger(value.artifacts.cleanup.minAgeMs, "artifacts.cleanup.minAgeMs", issues, true);
+        const cleanup = value.artifacts.cleanup;
+        if (!isPlainObject(cleanup)) {
+          issues.push("artifacts.cleanup: expected an object");
+        } else {
+          checkKnownKeys(cleanup, ARTIFACT_CLEANUP_KEYS, "artifacts.cleanup", issues);
+          if ("enabled" in cleanup) checkBoolean(cleanup.enabled, "artifacts.cleanup.enabled", issues);
+          if ("maxBatch" in cleanup) checkSafeIntegerAtLeast(cleanup.maxBatch, "artifacts.cleanup.maxBatch", issues, 1);
+          if ("minAgeMs" in cleanup) checkSafeIntegerAtLeast(cleanup.minAgeMs, "artifacts.cleanup.minAgeMs", issues, 0);
         }
       }
     }
@@ -703,7 +751,9 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
 
   let merged: unknown = mergeConfig(DEFAULT_CONFIG, rawUser);
   merged = mergeConfig(merged, rawProject);
-  const config = validateConfigObject(merged, { source: "merged config" }) as unknown as ConductorConfig;
+  const config = resolveEffectiveConfig(
+    validateConfigObject(merged, { source: "merged config" }) as unknown as ConductorConfig,
+  );
 
   const sources: ConfigSources = {
     defaults: "built-in defaults",
@@ -714,9 +764,13 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   return { config, sources, userConfigPath, projectConfigPath };
 }
 
-/** Validate a fully merged config object. Exported for tests and tools. */
-export function validateConfig(value: unknown): ConductorConfig {
-  return validateConfigObject(value, { source: "config" }) as unknown as ConductorConfig;
+/** Validate a fully merged config object and resolve effective cleanup defaults. */
+export function validateConfig(value: unknown): ResolvedConductorConfig {
+  const validated = validateConfigObject(value, { source: "config" }) as unknown as ConductorConfig;
+  return {
+    ...validated,
+    artifacts: resolveEffectiveArtifactsConfig(validated.artifacts ?? DEFAULT_ARTIFACTS),
+  };
 }
 
 /** Return the role config or a safe read-only fallback for unknown roles. */
