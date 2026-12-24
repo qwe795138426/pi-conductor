@@ -15,6 +15,13 @@
 | DAG / checkout | Goal 共享工作区受限并行，Team 独立工作树；两套 ready 循环 | 共用就绪判定，区分完成与发布；保留分支、审批和恢复边界 |
 | 跨进程 | Linux 有 slot 锁，公平队列、事件订阅只在进程内 | 另做多进程压力、崩溃回收及事件驱动验证，不用文件轮询代替消息总线 |
 
+## 0.2.0 交付边界
+
+- P1–P2：角色注册、尝试租约、故障分类和重放策略在 src/core 中。业务返工、Git 集成与最终目标判断仍由领域适配器处理。虚拟模型流沿用宿主语义，不由通用尝试循环重播。
+- P3–P5：共用 frontier、dispatch、published、withDeadline 和工作区身份。Team 的集成阶段区分评审通过与实际发布；Goal 与 Team 保留不同的证据结构。恢复限制见 README，不能将运行中每次进度写入视作可恢复点。
+- P6：Linux 同一用户和 agentDir 的独立进程共享角色名额与轮候，通过 Unix socket 控制活跃运行。跨进程不提供通用代理总线；普通消息与实时回复仍由所属进程路由。来源并发窗口和动态退避仍在进程内调整。
+- P7–P8：先运行 npm run check，再重复 tests/control.test.ts、tests/resources.test.ts、tests/checkout-lock.test.ts 检查竞争与退出恢复。用 npm_config_offline=true npm run check:install 复核独立包和 Pi RPC。GitHub 发布以 v0.2.0 标签为准；回退基线为 68080f6，先隔离任务目录，不跨版本双写。
+
 ## 自定义 runner 迁移
 
 可写 Goal worker 与 Team worker、arbiter 一样，只有能证明失败发生在任何工具执行前时才报告 `beforeTools:true`。如自定义执行器会直接写入或调用外部服务，已有副作用或无法确定时必须省略或设为 false。对没有标准错误码的可恢复故障，另传 `retryable:true`。该字段不能覆盖副作用保护。评审退回后按要求返工不是通道重试。旧测试的无副作用模拟器按新契约声明；另有未声明和明确发生副作用的反例。

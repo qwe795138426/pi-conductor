@@ -69,6 +69,12 @@ pi install ./pi-conductor
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
+### 0.2 升级和恢复边界
+
+配置无需迁移。旧版任务目录原样保留；升级前让活跃的旧宿主完成其任务。0.1 Goal 只有未执行、工作区干净且能验证任务图的检查点可自动迁移。已执行的旧检查点没有新版证据，**不能直接在 0.2 续跑**。请用原版本核查或收尾，勿修改状态文件绕过检查。降级也不能把 0.2 检查点交给旧引擎。
+
+Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快照，而不是承诺每次强杀都能恢复。恢复必须通过工作区身份、任务图、产物和当前文件核对；Git 有未提交变更时可能禁止恢复可写任务。快照排除本次运行目录，限制 Git 枚举 2000 项、非 Git 512 项、单文件 8 MiB、累计读取 32 MiB（含重复读取）。大型项目、敏感路径、外部忽略规则、符号链接或无法安全核验的状态可能没有快照；**运行仍能执行，但会拒绝自动恢复**。请保留工作区和报告，人工复核后再单独规划剩余任务。检查点只用于可信项目，不是对抗恶意本机用户的签名。
+
 ### Team 持久化恢复
 
 先用 `conductor_runs` 确认原工作区和运行 ID。仍活跃的 Team 用 `resume` 解除暂停；只有确认原进程已停止时，才显式调用 `conductor_control` 的磁盘动作：
@@ -222,7 +228,7 @@ pi install ./pi-conductor
 - **执行与预算**：reviewer 拒绝触发有界 rework 和 `fast → standard → strong` 升级；worker 失败按 `maxAttemptsPerTask` 重试/升级；强制 `maxIterations`、`maxWaves`、`maxTurnsPerTask` 与时间限制。
 - **评审直接验证**：在具备 Linux Bubblewrap（`/usr/bin/bwrap`、可用用户命名空间）的环境，内置任务 reviewer 和 Goal 终审可用 `verify_workspace` 在断网、只读挂载的工作区独立运行 Git 状态、提交、合并基线、索引冲突阶段与差异检查，以及 Node 语法、原生测试、npm lint/test/test:unit。示例：`{"operation":"show","stage":2,"paths":["src/file.js"]}`、`{"operation":"unit","directory":"tests"}`。没有任意 shell 参数。限定 120 秒和约 16k 字符输出，临时目录位于独立内存文件系统。测试会执行仓库代码，可读取挂载的项目内容；依赖必须已就绪，需要联网、写入项目或其他运行时的测试可能无法完成。隔离失败不会回退到宿主执行。可设 `review.sandboxChecks:false` 关闭；不用于纯只读 Team、只读检查任务、纯只读 Goal 或未授权 Bash 的 worker。
 - **Goal 终审补验**：只读终审可查阅逐项独立评审证据、完整任务产物和已声明检查的执行回执。内置 Goal worker 的 Bash 调用与 `checks` 精确匹配时，仅记录检查序号、工具成败和时间；回执不等于测试覆盖证明。仅缺执行证据时，终审可返回 `needsVerification:true` 并列出 `remainingWork`，在已有权限、审批和迭代预算内定向补验，保留已完成任务，再独立评审和终审。禁止为只读计划自动开放 Shell，不把缺证据当通过。补验只保留已授权的文件读取和 Bash 工具，无直接编辑、写入、MCP 或外部扩展，插件不自动提交补验改动。Bash 仍能产生副作用，这不是操作系统沙箱。
-- **工具通道不兼容**：识别不支持的工具调用格式，独立评审可换模型重试，不将通道失败当作验收拒绝。旧 Goal 在 `continue` 时可以复用因该错误阻塞的成功 worker 产物。已调用工具的写入 worker 不因此自动重放。
+- **工具通道不兼容**：识别不支持的工具调用格式，独立评审可换模型重试，不将通道失败当作验收拒绝。0.2 Goal 在 `continue` 时可复用有完整证据的成功 worker 产物。已调用工具的写入 worker 不因此自动重放。
 - **失败传播**：session runner 会把超时、限流、provider 错误、空响应分类为结构化 `errorCode`/`retryable`/`retryAfterMs`，写入 task artifact 和事件；planner 在 replan 时收到 blocked/failed 任务及错误详情，可据此拆分、调整依赖或重新定义任务，而不是盲重试。
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。
 - **评审故障恢复**：Team 独立评审、Goal 任务评审和终审统一处理。额度耗尽（包括带额度标记的 403）、认证和工具协议错误立即轮换；临时限流、上游 5xx、连接故障等按指数退避，考虑 Retry-After 并受 `maxAgentDelayMs` 限制。一次评审的尝试、排队和等待共用该评审时限，最多 `min(maxRetries,11)` 次额外尝试，禁用重试时不轮换。等待不占评审会话名额，任务评审沿用 worker 产物和余下回合，不重新执行 worker。拒绝验收、业务阻塞、取消、非额度的权限拒绝不会作为通道故障自动放行。
