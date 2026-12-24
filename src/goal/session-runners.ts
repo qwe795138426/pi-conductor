@@ -245,7 +245,13 @@ async function runSession(
     if (output.budgetReached) return {status:"blocked",summary:"turn budget exhausted",turns:output.turns};
     const parsedTaskResult = parseTaskResultBlock(output.answer());
     const modelRef = sessionResult.capabilities.model?.ref;
-    if (modelRef) options.onOutcome?.({modelRef,sessionId,success:true,taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
+    // The SDK finishing a prompt is not proof the worker completed its task.
+    if (role === "worker" && !parsedTaskResult) {
+      recordRoleFailure({code:"tool_protocol", retryable:false});
+      return {status:"failed", error:"Missing or invalid TASK_RESULT status", errorCode:"tool_protocol",
+        retryable:false, turns:output.turns || 1, model:modelRef, checkReceipts:output.checkReceipts};
+    }
+    if (modelRef && (role !== "worker" || parsedTaskResult?.status === "done")) options.onOutcome?.({modelRef,sessionId,success:true,taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
     return {
       status: parsedTaskResult?.status ?? "done",
       checkReceipts: output.checkReceipts,

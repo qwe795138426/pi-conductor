@@ -3,6 +3,8 @@ import type { RetryConfig } from "../types.ts";
 import { roles, type Role } from "./roles.ts";
 
 export interface FailureEvidence {
+  status?: string;
+  decision?: string;
   error?: string;
   summary?: string;
   errorCode?: string;
@@ -41,7 +43,11 @@ export function recovery({role,config,attempt,maxAttempts=12,readOnly,evidence}:
   const policy = roles[role].replay;
   const safe = policy === "safe" || (policy === "before-tools" && (readOnly === true || evidence.beforeTools === true));
   const maxRetries = config.enabled ? Math.min(11,config.maxRetries,maxAttempts-1) : 0;
-  const retry = safe && failure.retryable && attempt <= maxRetries;
+  // Business outcomes never enter the channel retry loop, even if their
+  // explanation happens to contain a provider status or retryable=true.
+  const transportFailure = (evidence.status === undefined || evidence.status === "failed") &&
+    (evidence.decision === undefined || evidence.decision === "failed");
+  const retry = transportFailure && safe && failure.retryable && attempt <= maxRetries;
   const immediate = ["auth_failed","quota_exhausted","tool_protocol"].includes(failure.code);
   const requested = Number.isFinite(failure.retryAfterMs) ? failure.retryAfterMs! : 0;
   const delayMs = !retry || immediate ? 0 : Math.min(config.maxAgentDelayMs,Math.max(requested,computeRetryDelayMs(config,attempt)));
@@ -61,16 +67,47 @@ export async function runAttempts<T extends FailureEvidence & {turns?:number}>(o
     onRetry: (notice:RetryNotice, result:T, consumed:number)=>void;
   }): Promise<T> {
   let remaining=options.remaining ?? Infinity;
+  if (remaining <= 0 || (options.maxAttempts ?? 1) <= 0) throw new Error("Attempt budget exhausted");
   for (let attempt=1;;attempt++) {
     options.signal?.throwIfAborted();
     const result=await options.execute(attempt,remaining);
     options.signal?.throwIfAborted();
     if (!options.failed(result)) return result;
     const {retry,notice}=recovery({...options,attempt,evidence:result});
-    const consumed=Number.isFinite(result.turns) ? Math.max(1,Math.ceil(result.turns!)) : 1;
+    const consumed=chargedTurns(result.turns);
     remaining-=consumed;
     if (!retry || remaining<=0) return result;
     options.onRetry(notice,result,consumed);
     if (notice.delayMs) await sleepWithAbort(notice.delayMs,options.signal);
   }
+}
+
+export function chargedTurns(turns?: number): number {
+  return Number.isFinite(turns) ? Math.max(1, Math.ceil(turns!)) : 1;
+}
+
+export function runnerFailed(result: FailureEvidence): boolean {
+  return !!(result.error || result.errorCode || result.timedOut ||
+    (result.status !== undefined && result.status !== "done"));
+}
+
+export function workerSucceeded(result: FailureEvidence): boolean {
+  return result.status === "done" && !runnerFailed(result);
+}
+
+// Guard structured legacy adapters *before* parsing. A transport failure must
+// not expose stale tasks, decisions or text to a permissive domain parser.
+export function guardedResult<T extends FailureEvidence & {turns?:number; model?:string}>(result:T) {
+  if (!runnerFailed(result)) {
+    if (result.decision || "tasks" in result || ("data" in result && result.data != null) ||
+        ("text" in result && typeof result.text === "string" && result.text.trim())) return result;
+    return {status:"failed" as const, error:"Missing structured result", turns:result.turns, retryable:false};
+  }
+  const {status, decision, turns, model, error, errorCode, timedOut, summary, retryAfterMs, beforeTools} = result;
+  const blocked = status === "blocked" || decision === "blocked";
+  const retryable = status === "partial" || blocked || (decision && decision !== "failed") ? false : result.retryable;
+  return {
+    status: blocked ? "blocked" as const : "failed" as const,
+    turns, model, error, errorCode, timedOut, summary, retryAfterMs, beforeTools, retryable,
+  };
 }

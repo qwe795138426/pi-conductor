@@ -1,3 +1,4 @@
+import { allPublished, frontier } from "../core/execution.ts";
 import { classificationText, selectTier, taskCategory } from "../model-router.ts";
 import { type ConductorConfig, TIER_NAMES, type TierName } from "../types.ts";
 import type {
@@ -243,16 +244,11 @@ export function escalateTaskTier(task: GoalTaskState, config: Config): boolean {
 }
 
 export function eligibleTasks(tasks: readonly GoalTaskState[]): GoalTaskState[] {
-  const completed = new Set(tasks.filter((task) => task.status === "completed").map((task) => task.id));
-  return tasks.filter(
-    (task) =>
-      (task.status === "pending" || task.status === "rework") &&
-      task.dependencies.every((dependency) => completed.has(dependency)),
-  );
+  return frontier(tasks).ready;
 }
 
 export function allTasksCompleted(tasks: readonly GoalTaskState[]): boolean {
-  return tasks.length > 0 && tasks.every((task) => task.status === "completed");
+  return allPublished(tasks);
 }
 
 export function allTasksSettled(tasks: readonly GoalTaskState[]): boolean {
@@ -260,22 +256,10 @@ export function allTasksSettled(tasks: readonly GoalTaskState[]): boolean {
 }
 
 export function markBlockedDependents(tasks: GoalTaskState[]): GoalTaskState[] {
-  const changed: GoalTaskState[] = [];
-  let progress = true;
-  while (progress) {
-    progress = false;
-    const unavailable = new Set(
-      tasks.filter((task) => task.status === "blocked" || task.status === "failed").map((task) => task.id),
-    );
-    for (const task of tasks) {
-      if (task.status !== "pending" && task.status !== "rework") continue;
-      if (task.dependencies.some((dependency) => unavailable.has(dependency))) {
-        task.status = "blocked";
-        task.blockedReason = "dependency blocked or failed";
-        changed.push(task);
-        progress = true;
-      }
-    }
+  const changed = frontier(tasks).blocked;
+  for (const task of changed) {
+    task.status = "blocked";
+    task.blockedReason = "dependency blocked or failed";
   }
   return changed;
 }

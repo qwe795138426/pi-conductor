@@ -2,7 +2,6 @@ import { ResourceScheduler } from "../resources.ts";
 import { beginIntermediates } from "../intermediates.ts";
 import { sanitizeProgressText } from "../progress.ts";
 import { appendFileSync, constants, openSync, closeSync, realpathSync, writeFileSync } from "node:fs";
-import { lockCheckpoint } from "../checkout-lock.ts";
 import path from "node:path";
 
 import { getMessageBus, messageFilePath, releaseMessageBus, type MessageBus } from "../messaging.ts";
@@ -400,15 +399,10 @@ export class Orchestrator {
     if (realpathSync(statePath) !== path.join(realpathSync(path.dirname(runDir)), runId, path.basename(statePath))) {
       throw new Error("Checkpoint path does not match the run directory");
     }
-    const release = lockCheckpoint(runDir);
-    try {
-      const saved = store.loadState();
-      if (saved.runId !== runId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
-      if (saved.status !== "paused") throw new Error("Only paused goals can be resumed here");
-      return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId }, runDir);
-    } finally {
-      release();
-    }
+    const saved = store.loadState();
+    if (saved.runId !== runId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
+    if (saved.status !== "paused") throw new Error("Only paused goals can be resumed here");
+    return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId }, runDir);
   }
 
   async continueGoal(runId?: string, options: Omit<OrchestratorGoalOptions, "goal" | "runDir" | "runId"> = {}): Promise<GoalRunResult> {
@@ -431,16 +425,11 @@ export class Orchestrator {
     if (realpathSync(statePath) !== path.join(realpathSync(path.dirname(runDir)), targetId, path.basename(statePath))) {
       throw new Error("Checkpoint path does not match the run directory");
     }
-    const release = lockCheckpoint(runDir);
-    try {
-      const saved = store.loadState();
-      if (saved.runId !== targetId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
-      if (!runId && saved.status === "cancelled") throw new Error("Continuing a cancelled goal requires an explicit runId");
-      if (saved.status === "complete") throw new Error("Goal is already complete");
-      return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId: targetId }, undefined, runDir);
-    } finally {
-      release();
-    }
+    const saved = store.loadState();
+    if (saved.runId !== targetId || saved.cwd !== cwd || saved.runDir !== runDir) throw new Error("Checkpoint workspace mismatch");
+    if (!runId && saved.status === "cancelled") throw new Error("Continuing a cancelled goal requires an explicit runId");
+    if (saved.status === "complete") throw new Error("Goal is already complete");
+    return await this.executeGoalRun({ ...options, goal: saved.goal, cwd, runDir, runId: targetId }, undefined, runDir);
   }
 
   async runGoal(options: OrchestratorGoalOptions): Promise<GoalRunResult> {

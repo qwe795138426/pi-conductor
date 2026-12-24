@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -12,7 +12,7 @@ import {
   normalizeTeamTasks,
   planTeamWaves,
 } from "../src/team/waves.ts";
-import { runTeam } from "../src/team/engine.ts";
+import { continueTeam, resumeTeam, runTeam } from "../src/team/engine.ts";
 import { createSessionTeamRunners } from "../src/team/session-runners.ts";
 import type { TeamTask, TeamWorkerRequest, TeamWorkerRunner } from "../src/team/types.ts";
 import { createTempGitRepo } from "./helpers/team-git.ts";
@@ -40,6 +40,177 @@ function task(id: string, dependencies: string[] = [], overrides: Partial<TeamTa
     ...overrides,
   };
 }
+
+test("persistent Team recovery reuses published evidence and rechecks approvals and dependencies", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith(c => { c.team.worktreeRoot = repo.worktreeRoot; c.review.requireIndependentReview = true; });
+    const controller = new GoalController();
+    const workers: string[] = [];
+    const gates: string[] = [];
+    const worker: TeamWorkerRunner = async request => {
+      workers.push(request.taskId);
+      if (request.taskId === "B") assert.equal(readFileSync(path.join(request.cwd, "A.txt"), "utf8"), "A");
+      writeFileSync(path.join(request.cwd, `${request.taskId}.txt`), request.taskId);
+      return {status:"done", summary:"verified"};
+    };
+    const reviewer: NonNullable<import("../src/team/types.ts").TeamRunOptions["reviewer"]> = async request => ({
+      data:{decision:"pass", summary:"checked", criteria:request.acceptanceCriteria.map(criterion => ({criterion,passed:true,evidence:"checked"})),requiredChanges:[]},
+    });
+    const approvalGate: NonNullable<import("../src/team/types.ts").TeamRunOptions["approvalGate"]> = async request => {
+      gates.push(request.kind); return {approved:true};
+    };
+    const initial = await runTeam({config,repoRoot:repo.repo,runId:"recover-team",tasks:[task("A"),task("B",["A"])],worker,reviewer,approvalGate,controller,
+      onProgress: event => { if (event.type === "task_completed" && event.taskId === "A") controller.cancel("disconnect"); }});
+    assert.equal(initial.state.status,"cancelled");
+    assert.equal(initial.state.tasks[0].status,"completed");
+    assert.equal(initial.state.tasks[1].attempts,0);
+    gates.length = 0;
+    const workerArtifact=path.join(initial.runDir,"tasks","A","worker.json");
+    const savedWorker=readFileSync(workerArtifact,"utf8");
+    const damaged=JSON.parse(savedWorker); damaged.result.status="failed";
+    writeFileSync(workerArtifact,JSON.stringify(damaged));
+    await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"recover-team",worker,reviewer,approvalGate}),/worker evidence/);
+    writeFileSync(workerArtifact,savedWorker);
+    const recovered = await continueTeam({config,repoRoot:repo.repo,runId:"recover-team",worker,reviewer,approvalGate});
+    assert.equal(recovered.state.status,"complete",recovered.state.error);
+    assert.deepEqual(workers,["A","B"]);
+    assert.deepEqual(gates,["before_execution","before_merge"]);
+    assert.deepEqual(recovered.state.waves.map(w => w.status),["completed","completed"]);
+    await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"recover-team",worker,reviewer}), /completed/);
+  } finally { repo.cleanup(); }
+});
+
+test("Team recovery rejects policy downgrades before starting or publishing pending tasks", async () => {
+  for (const downgrade of ["approval", "review"] as const) {
+    const repo=createTempGitRepo();
+    try {
+      const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot; c.review.requireIndependentReview=false;});
+      const controller=new GoalController();
+      const workers:string[]=[];
+      const reviewer:NonNullable<import("../src/team/types.ts").TeamRunOptions["reviewer"]>=async request=>({
+        data:{decision:"pass",summary:"checked",criteria:request.acceptanceCriteria.map(criterion=>({criterion,passed:true,evidence:"checked"})),requiredChanges:[]},
+      });
+      const approvalGate:NonNullable<import("../src/team/types.ts").TeamRunOptions["approvalGate"]>=async()=>({approved:true});
+      const initial=await runTeam({config,repoRoot:repo.repo,runId:`policy-${downgrade}`,tasks:[task("A"),task("B",["A"])],
+        worker:async request=>{workers.push(request.taskId);writeFileSync(path.join(request.cwd,`${request.taskId}.txt`),request.taskId);return {status:"done"};},
+        reviewer,approvalGate,controller,
+        onProgress:event=>{if(event.type==="task_completed"&&event.taskId==="A")controller.cancel("simulate disconnect");}});
+      assert.equal(initial.state.status,"cancelled");
+      assert.deepEqual(workers,["A"]);
+      const checkpoint=JSON.parse(readFileSync(initial.statePath,"utf8"));
+      const options={config,repoRoot:repo.repo,runId:initial.state.runId,worker:async (request:TeamWorkerRequest)=>{
+        workers.push(request.taskId);writeFileSync(path.join(request.cwd,`${request.taskId}.txt`),request.taskId);return {status:"done" as const};
+      }};
+      if(downgrade==="approval") {
+        checkpoint.approvalRequired=false;
+        writeFileSync(initial.statePath,JSON.stringify(checkpoint));
+        await assert.rejects(()=>continueTeam({...options,reviewer}),/run policy evidence/);
+      } else {
+        checkpoint.reviewRequired=false;
+        writeFileSync(initial.statePath,JSON.stringify(checkpoint));
+        await assert.rejects(()=>continueTeam({...options,approvalGate}),/run policy evidence/);
+      }
+      assert.deepEqual(workers,["A"]);
+      assert.equal(repo.exists("B.txt"),false);
+    } finally {repo.cleanup();}
+  }
+});
+
+test("Team refuses to replay an interrupted writer and preserves its unmerged checkout", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config = configWith(c => {c.team.worktreeRoot = repo.worktreeRoot;});
+    const controller = new GoalController();
+    let calls = 0;
+    const worker: TeamWorkerRunner = async request => {
+      calls++;
+      writeFileSync(path.join(request.cwd,"A.txt"),"partial user work");
+      controller.cancel("disconnected");
+      return {status:"failed",summary:"interrupted"};
+    };
+    const initial = await runTeam({config,repoRoot:repo.repo,runId:"interrupted",tasks:[task("A")],worker,controller});
+    const checkout = initial.state.tasks[0].worktreePath!;
+    assert.equal(readFileSync(path.join(checkout,"A.txt"),"utf8"),"partial user work");
+    await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"interrupted",worker}), /cannot replay/);
+    assert.equal(calls,1);
+    assert.equal(readFileSync(path.join(checkout,"A.txt"),"utf8"),"partial user work");
+  } finally {repo.cleanup();}
+});
+
+test("Team recovery rejects changed baseline, workspace edits, graph and run identity", async () => {
+  const repo = createTempGitRepo();
+  try {
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot;});
+    const gate: NonNullable<import("../src/team/types.ts").TeamRunOptions["approvalGate"]> = async () => ({approved:false});
+    const worker: TeamWorkerRunner = async () => ({status:"done"});
+    const initial = await runTeam({config,repoRoot:repo.repo,runId:"validate-recovery",tasks:[task("A")],worker,approvalGate:gate});
+    const original=readFileSync(initial.statePath,"utf8");
+    const change = async (mutate:(value:any)=>void, expected:RegExp) => {
+      const value=JSON.parse(original); mutate(value);
+      writeFileSync(initial.statePath,JSON.stringify(value));
+      await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"validate-recovery",worker}),expected);
+      writeFileSync(initial.statePath,original);
+    };
+    await change(v=>{v.baseRef="f".repeat(40);},/baseline/);
+    await change(v=>{v.runId="wrong";},/run id/);
+    await change(v=>{v.tasks[0].scope="tampered";},/graph/);
+    writeFileSync(path.join(repo.repo,"user.txt"),"do not overwrite");
+    await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"validate-recovery",worker}),/dirty workspace/);
+    assert.equal(readFileSync(path.join(repo.repo,"user.txt"),"utf8"),"do not overwrite");
+  } finally {repo.cleanup();}
+});
+
+test("concurrent Team recovery is serialized and cannot run the same task twice", {timeout:6000}, async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot;});
+    await runTeam({config,repoRoot:repo.repo,runId:"concurrent-recovery",tasks:[task("A")],worker:async()=>({status:"done"}),approvalGate:async()=>({approved:false})});
+    let started!:()=>void, finish!:()=>void, calls=0;
+    const ready=new Promise<void>(r=>{started=r;});
+    const wait=new Promise<void>(r=>{finish=r;});
+    const worker: TeamWorkerRunner=async()=>{calls++;started();await wait;return {status:"done",summary:"ok"};};
+    const first=continueTeam({config,repoRoot:repo.repo,runId:"concurrent-recovery",worker,approvalGate:async()=>({approved:true})});
+    await ready;
+    const second=continueTeam({config,repoRoot:repo.repo,runId:"concurrent-recovery",worker,approvalGate:async()=>({approved:true})});
+    finish();
+    assert.equal((await first).state.status,"complete");
+    await assert.rejects(()=>second,/completed/);
+    assert.equal(calls,1);
+  } finally {repo.cleanup();}
+});
+
+test("Team recovery rejects symlinked run directories before following them", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot;});
+    const root=path.join(repo.repo,config.artifacts.root);
+    const outside=path.join(repo.dir,"outside");
+    mkdirSync(root,{recursive:true}); mkdirSync(outside,{recursive:true});
+    writeFileSync(path.join(outside,"keep"),"keep");
+    symlinkSync(outside,path.join(root,"escape"));
+    await assert.rejects(()=>continueTeam({config,repoRoot:repo.repo,runId:"escape",worker:async()=>({status:"done"})}),/symlink/);
+    assert.equal(readFileSync(path.join(outside,"keep"),"utf8"),"keep");
+  } finally {repo.cleanup();}
+});
+
+test("resumeTeam rejects terminal checkpoints and requires the explicit continuation entry", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot;});
+    const worker: TeamWorkerRunner=async()=>({status:"done"});
+    await runTeam({config,repoRoot:repo.repo,runId:"gate-denied",tasks:[task("A")],worker,approvalGate:async()=>({approved:false})});
+    await assert.rejects(() => resumeTeam({config,repoRoot:repo.repo,runId:"gate-denied",worker}),/continueTeam/);
+    await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"gate-denied",worker}),/approval gate/);
+    const target = path.join(repo.dir,"outside-lock");
+    const lock = path.join(repo.repo,config.artifacts.root,"gate-denied",".recovery.lock");
+    unlinkSync(lock);
+    symlinkSync(target, lock);
+    await assert.rejects(() => continueTeam({config,repoRoot:repo.repo,runId:"gate-denied",worker}),/symlink/);
+    assert.equal(existsSync(target),false);
+  } finally {repo.cleanup();}
+});
+
 
 test("dependency waves are layered deterministically and invalid graphs are rejected", () => {
   const tasks = normalizeTeamTasks([
@@ -769,4 +940,65 @@ test("runTeam without worktrees serializes writers in the shared repo root", asy
   } finally {
     repo.cleanup();
   }
+});
+
+test("Team does not report a prepared branch as completed while approval is pending or denied",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const events:string[]=[];
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot;});
+    const result=await runTeam({config,repoRoot:repo.repo,tasks:[task("A"),task("B",["A"])],
+      onProgress:e=>events.push(e.type),
+      worker:async r=>{writeFileSync(path.join(r.cwd,"A.txt"),"prepared");return {status:"done"};},
+      approvalGate:async request=>({approved:request.kind!=="before_merge",reason:"hold"})});
+    assert.equal(result.state.status,"blocked");
+    assert.equal(result.state.tasks[0].published,false);
+    assert.equal(result.state.tasks[1].attempts,0);
+    assert.equal(repo.exists("A.txt"),false);
+    assert.equal(repo.git(["show",result.state.tasks[0].branch+":A.txt"]).stdout,"prepared");
+    assert.ok(events.includes("task_prepared"));
+    assert.ok(!events.includes("task_completed"));
+  } finally {repo.cleanup();}
+});
+
+test("Team per-task inspections restrict capabilities; contradictory done never releases dependents",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    for (const evidence of [{error:"cancelled"},{errorCode:"empty_response"},{timedOut:true}]) {
+      const seen:string[]=[];
+      const result=await runTeam({config:configWith(()=>{}),repoRoot:repo.repo,worktrees:false,
+        tasks:[task("A",[],{readOnly:true}),task("B",["A"])],worker:async req=>{
+          assert.equal(req.inspectOnly,true);
+          assert.equal(req.capabilities.readOnly,true);
+          assert.equal(req.capabilities.network,false);
+          assert.ok(!req.capabilities.directTools.includes("bash"));
+          seen.push(req.taskId);
+          return {status:"done",...evidence};
+        }});
+      assert.deepEqual(seen,["A"]);
+      assert.equal(result.state.status,"failed");
+      assert.equal(result.state.tasks[1].status,"blocked");
+    }
+  } finally {repo.cleanup();}
+});
+
+test("changes after review invalidate Team publication without discarding the worktree",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    const config=configWith(c=>{c.team.worktreeRoot=repo.worktreeRoot;});
+    let worktree="";
+    const result=await runTeam({config,repoRoot:repo.repo,tasks:[task("A"),task("end",[],{final:true})],
+      worker:async req=>{
+        worktree=req.cwd;
+        writeFileSync(path.join(worktree,"A.txt"),"reviewed");
+        return {status:"done"};
+      },approvalGate:async req=>{
+        if(req.kind==="before_merge") writeFileSync(path.join(worktree,"A.txt"),"unreviewed");
+        return {approved:true};
+      }});
+    assert.equal(result.state.status,"blocked");
+    assert.equal(result.state.tasks[1].attempts,0);
+    assert.equal(repo.exists("A.txt"),false);
+    assert.equal(readFileSync(path.join(worktree,"A.txt"),"utf8"),"unreviewed");
+  } finally {repo.cleanup();}
 });

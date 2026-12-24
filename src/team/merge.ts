@@ -1,3 +1,4 @@
+import { withDeadline } from "../core/execution.ts";
 import { existsSync, readFileSync, mkdtempSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -105,19 +106,13 @@ function validateBranchOrRef(value: string, label: string): string {
   return trimmed;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number | undefined, label: string): Promise<T> {
-  if (!timeoutMs || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+function mergeHook<T>(ctx: MergeContext, label: string, start: (signal:AbortSignal) => Promise<T>): Promise<T> {
+  const {signal, timeoutMs} = ctx.options;
+  return withDeadline({
+    signal, timeoutMs,
+    timeout: () => new MergeError(`${label} timed out after ${timeoutMs}ms`),
+    cancelled: () => new MergeError(`${label} cancelled`),
+  }, start);
 }
 
 interface MergeContext {
@@ -263,17 +258,14 @@ async function escalateTask(
   let escalationError: string | undefined;
   if (ctx.options.escalate) {
     try {
-      escalation = await withTimeout(
-        Promise.resolve(ctx.options.escalate(request)),
-        ctx.options.timeoutMs,
-        "human escalation",
-      );
+      escalation = await mergeHook(ctx, "human escalation", async signal => ctx.options.escalate!({...request, signal}));
     } catch (error) {
       escalationError = error instanceof Error ? error.message : String(error);
     }
   }
   ctx.options.signal?.throwIfAborted();
-  const resolved = escalation?.resolved === true || escalation?.decision === "resolved";
+  const resolved = escalation && !escalation.error && escalation.resolved !== false &&
+    (escalation.decision === "resolved" || (escalation.decision === undefined && escalation.resolved === true));
   if (resolved) {
     const candidateFiles = [...new Set([...details.conflicts, ...details.overlappingFiles, ...unmergedFiles(ctx)])];
     const markerFiles = hasConflictMarkers(ctx.repoRoot, candidateFiles);
@@ -425,23 +417,16 @@ async function resolveWithArbiter(
     message: `semantic merge arbiter started for ${task.taskId}`,
     details: { overlappingFiles, unmergedFiles: unmerged },
   });
-  const cancel = new AbortController();
-  request.signal = request.signal ? AbortSignal.any([request.signal,cancel.signal]) : cancel.signal;
   let arbiterResult: ArbiterResult | undefined;
   let arbiterError: string | undefined;
   try {
-    arbiterResult = await withTimeout(
-      Promise.resolve(ctx.options.arbiter(request)),
-      ctx.options.timeoutMs,
-      "merge arbiter",
-    );
+    arbiterResult = await mergeHook(ctx, "merge arbiter", signal => ctx.options.arbiter!({...request, signal}));
   } catch (error) {
-    cancel.abort(error);
     arbiterError = error instanceof Error ? error.message : String(error);
   }
   ctx.options.signal?.throwIfAborted();
-  if (!arbiterResult || arbiterError || arbiterResult.error || arbiterResult.resolved === false ||
-      !(arbiterResult.status === "resolved" || arbiterResult.status === "done" || (arbiterResult.status === undefined && arbiterResult.resolved === true))) {
+  if (!arbiterResult || arbiterError || arbiterResult.error || arbiterResult.errorCode || arbiterResult.timedOut || arbiterResult.resolved === false ||
+      !(arbiterResult.status === "resolved" || arbiterResult.status === "done")) {
     const reason = arbiterError ?? arbiterResult?.error ?? "arbiter failed to resolve merge";
     const remaining = unmergedFiles(ctx);
     return escalateTask(ctx, task, reason, {
@@ -523,21 +508,16 @@ async function regenerateAndMerge(
     regenError = "overlapping generated files require a regeneration callback";
   } else {
     try {
-      regen = await withTimeout(
-        Promise.resolve(
-          regenerator({
-            repoRoot: ctx.repoRoot,
-            baseRef: ctx.baseRef,
-            files: allGenerated,
-            tasks: [
-              ...ctx.results.map((result) => ({ taskId: result.taskId, branch: result.branch ?? "" })),
-              { taskId: task.taskId, branch: task.branch, generatedFiles: task.generatedFiles },
-            ],
-          }),
-        ),
-        ctx.options.timeoutMs,
-        "generated file regeneration",
-      );
+      regen = await mergeHook(ctx, "generated file regeneration", async signal => regenerator({
+        signal,
+        repoRoot: ctx.repoRoot,
+        baseRef: ctx.baseRef,
+        files: allGenerated,
+        tasks: [
+          ...ctx.results.map((result) => ({ taskId: result.taskId, branch: result.branch ?? "" })),
+          { taskId: task.taskId, branch: task.branch, generatedFiles: task.generatedFiles },
+        ],
+      }));
     } catch (error) {
       regenError = error instanceof Error ? error.message : String(error);
     }
@@ -545,7 +525,8 @@ async function regenerateAndMerge(
   ctx.options.signal?.throwIfAborted();
   const regenOk =
     regenError === undefined &&
-    (regen === true || regen === undefined || (typeof regen === "object" && regen !== null && regen.ok !== false));
+    (regen === true || (regen && !regen.error && regen.ok !== false && regen.regenerated !== false &&
+      (regen.ok === true || regen.regenerated === true)));
   if (!regenOk) {
     const reason = regenError ?? (typeof regen === "object" && regen !== null ? regen.error : undefined) ?? "generated file regeneration failed";
     abortMerge(ctx);

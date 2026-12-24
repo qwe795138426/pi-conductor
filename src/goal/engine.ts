@@ -1,8 +1,11 @@
-import { recovery } from "../core/recovery.ts";
+import { roles } from "../core/roles.ts";
+import { dispatch, withDeadline } from "../core/execution.ts";
+import { chargedTurns, recovery, workerSucceeded, guardedResult } from "../core/recovery.ts";
 import { reviewAttempts, reviewFailure } from "./review-retry.ts";
 import { taskCategory } from "../model-router.ts";
 import { classifyFailure, sleepWithAbort, isToolProtocolFailure } from "../retry.ts";
-import { withCheckoutLock } from "../checkout-lock.ts";
+import { assertCheckpointPath, lockCheckpoint, withCheckoutLock, workspaceIdentity, verifyWorkspaceIdentity, workspaceSnapshot } from "../checkout-lock.ts";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
@@ -25,7 +28,9 @@ import {
   markBlockedDependents,
   mergeReplannedTasks,
   taskGraphWaves,
+  validateTaskGraph,
 } from "./graph.ts";
+import { parseTaskResultBlock } from "./prompts.ts";
 import { planGoal } from "./planner.ts";
 import { runIndependentReview } from "./reviewer.ts";
 import {
@@ -33,6 +38,8 @@ import {
   GoalStore,
   createGoalRunId,
   createGoalState,
+  goalGraphDigest,
+  type RecoverableGoalState,
   resolveGoalLimits,
   type GoalStorePaths,
 } from "./store.ts";
@@ -43,6 +50,8 @@ import {
 } from "./state-machine.ts";
 import {
   GoalController,
+  GOAL_STATE_SCHEMA_VERSION,
+  LEGACY_GOAL_STATE_SCHEMA_VERSION,
   type GoalRunOptions,
   type GoalRunResult,
   type GoalReviewResult,
@@ -112,7 +121,7 @@ function stripTaskState(task: GoalTaskState): GoalTask {
 }
 
 function roleCapabilities(config: ConductorConfig, role: RunnerRole): RunnerCapabilities {
-  const readOnlyRole = role === "planner" || role === "reviewer" || role === "goal-reviewer";
+  const readOnlyRole = roles[role].readOnly;
   const grants = resolveCapabilityGrants(config, role, {
     overrides: readOnlyRole ? { readOnly: true } : undefined,
   });
@@ -238,44 +247,15 @@ function consumeSteering(ctx: EngineContext): string[] {
 }
 
 async function runWithTimeout<T>(ctx: EngineContext, start: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> {
-  const controller = new AbortController();
   if (checkAbort(ctx, label)) throw new RunAbortedError(cancellationReason(ctx));
   const remaining = Date.parse(ctx.state.deadlineAt) - ctx.now().getTime();
-  const timeoutMs = Math.max(1, Math.min(ctx.state.limits.taskTimeoutMs || Infinity, remaining));
-  const finiteTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let removeAbort: (() => void) | undefined;
-  try {
-    return await Promise.race([
-      start(controller.signal),
-      new Promise<never>((_, reject) => {
-        if (finiteTimeout) {
-          timer = setTimeout(() => {
-            const error = new RunnerTimeoutError(label);
-            reject(error);
-            controller.abort(error);
-          }, timeoutMs);
-        }
-        const onAbort = () => {
-          const error = new RunAbortedError(cancellationReason(ctx));
-          reject(error);
-          controller.abort(ctx.options.signal?.reason ?? error);
-        };
-        ctx.options.signal?.addEventListener("abort", onAbort, { once: true });
-        const unsubscribe = ctx.controller?.onEvent((event) => {
-          if (event.type === "cancel") onAbort();
-        });
-        removeAbort = () => {
-          ctx.options.signal?.removeEventListener("abort", onAbort);
-          unsubscribe?.();
-        };
-        if (ctx.options.signal?.aborted || ctx.controller?.isCancelled()) onAbort();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    removeAbort?.();
-  }
+  return withDeadline({
+    timeoutMs: Math.max(1, Math.min(ctx.state.limits.taskTimeoutMs || Infinity, remaining)),
+    signal: ctx.options.signal,
+    timeout: () => new RunnerTimeoutError(label),
+    cancelled: () => new RunAbortedError(cancellationReason(ctx)),
+    subscribe: cancel => ctx.controller?.onEvent(event => { if (event.type === "cancel") cancel(); }),
+  }, start);
 }
 
 async function waitForRetry(ctx: EngineContext, delayMs: number): Promise<boolean> {
@@ -307,7 +287,7 @@ function baseRequest(ctx: EngineContext, role: RunnerRole) {
 }
 
 function addTurns(ctx: EngineContext, task: GoalTaskState | undefined, turns: number | undefined): void {
-  const count = typeof turns === "number" && Number.isFinite(turns) && turns > 0 ? turns : 1;
+  const count = chargedTurns(turns);
   ctx.state.totalTurns += count;
   if (task) task.turns += count;
 }
@@ -376,7 +356,7 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   const maxPlannerAttempts = Math.max(1, Math.min(12, (ctx.config.retry.maxRetries ?? 3) + 1));
   for (;;) {
     try {
-      result = await runWithTimeout(ctx, signal => planGoal({ ...request, signal }, ctx.options.runners.planner), "planner");
+      result = await runWithTimeout(ctx, signal => planGoal({ ...request, signal }, async req => guardedResult(await ctx.options.runners.planner(req))), "planner");
       break;
     } catch (error) {
       if (error instanceof RunAbortedError) {
@@ -420,12 +400,12 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
   const taskStates = isReplan
     ? mergeReplannedTasks(ctx.state.tasks, result.tasks, scope ?? "targeted", ctx.config)
     : result.tasks.map((task) => createTaskState(task, ctx.config));
+  if (isReplan) ctx.executionGateApproved = false;
   if (isReplan && ctx.state.goalReview?.needsVerification) {
     if (!taskStates.some(t=>t.status === "pending" && !t.readOnly)) {
       stopWith(ctx,"blocked","Verification requires a new authorized task with a distinct ID");
       return;
     }
-    ctx.executionGateApproved = false;
   }
   const waves = taskGraphWaves(taskStates);
   ctx.state.waves = waves.length;
@@ -469,18 +449,24 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
 async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<void> {
   if (!ctx.options.commit) return;
   const task = getTask(ctx.state, taskId);
-  if (task.readOnly || ctx.state.goalReview?.needsVerification) return;
+  if (task.readOnly || task.published === true || ctx.state.goalReview?.needsVerification) return;
+  task.published = false;
+  persist(ctx);
   const hook = ctx.options.gitCommit ?? (() => defaultGitCommit(ctx, task));
   let outcome: { hash?: string; error?: string; skipped?: boolean };
   try {
-    outcome = await hook({ task, state: ctx.state, cwd: ctx.state.cwd, runId: ctx.state.runId });
+    outcome = await runWithTimeout(ctx, async signal => hook({
+      signal, task, state: ctx.state, cwd: ctx.state.cwd, runId: ctx.state.runId,
+    }), "commit");
   } catch (error) {
     outcome = { error: error instanceof Error ? error.message : String(error) };
   }
+  const noChanges = !ctx.options.gitCommit && outcome.skipped && !outcome.error;
+  task.published = !!(noChanges || (outcome.hash?.trim() && !outcome.error && !outcome.skipped));
   ctx.state.gitCommits.push({ taskId, ...outcome });
   recordEvent(ctx, {
-    type: outcome.hash ? "task_committed" : outcome.skipped ? "task_commit_skipped" : "task_commit_failed",
-    message: outcome.hash
+    type: task.published && outcome.hash ? "task_committed" : outcome.skipped ? "task_commit_skipped" : "task_commit_failed",
+    message: task.published && outcome.hash
       ? `committed task ${taskId} as ${outcome.hash}`
       : outcome.skipped
         ? `commit skipped for task ${taskId}`
@@ -516,7 +502,12 @@ function defaultGitCommit(ctx: EngineContext, task: GoalTaskState) {
   if (files.some((file) => baseline.dirty.has(path.resolve(cwd, file)))) {
     return { skipped: true, error: "task overlaps pre-existing changes" };
   }
-  if (!files.length) return { skipped: true, error: "no changed files in declared task scope" };
+  const declared = new Set(files.map(file => path.resolve(cwd, file)));
+  if ([...dirty].some(file => !declared.has(file) && !baseline.dirty.has(file) &&
+      !file.startsWith(path.resolve(runDir) + path.sep))) {
+    return { skipped: true, error: "new changes outside declared task scope" };
+  }
+  if (!files.length) return { skipped: true };
   // --only leaves unrelated index entries intact. New files need an index entry first.
   const added = gitOutput(cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", ...files).split("\0").filter(Boolean);
   if (added.length) gitOutput(cwd, "add", "--intent-to-add", "--", ...added);
@@ -572,13 +563,13 @@ async function approveExecution(ctx: EngineContext, taskId: string): Promise<voi
   }
 }
 
-async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void> {
+async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () => void): Promise<void> {
   let task = getTask(ctx.state, taskId);
-  task.tier = computeTierForTask(task);
-  if (!ctx.executionGateApproved && ctx.options.approvalGate) {
-    await approveExecution(ctx, taskId);
-    if (ctx.state.status !== "running") return;
+  if (task.turns >= ctx.state.limits.maxTurnsPerTask) {
+    stopWith(ctx,"budget_exhausted","turn budget exhausted before worker for " + taskId);
+    return;
   }
+  task.tier = computeTierForTask(task);
   if (!task.readOnly && ctx.options.commit && !ctx.options.gitCommit && ctx.commitBaseline?.taskId !== taskId) {
     ctx.commitBaseline = undefined;
     if (!task.workerAttempts) {
@@ -628,7 +619,11 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
   try {
     workerResult = await runWithTimeout(
       ctx,
-      signal => executeWorkerTask({ ...workerRequest, signal }, ctx.options.runners.worker),
+      signal => executeWorkerTask({ ...workerRequest, signal }, async req => {
+        const raw = await ctx.options.runners.worker(req);
+        if (raw.status !== undefined || (raw.text && parseTaskResultBlock(raw.text))) return raw;
+        return {...raw, status:"failed", error:raw.error || "Missing TASK_RESULT status", errorCode:"tool_protocol", retryable:false};
+      }),
       "worker",
     );
   } catch (error) {
@@ -662,8 +657,13 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     result: workerResult,
     recordedAt: nowIso(ctx),
   });
+  const savedEvidence = ctx.state as RecoverableGoalState;
+  if (savedEvidence.strictEvidence) {
+    savedEvidence.evidence ??= {};
+    savedEvidence.evidence[`${taskId}:worker-attempt:${task.workerAttempts}`] = createHash("sha256").update(readFileSync(workerArtifact)).digest("hex");
+  }
   if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
-  if (task.turns >= ctx.state.limits.maxTurnsPerTask && workerResult.status !== "done") {
+  if (task.turns >= ctx.state.limits.maxTurnsPerTask && !workerSucceeded(workerResult)) {
     stopWith(ctx,"budget_exhausted","turn budget exhausted for " + taskId);
     return;
   }
@@ -675,7 +675,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     return;
   }
 
-  if (workerResult.status !== "done") {
+  if (!workerSucceeded(workerResult)) {
     const workerFailure = classifyFailure(workerResult.error ?? workerResult.summary, workerResult.timedOut);
     if (workerResult.model && workerResult.status === "failed" && (workerResult as { errorCode?: string }).errorCode === undefined) {
       ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), failure: true, quotaExhausted: workerFailure.code === "quota_exhausted" });
@@ -747,6 +747,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
     return;
   }
 
+  reviewing();
   await reviewWorkerResult(ctx, taskId, workerResult, workerArtifact);
 }
 
@@ -781,7 +782,7 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   try {
     review=await runWithTimeout(ctx,signal=>reviewAttempts<ReviewResult>({
       role:"reviewer",config:ctx.config.retry,signal,remaining,failed,
-      execute:previousFailure=>runIndependentReview({...reviewerRequest,signal,previousFailure,remainingTurns:remaining()},ctx.options.runners.reviewer),
+      execute:previousFailure=>runIndependentReview({...reviewerRequest,signal,previousFailure,remainingTurns:remaining()},async req=>guardedResult(await ctx.options.runners.reviewer(req))),
       onRetry:(notice,prior)=>{
         addTurns(ctx,getTask(ctx.state,taskId),prior.turns);
         recordEvent(ctx,{type:"reviewer_retry",taskId,message:"Rotating independent reviewer",details:{...notice}});
@@ -805,6 +806,11 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
     review,
     recordedAt: nowIso(ctx),
   });
+  const savedEvidence = ctx.state as RecoverableGoalState;
+  if (savedEvidence.strictEvidence) {
+    savedEvidence.evidence ??= {};
+    savedEvidence.evidence[`${taskId}:review:${task.workerAttempts}`] = createHash("sha256").update(readFileSync(reviewArtifact)).digest("hex");
+  }
   if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
   if (checkAbort(ctx, "after review")) {
     persist(ctx);
@@ -815,6 +821,13 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
     ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
   }
   if (review.decision === "pass") {
+    await commitTaskIfEnabled(ctx, taskId);
+    if (checkAbort(ctx, "after commit")) return;
+    if (getTask(ctx.state,taskId).published === false) {
+      transition(ctx, { type:"task_blocked", taskId, reason:"reviewed changes were not published" });
+      stopWith(ctx,"blocked","Commit not published for task " + taskId);
+      return;
+    }
     transition(ctx, { type: "task_review_passed", taskId, review });
     recordEvent(ctx, {
       type: "task_review_passed",
@@ -823,7 +836,6 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
       details: { artifact: reviewArtifact, model: review.model, thinkingLevel: review.thinkingLevel },
     });
     persist(ctx);
-    await commitTaskIfEnabled(ctx, taskId);
     return;
   }
 
@@ -901,7 +913,7 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   try {
     review=await runWithTimeout(ctx,signal=>reviewAttempts<GoalReviewResult>({
       role:"goal-reviewer",config:ctx.config.retry,signal,
-      execute:previousFailure=>runGoalReview({...request,signal,previousFailure},ctx.options.runners.goalReviewer),
+      execute:previousFailure=>runGoalReview({...request,signal,previousFailure},async req=>guardedResult(await ctx.options.runners.goalReviewer(req))),
       failed:error=>({decision:"failed",summary:error,error,remainingWork:[],replanScope:"targeted",turns:1}),
       onRetry:(notice,prior)=>{
         addTurns(ctx,undefined,prior.turns);
@@ -990,26 +1002,15 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
 // The workspace is shared: only explicitly restricted inspection tasks may overlap.
 // Each task transition is synchronous. Project its own phase before validation,
 // because the last checkpoint phase can describe a different reader.
-async function runReaders(ctx: EngineContext, firstId: string): Promise<void> {
-  await approveExecution(ctx,firstId);
-  const active = new Map<string,Promise<{id:string; error?:unknown}>>();
-  const attempted = new Set<string>();
-  try {
-    while (ctx.state.status === "running" && !ctx.controller?.isPaused() && !checkAbort(ctx,"readers")) {
-      for (const task of eligibleTasks(ctx.state.tasks)) {
-        if (active.size >= ctx.config.team.maxConcurrency) break;
-        if (!task.readOnly || attempted.has(task.id)) continue;
-        attempted.add(task.id);
-        active.set(task.id, executeOneTask(ctx,task.id).then(()=>({id:task.id}),error=>({id:task.id,error})));
-      }
-      if (!active.size) break;
-      const done = await Promise.race(active.values());
-      active.delete(done.id);
-      if ("error" in done) throw done.error;
-    }
-  } finally {
-    await Promise.allSettled(active.values());
-  }
+async function runBatch(ctx: EngineContext, first: GoalTaskState): Promise<void> {
+  await approveExecution(ctx,first.id);
+  await dispatch({
+    limit: first.readOnly ? ctx.config.team.maxConcurrency : 1,
+    reviewers: first.readOnly ? ctx.config.rateLimits.maxReviewers ?? 2 : 0,
+    checkpoint: () => ctx.state.status === "running" && !ctx.controller?.isPaused() && !checkAbort(ctx,"execution"),
+    ready: () => first.readOnly ? eligibleTasks(ctx.state.tasks).filter(task => task.readOnly) : [first],
+    execute: (task, reviewing) => executeOneTask(ctx,task.id,reviewing),
+  });
 }
 
 async function runLoop(ctx: EngineContext): Promise<void> {
@@ -1032,6 +1033,10 @@ async function runLoop(ctx: EngineContext): Promise<void> {
       return;
     }
     if (checkControl(ctx, "loop")) return;
+    if (ctx.state.tasks.some(task => task.published === false)) {
+      stopWith(ctx,"blocked","Unconfirmed publication; inspect checkout before continuing");
+      return;
+    }
 
     if (ctx.state.phase === "plan") {
       await handlePlanning(ctx, false);
@@ -1055,7 +1060,7 @@ async function runLoop(ctx: EngineContext): Promise<void> {
         }
         const saved = JSON.parse(readFileSync(file, "utf8"));
         if (saved.taskId !== interrupted.id || saved.attempt !== interrupted.workerAttempts ||
-            saved.result?.status !== "done" || typeof saved.result.summary !== "string") {
+            !saved.result || !workerSucceeded(saved.result) || typeof saved.result.summary !== "string") {
           throw new GoalStateError("Worker artifact does not match interrupted review");
         }
         ctx.state.phase = "review";
@@ -1099,8 +1104,7 @@ async function runLoop(ctx: EngineContext): Promise<void> {
         continue;
       }
       const next = eligible.find((task) => task.status === "rework") ?? eligible[0];
-      if (next.readOnly) await runReaders(ctx,next.id);
-      else await executeOneTask(ctx, next.id);
+      await runBatch(ctx, next);
       continue;
     }
     if (ctx.state.phase === "goal_review") {
@@ -1182,6 +1186,8 @@ async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
     maxDurationMs: options.maxDurationMs,
     taskTimeoutMs: options.taskTimeoutMs,
   });
+  const workspace = workspaceIdentity(cwd);
+  Object.assign(state, {workspace, initialWorkspaceBase: workspace.base ?? null, taskGraphDigest:goalGraphDigest(state), strictEvidence:true, evidence:{}});
   store.init();
   store.saveAll(state);
   const ctx: EngineContext = {
@@ -1198,8 +1204,114 @@ async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
   return executeGoal(ctx);
 }
 
+function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeGoalOptions): void {
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  if (path.resolve(state.cwd) !== cwd || path.resolve(state.runDir) !== store.paths.runDir ||
+      (options.runId && state.runId !== options.runId) || state.goal !== options.goal) {
+    throw new GoalStateError("goal checkpoint run or workspace identity mismatch");
+  }
+  try {
+    if (realpathSync(state.cwd) !== realpathSync(cwd)) throw new Error("workspace path mismatch");
+    validateTaskGraph(state.tasks);
+    if (state.tasks.length) taskGraphWaves(state.tasks);
+    for (const task of state.tasks) {
+      for (const name of task.predictedFiles) assertCheckpointPath(cwd, path.resolve(cwd, name));
+    }
+  } catch (error) { throw new GoalStateError(`invalid goal checkpoint graph or path: ${(error as Error).message}`); }
+  const saved = state as RecoverableGoalState;
+  const legacySchema = state.schemaVersion === LEGACY_GOAL_STATE_SCHEMA_VERSION;
+  const hasEvidenceFields = saved.strictEvidence !== undefined || saved.evidence !== undefined;
+  if (legacySchema) {
+    // Version 1 cannot authenticate an executed write. Its safe migration
+    // envelope is an unstarted graph without any 0.2 metadata or task attempts.
+    if (hasEvidenceFields || saved.workspace || saved.workspaceSnapshot || saved.taskGraphDigest || saved.initialWorkspaceBase !== undefined ||
+        state.tasks.some(t => t.status !== "pending" || t.workerAttempts !== 0)) {
+      throw new GoalStateError("legacy Goal checkpoint contains unproven executed work");
+    }
+  } else if (saved.strictEvidence !== true || !saved.evidence || typeof saved.evidence !== "object" || Array.isArray(saved.evidence)) {
+    throw new GoalStateError("Goal checkpoint evidence policy is missing or invalid");
+  }
+  const snapshot = workspaceSnapshot(cwd, store.paths.runDir);
+  if (legacySchema) {
+    if (!snapshot || snapshot.dirty) throw new GoalStateError("legacy checkpoint lacks a clean workspace snapshot for safe migration");
+    saved.schemaVersion = GOAL_STATE_SCHEMA_VERSION;
+    saved.strictEvidence = true;
+    saved.evidence = {};
+    const migratedWorkspace = workspaceIdentity(cwd);
+    saved.workspace = migratedWorkspace;
+    saved.initialWorkspaceBase = migratedWorkspace.base ?? null;
+    saved.workspaceSnapshot = snapshot;
+    saved.taskGraphDigest = goalGraphDigest(state);
+  }
+  const expectedWorkspace = saved.workspace;
+  if (!expectedWorkspace) throw new GoalStateError("goal checkpoint workspace identity is missing");
+  if (saved.initialWorkspaceBase !== (expectedWorkspace.base ?? null)) throw new GoalStateError("goal fixed baseline mismatch");
+  try { verifyWorkspaceIdentity(expectedWorkspace, cwd); }
+  catch (error) { throw new GoalStateError(`goal checkpoint workspace mismatch: ${(error as Error).message}`); }
+  if (saved.taskGraphDigest !== goalGraphDigest(state)) throw new GoalStateError("goal checkpoint task graph digest mismatch");
+  if (!snapshot || !saved.workspaceSnapshot || JSON.stringify(snapshot) !== JSON.stringify(saved.workspaceSnapshot)) {
+    throw new GoalStateError("goal workspace changed since checkpoint");
+  }
+  const artifact = (task: GoalTaskState, kind: string) => {
+    const file = store.workerArtifactPath(task.id, task.workerAttempts).replace(/worker-attempt-\d+\.json$/, `${kind}-${task.workerAttempts}.json`);
+    try {
+      assertCheckpointPath(store.paths.runDir, file);
+      const content = readFileSync(file);
+      if (saved.strictEvidence && saved.evidence?.[`${task.id}:${kind}:${task.workerAttempts}`] !== createHash("sha256").update(content).digest("hex")) {
+        throw new Error("artifact digest mismatch");
+      }
+      return JSON.parse(content.toString("utf8"));
+    } catch (error) { throw new GoalStateError(`missing or invalid ${kind} evidence for ${task.id}: ${(error as Error).message}`); }
+  };
+  for (const task of state.tasks) {
+    const reviewing = task.status === "reviewing" && task.lastWorkerStatus === "done";
+    const retryingReview = task.status === "blocked" && task.lastWorkerStatus === "done" && task.lastReview?.decision === "failed" && reviewFailure(task.lastReview).retryable;
+    if (task.status === "completed" || reviewing || retryingReview) {
+      const worker = artifact(task, "worker-attempt");
+      if (worker.taskId !== task.id || worker.attempt !== task.workerAttempts || !worker.result || !workerSucceeded(worker.result)) throw new GoalStateError(`invalid worker evidence for ${task.id}`);
+      if (task.status === "completed") {
+        const savedReview = artifact(task, "review");
+        const review = task.lastReview;
+        if (!review || savedReview.taskId !== task.id || savedReview.attempt !== task.workerAttempts ||
+            JSON.stringify(savedReview.review) !== JSON.stringify(review) || review.decision !== "pass" || review.error ||
+            !Array.isArray(review.criteria) || review.criteria.length !== task.acceptanceCriteria.length ||
+            task.acceptanceCriteria.some(c => review.criteria.filter(r => r.criterion === c && r.passed && typeof r.evidence === "string" && r.evidence.trim()).length !== 1) || task.published === false) {
+          throw new GoalStateError(`invalid review or publication evidence for ${task.id}`);
+        }
+        if (task.published === true) {
+          const publication = state.gitCommits.find(c => c.taskId === task.id && !c.error && (c.hash || c.skipped));
+          if (!publication || (publication.hash && (!/^[0-9a-f]{40,64}$/.test(publication.hash) ||
+              spawnSync("git", ["merge-base", "--is-ancestor", publication.hash, "HEAD"], {cwd}).status !== 0))) throw new GoalStateError(`invalid commit evidence for ${task.id}`);
+        }
+      }
+      continue;
+    }
+    if (task.workerAttempts > 0) {
+      const prior = artifact(task, "worker-attempt");
+      if (prior.taskId !== task.id || prior.attempt !== task.workerAttempts || prior.result?.status !== "failed" || prior.result?.beforeTools !== true) {
+        throw new GoalStateError(`cannot replay unproven worker ${task.id}`);
+      }
+    }
+  }
+  for (const task of state.tasks.filter(t => t.status === "completed")) {
+    if (task.dependencies.some(id => !state.tasks.some(t => t.id === id && t.status === "completed" && t.published !== false))) throw new GoalStateError(`unpublished dependency for ${task.id}`);
+  }
+  const cannotExecute = state.tasks.length > 0 && taskGraphWaves(state.tasks).length > options.config.budgets.maxWaves;
+  // A non-Git directory has no clean index: the verified content digest above is its baseline.
+  if (!cannotExecute && snapshot.head !== "no-git" && snapshot.dirty && state.tasks.some(t => t.status !== "completed" && t.status !== "reviewing" && !t.readOnly)) {
+    throw new GoalStateError("dirty workspace cannot safely resume writable tasks");
+  }
+}
+
+async function withGoalRecoveryLock<T>(options: ResumeGoalOptions, work: () => Promise<T>): Promise<T> {
+  const store = new GoalStore({cwd:options.cwd ?? process.cwd(), runId:options.runId ?? "resumed", config:options.config, runDir:options.runDir});
+  store.loadState();
+  const release = lockCheckpoint(store.paths.runDir);
+  try { return await work(); } finally { release(); }
+}
+
 export async function continueGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
-  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => continueGoalLocked(options), options.controller);
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => withGoalRecoveryLock(options, () => continueGoalLocked(options)), options.controller);
 }
 
 async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResult> {
@@ -1211,6 +1323,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     runDir: options.runDir,
   });
   let state = store.loadState();
+  verifyGoalRecovery(store, state, options);
   if (state.status === "complete") {
     throw new GoalStateError("cannot continue a completed goal");
   }
@@ -1272,7 +1385,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
 }
 
 export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
-  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => resumeGoalLocked(options), options.controller);
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => withGoalRecoveryLock(options, () => resumeGoalLocked(options)), options.controller);
 }
 
 async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResult> {
@@ -1284,6 +1397,7 @@ async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResu
     runDir: options.runDir,
   });
   let state = store.loadState();
+  verifyGoalRecovery(store, state, options);
   if (isTerminalGoalStatus(state.status)) {
     throw new GoalStateError(`cannot resume terminal goal with status ${state.status}`);
   }

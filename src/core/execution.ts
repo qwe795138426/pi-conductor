@@ -15,6 +15,124 @@ export class RunExecution {
 
   bind<Request extends { signal?: AbortSignal }, Result>(role: Role, run: Runner<Request,Result>): Runner<Request,Result> {
     const {pool} = roles[role];
-    return request => this.resources.run(pool,this.runId,request.signal,()=>run(request));
+    return request => this.resources.run(pool, this.runId, request.signal, async () => {
+      request.signal?.throwIfAborted();
+      const result = await run(request);
+      request.signal?.throwIfAborted();
+      return result;
+    });
+  }
+}
+
+interface Node { id: string; dependencies: readonly string[] }
+interface Checkpoint extends Node { status: string; published?: boolean }
+
+// Legacy checkpoints had only completed. Isolated producers explicitly withhold
+// publication until integration into the target checkout has been confirmed.
+export function published(task: Checkpoint): boolean {
+  return task.status === "completed" && task.published !== false;
+}
+
+export function allPublished(tasks: readonly Checkpoint[]): boolean {
+  return tasks.length > 0 && tasks.every(published);
+}
+
+export function descendants<T extends Node>(tasks: readonly T[], failed: ReadonlySet<string>): T[] {
+  const children = new Map<string, string[]>();
+  for (const task of tasks) for (const id of task.dependencies) {
+    if (!children.has(id)) children.set(id, []);
+    children.get(id)!.push(task.id);
+  }
+  const blocked = new Set(failed);
+  for (const id of blocked) for (const child of children.get(id) ?? []) blocked.add(child);
+  return tasks.filter(task => blocked.has(task.id) && !failed.has(task.id));
+}
+
+export function frontier<T extends Checkpoint>(tasks: readonly T[]) {
+  const available = new Set(tasks.filter(published).map(t => t.id));
+  const failed = new Set(tasks.filter(t => ["blocked", "failed", "escalated", "cancelled"].includes(t.status)).map(t => t.id));
+  const pending = tasks.filter(t => t.status === "pending" || t.status === "rework");
+  return {
+    ready: pending.filter(t => t.dependencies.every(id => available.has(id))),
+    blocked: failed.size ? descendants(pending, failed) : [],
+  };
+}
+
+// A dispatch pass admits each ID once. Re-read checkpoints after each settlement:
+// Goal replaces its state on transitions; Team publishes serially after review.
+export async function dispatch<T extends Node>(options: {
+  limit: number;
+  reviewers?: number;
+  checkpoint: () => boolean | Promise<boolean>;
+  ready: () => T[];
+  execute: (task: T, reviewing: () => void) => Promise<void>;
+  settle?: (task: T) => Promise<boolean>;
+}): Promise<void> {
+  const admitted = new Set<string>();
+  const reviewing = new Set<string>();
+  const active = new Map<string, Promise<{task:T; error?:unknown}>>();
+  let wake: (() => void) | undefined;
+  try {
+    while (await options.checkpoint()) {
+      for (const task of options.ready()) {
+        if (active.size - Math.min(reviewing.size, options.reviewers ?? 0) >= options.limit) break;
+        if (admitted.has(task.id)) continue;
+        admitted.add(task.id);
+        active.set(task.id, options.execute(task, () => {
+          reviewing.add(task.id);
+          wake?.();
+        }).then(() => ({task}), error => ({task,error})));
+      }
+      if (!active.size) break;
+      const shift = new Promise<undefined>(resolve => { wake = () => resolve(undefined); });
+      const next = await Promise.race([...active.values(), shift]);
+      wake = undefined;
+      if (!next) continue;
+      active.delete(next.task.id);
+      reviewing.delete(next.task.id);
+      if ("error" in next) throw next.error;
+      if (options.settle && (!await options.checkpoint() || !await options.settle(next.task))) break;
+    }
+  } finally {
+    await Promise.allSettled(active.values());
+  }
+}
+
+// Install cancellation before invoking user code, including synchronous hooks.
+export async function withDeadline<T>(options: {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  timeout: () => Error;
+  cancelled: () => Error;
+  subscribe?: (cancel: () => void) => (() => void) | undefined;
+}, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const {signal, timeoutMs} = options;
+  if (signal?.aborted) throw options.cancelled();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const cancel = () => controller.abort(signal?.reason ?? options.cancelled());
+  try {
+    const interrupted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {once:true});
+    });
+    signal?.addEventListener("abort", cancel, {once:true});
+    unsubscribe = options.subscribe?.(cancel);
+    if (timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => controller.abort(options.timeout()), timeoutMs);
+    }
+    const result = await Promise.race([interrupted, Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return start(controller.signal);
+    })]);
+    controller.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (signal?.aborted) throw options.cancelled();
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    unsubscribe?.();
   }
 }

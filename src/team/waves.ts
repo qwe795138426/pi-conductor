@@ -1,4 +1,5 @@
-import { normalizeTaskGraph, TaskGraphError } from "../goal/graph.ts";
+import { descendants } from "../core/execution.ts";
+import { normalizeTaskGraph, TaskGraphError, taskGraphWaves, validateTaskGraph } from "../goal/graph.ts";
 import type { GoalTask } from "../goal/types.ts";
 import type { TeamTask } from "./types.ts";
 
@@ -52,38 +53,13 @@ export function normalizeTeamTasks(input: unknown): TeamTask[] {
  * the original task order so scheduling is deterministic.
  */
 export function computeTeamWaves(tasks: readonly TeamTask[]): TeamTask[][] {
-  if (tasks.length === 0) return [];
-  const byId = new Map<string, TeamTask>();
-  const order = new Map<string, number>();
-  tasks.forEach((task, index) => {
-    if (byId.has(task.id)) throw new TeamGraphError(`duplicate task id: ${task.id}`);
-    byId.set(task.id, task);
-    order.set(task.id, index);
-  });
-  for (const task of tasks) {
-    for (const dependency of task.dependencies) {
-      if (dependency === task.id) throw new TeamGraphError(`task ${task.id} cannot depend on itself`);
-      if (!byId.has(dependency)) throw new TeamGraphError(`task ${task.id} depends on unknown task ${dependency}`);
-    }
+  try {
+    validateTaskGraph(tasks);
+    return taskGraphWaves(tasks) as TeamTask[][];
+  } catch (error) {
+    if (error instanceof TaskGraphError) throw new TeamGraphError(error.message);
+    throw error;
   }
-
-  const completed = new Set<string>();
-  const remaining = new Set(byId.keys());
-  const waves: TeamTask[][] = [];
-  while (remaining.size > 0) {
-    const ready = tasks.filter((task) => remaining.has(task.id) && task.dependencies.every((dep) => completed.has(dep)));
-    if (ready.length === 0) {
-      const pending = [...remaining].join(", ");
-      throw new TeamGraphError(`task graph has a dependency cycle or unresolved dependencies: ${pending}`);
-    }
-    ready.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
-    waves.push(ready);
-    for (const task of ready) {
-      completed.add(task.id);
-      remaining.delete(task.id);
-    }
-  }
-  return waves;
 }
 
 export interface TeamWavePlan {
@@ -128,17 +104,5 @@ export async function mapWithConcurrency<T, R>(
 
 /** Return ids of tasks that transitively depend on any of `failedIds`. */
 export function dependentTaskIds(tasks: readonly TeamTask[], failedIds: ReadonlySet<string>): string[] {
-  const blocked = new Set<string>(failedIds);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const task of tasks) {
-      if (blocked.has(task.id)) continue;
-      if (task.dependencies.some((dependency) => blocked.has(dependency))) {
-        blocked.add(task.id);
-        changed = true;
-      }
-    }
-  }
-  return tasks.filter((task) => blocked.has(task.id) && !failedIds.has(task.id)).map((task) => task.id);
+  return descendants(tasks, failedIds).map(task => task.id);
 }

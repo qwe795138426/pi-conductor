@@ -2,18 +2,19 @@ import path from "node:path";
 import { existsSync } from "node:fs";
 import { reviewTierForTask } from "../goal/graph.ts";
 import { runIndependentReview } from "../goal/reviewer.ts";
-import { runAttempts, failureOf } from "../core/recovery.ts";
+import { allPublished, dispatch, frontier, published, withDeadline } from "../core/execution.ts";
+import { runAttempts, failureOf, chargedTurns, workerSucceeded, guardedResult } from "../core/recovery.ts";
 import { reviewAttempts } from "../goal/review-retry.ts";
 import type { ReviewResult } from "../goal/types.ts";
 import { taskCategory } from "../model-router.ts";
-import { withCheckoutLock } from "../checkout-lock.ts";
+import { lockCheckpoint, withCheckoutLock, workspaceIdentity } from "../checkout-lock.ts";
 
 import { formatProgressMessage } from "../progress.ts";
 import { resolveCapabilityGrants } from "../session.ts";
 import type { RoleGrants, RunProgressUpdate } from "../types.ts";
 import { mergeTaskBranches } from "./merge.ts";
 import { SteeringMailbox } from "./steering.ts";
-import { TeamStore, createTeamRunId, validateTeamRunId } from "./store.ts";
+import { TeamStore, createTeamRunId, teamGraphDigest, teamRunPolicyDigest, validateTeamRunId, type RecoverableTeamState } from "./store.ts";
 import {
   TEAM_STATE_SCHEMA_VERSION,
   DEFAULT_TEAM_TASK_TIMEOUT_MS,
@@ -114,14 +115,36 @@ export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
   return withCheckoutLock(root, options.signal, () => runTeamLocked(options), options.controller);
 }
 
-async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
+export type ResumeTeamOptions = Omit<TeamRunOptions, "tasks" | "runId"> & { runId: string };
+
+/** Resume an interrupted or paused run without replaying an uncertain worker. */
+export async function resumeTeam(options: ResumeTeamOptions): Promise<TeamRunResult> {
+  return recoverTeam(options, "resume");
+}
+
+/** Explicitly continue a failed or blocked run; only never-started tasks can run. */
+export async function continueTeam(options: ResumeTeamOptions): Promise<TeamRunResult> {
+  return recoverTeam(options, "continue");
+}
+
+async function recoverTeam(options: ResumeTeamOptions, mode: "resume" | "continue"): Promise<TeamRunResult> {
+  const root = options.repoRoot ?? options.cwd ?? process.cwd();
+  return withCheckoutLock(root, options.signal, async () => {
+    const store = new TeamStore({repoRoot:root, runId:options.runId, config:options.config, runDir:options.runDir, artifactRoot:options.artifactRoot});
+    // Loading and path validation precede even the creation of the recovery lock.
+    store.loadState();
+    const release = lockCheckpoint(store.runDir);
+    try { return await runTeamLocked({...options, tasks: []}, mode); }
+    finally { release(); }
+  }, options.controller);
+}
+
+async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | "continue"): Promise<TeamRunResult> {
   const now = options.now ?? (() => new Date());
   const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? process.cwd());
   if (options.config.review.requireIndependentReview && !options.reviewer) {
     throw new TeamEngineError("Independent review required: provide a reviewer for a custom Team worker");
   }
-  const tasks = normalizeTeamTasks(options.tasks);
-  const wavePlans = planTeamWaves(tasks);
   const config = options.config;
   if (options.readOnly && (options.worktrees || options.autoCommit || options.baseRef)) {
     throw new TeamEngineError("readOnly inspects the live directory; omit worktrees, autoCommit and baseRef");
@@ -141,27 +164,52 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     artifactRoot: options.artifactRoot,
   });
 
-  if (existsSync(store.statePath)) throw new Error("Team run already exists: " + runId);
+  let restored: RecoverableTeamState | undefined;
+  if (recoveryMode) {
+    restored = store.loadState() as RecoverableTeamState;
+    if (restored.status === "complete") throw new TeamEngineError("cannot recover a completed team run");
+    if (recoveryMode === "resume" && restored.status !== "running") throw new TeamEngineError(`use continueTeam for ${restored.status} checkpoints`);
+    if (recoveryMode === "continue" && restored.status === "running") throw new TeamEngineError("use resumeTeam for interrupted or paused checkpoints");
+    if (restored.worktrees !== worktreesEnabled || Boolean(restored.readOnly) !== Boolean(options.readOnly)) throw new TeamEngineError("recovery workspace mode mismatch");
+    store.verifyCheckpoint(restored, config.team.worktreeRoot);
+    const policy = restored.runPolicy!;
+    if (policy.independentReviewRequired !== config.review.requireIndependentReview) {
+      throw new TeamEngineError("recovery review policy differs from the original run");
+    }
+    if (Boolean(options.approvalGate) !== policy.approvalRequired) {
+      throw new TeamEngineError(policy.approvalRequired ? "recovery requires the original approval gate" : "recovery approval gate policy mismatch");
+    }
+    if (Boolean(options.reviewer) !== policy.reviewRequired) {
+      throw new TeamEngineError(policy.reviewRequired ? "recovery requires the original reviewer" : "recovery reviewer policy mismatch");
+    }
+    if (options.baseRef && tryResolveHead(repoRoot, options.baseRef) !== restored.baseRef) throw new TeamEngineError("requested recovery baseline mismatch");
+    for (const task of restored.tasks) {
+      if (task.status !== "completed" && task.attempts !== 0) throw new TeamEngineError(`cannot replay interrupted or failed worker ${task.id}`);
+      if (task.status !== "completed" && task.status !== "pending" && task.status !== "blocked") throw new TeamEngineError(`unsafe task state for recovery: ${task.id}`);
+    }
+  } else if (existsSync(store.statePath)) throw new Error("Team run already exists: " + runId);
+  const tasks = normalizeTeamTasks(restored?.tasks ?? options.tasks);
+  const wavePlans = planTeamWaves(tasks);
   const taskStateById = new Map<string, TeamTaskState>();
-  const taskStateList: TeamTaskState[] = tasks.map((task) => {
+  const taskStateList: TeamTaskState[] = restored?.tasks ?? tasks.map((task) => {
     const waveIndex = wavePlans.findIndex((wave) => wave.tasks.some((item) => item.id === task.id));
-    const state: TeamTaskState = {
-      ...task,
-      status: "pending",
-      waveIndex,
-      attempts: 0,
-      turns: 0,
-    };
-    taskStateById.set(task.id, state);
-    return state;
+    return { ...task, status: "pending", waveIndex, attempts: 0, turns: 0 };
   });
+  for (const task of taskStateList) {
+    taskStateById.set(task.id, task);
+    if (restored && task.status !== "completed") {
+      task.status = "pending";
+      task.error = undefined;
+      task.completedAt = undefined;
+    }
+  }
   const waveStates: TeamWaveState[] = wavePlans.map((wave, index) => ({
     index,
     taskIds: wave.tasks.map((task) => task.id),
-    status: "pending",
+    status: wave.tasks.every(task => taskStateById.get(task.id)?.status === "completed") ? "completed" : "pending",
   }));
 
-  const state: TeamState = {
+  const state: TeamState = restored ?? {
     schemaVersion: TEAM_STATE_SCHEMA_VERSION,
     runId,
     repoRoot,
@@ -184,6 +232,15 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     events: [],
     steering: [],
   };
+  const recoveredFrom = restored?.paused && restored.status === "running" ? "paused" : restored?.status === "running" ? "interrupted" : restored?.status;
+  if (restored) {
+    restored.paused = false;
+    state.status = "running";
+    state.phase = "init";
+    state.error = undefined;
+    state.waves = waveStates;
+    state.limits = { maxWaves, maxConcurrency: effectiveConcurrency, taskTimeoutMs, maxTurnsPerTask: config.budgets.maxTurnsPerTask };
+  }
 
   const notifyProgress = (input: { type: string; taskId?: string; waveIndex?: number; details?:Record<string,unknown> }): void => {
     const callback = options.onProgress;
@@ -318,41 +375,13 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
   };
 
   const runWorkerWithTimeout = async <T>(start: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> => {
-    const attempt = new AbortController();
-    const finiteTimeout = Number.isFinite(taskTimeoutMs) && taskTimeoutMs > 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let cleanupAbort: (() => void) | undefined;
-    try {
-      return await Promise.race([
-        start(attempt.signal),
-        new Promise<never>((_, reject) => {
-          if (finiteTimeout) {
-            timer = setTimeout(() => {
-              const error = new TeamTimeoutError(label + " timed out after " + taskTimeoutMs + "ms");
-              reject(error);
-              attempt.abort(error);
-            }, taskTimeoutMs);
-          }
-          const onAbort = () => {
-            const error = new TeamAbortedError(cancellationReason());
-            reject(error);
-            attempt.abort(options.signal?.reason ?? error);
-          };
-          options.signal?.addEventListener("abort", onAbort, { once: true });
-          const unsubscribe = controller?.onEvent?.((event) => {
-            if (event.type === "cancel") onAbort();
-          });
-          cleanupAbort = () => {
-            options.signal?.removeEventListener("abort", onAbort);
-            unsubscribe?.();
-          };
-          if (isCancelled()) onAbort();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      cleanupAbort?.();
-    }
+    if (isCancelled()) throw new TeamAbortedError(cancellationReason());
+    return withDeadline({
+      signal: mergeSignal,
+      timeoutMs: taskTimeoutMs,
+      timeout: () => new TeamTimeoutError(`${label} timed out after ${taskTimeoutMs}ms`),
+      cancelled: () => new TeamAbortedError(cancellationReason()),
+    }, start);
   };
 
   const waitApproval: NonNullable<TeamRunOptions["approvalGate"]> = async request => {
@@ -375,6 +404,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     }
     if (!pauseRecorded) {
       pauseRecorded = true;
+      (state as RecoverableTeamState).paused = true;
       recordEvent({ type: "team_paused", message: "team run paused" });
       persist();
     }
@@ -383,6 +413,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     }
     if (!isCancelled()) {
       pauseRecorded = false;
+      (state as RecoverableTeamState).paused = false;
       recordEvent({ type: "team_resumed", message: "team run resumed" });
       persist();
     }
@@ -402,7 +433,11 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
         recordEvent({type:"worktree_retained",waveIndex,taskId:taskState.id,message:"Uncommitted work retained at " + taskState.worktreePath});
         return;
       }
-      const integrated = taskState.merge?.status === "merged" || runGit(["merge-base", "--is-ancestor", "HEAD", tryResolveHead(repoRoot) ?? "invalid"], {cwd:taskState.worktreePath,allowFailure:true}).status === 0;
+      if (!taskState.branch || gitStdout(["symbolic-ref", "--short", "HEAD"], {cwd:taskState.worktreePath}) !== taskState.branch) {
+        recordEvent({type:"worktree_retained",waveIndex,taskId:taskState.id,message:"Changed worker branch; retaining checkout"});
+        return;
+      }
+      const integrated = runGit(["merge-base", "--is-ancestor", "HEAD", tryResolveHead(repoRoot) ?? "invalid"], {cwd:taskState.worktreePath,allowFailure:true}).status === 0;
       if (!integrated) recordEvent({type:"branch_retained",waveIndex,taskId:taskState.id,message:"Unmerged changes retained on " + taskState.branch});
       manager.cleanupWorktree(taskState.worktreePath, {
         branch: taskState.branch,
@@ -494,9 +529,10 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     }
 
     const initialSteering = mailbox.drainForTask(task.id, waveIndex);
-    const capabilities = taskCapabilities(options);
+    const inspectOnly = options.readOnly === true || task.readOnly === true;
+    const capabilities = taskCapabilities({...options, readOnly:inspectOnly});
     const request: TeamWorkerRequest = {
-      inspectOnly: options.readOnly === true,
+      inspectOnly,
       role: "worker",
       task,
       taskId: task.id,
@@ -557,7 +593,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       releaseLease?.();
     }
 
-    const turns = typeof result.turns === "number" && Number.isFinite(result.turns) && result.turns > 0 ? Math.floor(result.turns) : 1;
+    const turns = chargedTurns(result.turns);
     taskState.turns += turns;
     taskState.summary = result.summary ?? result.text?.trim().slice(0, 500);
     if (isCancelled()) {
@@ -574,7 +610,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       return;
     }
     if (result.model && result.status !== "blocked" && result.status !== "partial") {
-      const failure = Boolean(timedOut || result.timedOut || result.status === "failed");
+      const failure = !workerSucceeded(result);
       options.onOutcome?.({ modelRef: result.model, taskKind: taskCategory(task), success: !failure, failure, quotaExhausted: result.errorCode === "quota_exhausted" });
     }
     if (timedOut || result.timedOut) {
@@ -591,7 +627,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       persist();
       return;
     }
-    if (result.status !== "done") {
+    if (!workerSucceeded(result)) {
       taskState.status = result.status === "blocked" ? "blocked" : "failed";
       taskState.error = result.error ?? result.summary ?? `worker reported ${result.status}`;
       taskState.completedAt = now().toISOString();
@@ -632,7 +668,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       onReview();
       const artifact = store.writeTaskArtifact(task.id,"worker-result.json",result);
       const remaining = () => state.limits.maxTurnsPerTask-taskState.turns;
-      const charge = (turns?:number) => { taskState.turns += Number.isFinite(turns) && turns!>0 ? turns! : 1; };
+      const charge = (turns?:number) => { taskState.turns += chargedTurns(turns); };
       const failed = (error:string):ReviewResult => ({decision:"failed",summary:error,error,criteria:[],requiredChanges:[],turns:1});
       let review:ReviewResult;
       try {
@@ -644,7 +680,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
             remainingTurns:remaining(),acceptanceCriteria:task.acceptanceCriteria,workerStatus:result.status,
             workerSummary:taskState.summary,workerArtifactPaths:[artifact],freshContext:true,readOnly:true,
             allowedChecks:task.checks,signal,steering:initialSteering,timeoutMs:taskTimeoutMs,prompt:"",
-          },reviewer),
+          },async req=>guardedResult(await reviewer(req))),
           onRetry:(notice,prior)=>{
             charge(prior.turns);
             recordEvent({type:"reviewer_retry",taskId:task.id,waveIndex,message:"Rotating independent reviewer",details:{...notice}});
@@ -668,6 +704,17 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       recordEvent({type:"task_review_passed",taskId:task.id,waveIndex,message:"Independent review passed"});
     }
     if (worktreesEnabled && worktree) {
+      const branch = runGit(["symbolic-ref", "--short", "HEAD"], {cwd:worktree.path, allowFailure:true});
+      if (branch.status !== 0 || branch.stdout.trim() !== taskState.branch ||
+          (inspectOnly && (tryResolveHead(worktree.path) !== waveBaseRef ||
+            runGit(["status", "--porcelain", "--untracked-files=all", "-z"], {cwd:worktree.path}).stdout))) {
+        taskState.status = "blocked";
+        taskState.error = "Unexpected worker checkout or changes during inspection";
+        taskState.completedAt = now().toISOString();
+        recordEvent({type:"task_blocked",taskId:task.id,waveIndex,message:taskState.error});
+        persist();
+        return;
+      }
       if (task.predictedFiles.length && waveBaseRef) {
         const allowed = new Set([...task.predictedFiles, ...(task.generatedFiles ?? [])]);
         const changed = [
@@ -708,13 +755,16 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
         taskState.commit = tryResolveHead(worktree.path);
       }
     }
-    taskState.status = "completed";
-    taskState.completedAt = now().toISOString();
+    taskState.published = !worktreesEnabled;
+    if (!worktreesEnabled) {
+      taskState.status = "completed";
+      taskState.completedAt = now().toISOString();
+    }
     recordEvent({
-      type: "task_completed",
+      type: worktreesEnabled ? "task_prepared" : "task_completed",
       waveIndex,
       taskId: task.id,
-      message: `task ${task.id} completed`,
+      message: `task ${task.id} ${worktreesEnabled ? "prepared" : "completed"}`,
       details: {
         turns,
         branch: taskState.branch,
@@ -736,6 +786,12 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       result,
       capabilities,
     });
+    const saved = state as RecoverableTeamState;
+    saved.evidence ??= {};
+    saved.evidence[task.id] = {
+      worker: store.taskArtifactDigest(task.id, "worker.json"),
+      ...(reviewer ? {review:store.taskArtifactDigest(task.id, "review.json")} : {}),
+    };
     persist();
   };
 
@@ -746,32 +802,46 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       // whole runs in this process so concurrent agents cannot interleave writers.
       releaseSharedRepoLock = await acquireSharedRepoLock(repoRoot);
     }
+    let currentBaseRef: string | undefined;
+    const requestedBase = options.baseRef ?? "HEAD";
+    currentBaseRef = restored ? state.currentBaseRef : tryResolveHead(repoRoot, requestedBase);
+    if (!currentBaseRef && (worktreesEnabled || options.baseRef !== undefined)) {
+      throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}. Isolated worktrees require a commit. For a live directory omit baseRef and use readOnly:true for parallel inspection or worktrees:false for serial writes. Do not create a repository or commit without approval.`);
+    }
+    if (!restored) {
+      state.baseRef = currentBaseRef;
+      state.currentBaseRef = currentBaseRef;
+      Object.assign(state, {
+        workspace: workspaceIdentity(repoRoot),
+        initialBaseRef: currentBaseRef,
+        taskGraphDigest: teamGraphDigest(state.tasks),
+        reviewRequired: Boolean(options.reviewer),
+        approvalRequired: Boolean(options.approvalGate),
+        evidence: {},
+      });
+      const saved = state as RecoverableTeamState;
+      saved.runPolicy = {
+        version: 1,
+        approvalRequired: Boolean(options.approvalGate),
+        reviewRequired: Boolean(options.reviewer),
+        independentReviewRequired: config.review.requireIndependentReview,
+      };
+      saved.runPolicyDigest = teamRunPolicyDigest(saved as RecoverableTeamState & {initialBaseRef?: string});
+    }
     if (wavePlans.length > maxWaves) {
       state.status = "budget_exhausted";
       state.phase = "stopped";
       state.error = `wave budget exceeded: ${wavePlans.length} waves > maxWaves ${maxWaves}`;
-      recordEvent({
-        type: "team_budget_exhausted",
-        message: state.error,
-        details: { waves: wavePlans.length, maxWaves },
-      });
+      recordEvent({type:"team_budget_exhausted", message:state.error, details:{waves:wavePlans.length,maxWaves}});
       persist();
       return { state, runDir: store.runDir, statePath: store.statePath, eventsPath: store.eventsPath, reportPath: store.reportPath };
     }
-
-    let currentBaseRef: string | undefined;
-    const requestedBase = options.baseRef ?? "HEAD";
-    currentBaseRef = tryResolveHead(repoRoot, requestedBase);
-    if (!currentBaseRef && (worktreesEnabled || options.baseRef !== undefined)) {
-      throw new TeamEngineError(`cannot resolve base ref ${JSON.stringify(requestedBase)} in ${repoRoot}. Isolated worktrees require a commit. For a live directory omit baseRef and use readOnly:true for parallel inspection or worktrees:false for serial writes. Do not create a repository or commit without approval.`);
-    }
-    state.baseRef = currentBaseRef;
-    state.currentBaseRef = currentBaseRef;
     state.phase = "waves";
     recordEvent({
-      type: "team_started",
+      type: restored ? "team_recovered" : "team_started",
       message: `team run started with ${tasks.length} task(s) across ${wavePlans.length} wave(s)`,
       details: {
+        recoveredFrom,
         runId,
         repoRoot,
         worktrees: worktreesEnabled,
@@ -849,7 +919,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
         state.phase = "merging";
         const mergeInputs = wave.tasks
           .map((task) => taskStateById.get(task.id))
-          .filter((task): task is TeamTaskState => Boolean(task && task.status === "completed" && task.branch))
+          .filter((task): task is TeamTaskState => Boolean(task && task.status === "running" && task.published === false && task.branch))
           .map((task) => ({
             taskId: task.id,
             branch: task.branch as string,
@@ -888,6 +958,15 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
           }
         }
         if (isCancelled()) mergeGateDenial = cancellationReason();
+        if (!mergeGateDenial) for (const input of mergeInputs) {
+          const expected = taskStateById.get(input.taskId)!.commit;
+          if (!expected || !input.worktreePath || tryResolveHead(repoRoot, input.branch) !== expected ||
+              tryResolveHead(input.worktreePath) !== expected ||
+              runGit(["status", "--porcelain", "--untracked-files=all", "-z"], {cwd:input.worktreePath}).stdout) {
+            mergeGateDenial = "Prepared checkout changed before publication";
+            break;
+          }
+        }
         if (mergeInputs.length > 0 && !mergeGateDenial) {
           recordEvent({
             type: "wave_merge_started",
@@ -935,8 +1014,12 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
             const task = taskStateById.get(mergeResult.taskId);
             if (!task) continue;
             task.merge = mergeResult;
-            if (mergeResult.status === "merged") {
+            const noChanges = mergeResult.status === "skipped" && mergeResult.reason === "no commits ahead of wave base";
+            if (mergeResult.status === "merged" || noChanges) {
+              task.published = true;
               task.status = "completed";
+              task.completedAt = now().toISOString();
+              recordEvent({ type:"task_completed", taskId:task.id, waveIndex:wave.index, message:`task ${task.id} published` });
               task.commit = mergeResult.commit ?? task.commit;
             } else if (mergeResult.status === "escalated") {
               task.status = "escalated";
@@ -997,7 +1080,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       } else if (waveTasks.some((task) => task.status === "escalated")) {
         waveState.status = "escalated";
         waveState.error = waveTasks.find((task) => task.status === "escalated")?.error;
-      } else if (waveTasks.every((task) => task.status === "completed")) {
+      } else if (allPublished(waveTasks)) {
         waveState.status = "completed";
       } else {
         waveState.status = "failed";
@@ -1018,64 +1101,56 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     if (!isCancelled() && await approvePlan(wavePlans[0])) {
       // A wave is a reporting level, not a barrier. Only reviewed, published
       // predecessors release successors. Git publication stays single-writer.
-      const pending = new Set(tasks);
-      const published = new Set<string>();
-      const settled = new Set<string>();
-      const reviewing = new Set<string>();
-      const extraReaders = worktreesEnabled || options.readOnly ? config.rateLimits.maxReviewers ?? 2 : 0;
-      let wake: (()=>void) | undefined;
-      const active = new Map<string, Promise<{task:TeamTask; error?:unknown}>>();
+      const byId = new Map(tasks.map(task => [task.id, task]));
+      const settled = new Set<string>(state.tasks.filter(task => task.status === "completed" && task.published === true).map(task => task.id));
       const settle = (task: TeamTask) => {
         settled.add(task.id);
         const wave = wavePlans[taskStateById.get(task.id)!.waveIndex];
         if (wave.tasks.every(t=>settled.has(t.id))) finishWave(wave);
       };
       try {
-        while (pending.size || active.size) {
-          await waitForPause();
-          if (isCancelled()) break;
-          state.phase = "waves";
-          for (const task of pending) {
-            if (active.size - Math.min(reviewing.size, extraReaders) >= effectiveConcurrency) break;
-            if (!task.dependencies.every(id => published.has(id))) continue;
-            pending.delete(task);
+        await dispatch({
+          limit: effectiveConcurrency,
+          reviewers: worktreesEnabled || options.readOnly ? config.rateLimits.maxReviewers ?? 2 : 0,
+          checkpoint: async () => {
+            await waitForPause();
+            return !isCancelled() && state.status === "running";
+          },
+          ready: () => {
+            state.phase = "waves";
+            const {ready, blocked} = frontier(state.tasks);
+            for (const item of blocked) {
+              item.status = "blocked";
+              item.error = "Required predecessor was not published";
+              item.completedAt = now().toISOString();
+              recordEvent({type:"task_blocked", taskId:item.id, waveIndex:item.waveIndex, message:item.error});
+            }
+            if (blocked.length) persist();
+            return ready.map(item => byId.get(item.id)!);
+          },
+          execute: (task, reviewing) => {
             const wave = wavePlans[taskStateById.get(task.id)!.waveIndex];
             startWave(wave);
-            active.set(task.id, executeTask(task,wave.index,currentBaseRef,()=>{
-              reviewing.add(task.id);
-              wake?.();
-            }).then(
-              () => ({task}), error => ({task,error}),
-            ));
-          }
-          if (!active.size) break;
-          const shift = new Promise<undefined>(resolve=>{wake=()=>resolve(undefined);});
-          const next = await Promise.race([...active.values(),shift]);
-          wake=undefined;
-          if (!next) continue;
-          const task = next.task;
-          reviewing.delete(task.id);
-          active.delete(task.id);
-          if ("error" in next) throw next.error;
-          await waitForPause();
-          if (isCancelled()) break;
-          const item = taskStateById.get(task.id)!;
-          if (!await integrate({index:item.waveIndex,tasks:[task],taskIds:[task.id]},item.baseRef ?? currentBaseRef)) {
-            item.status = "blocked";
-            item.error = state.error;
-            break;
-          }
-          if (item.status === "completed") published.add(task.id);
-          else {
-            stopReason ??= item.error ?? ("task failed: " + task.id);
-            stoppedAtWave = item.waveIndex;
-          }
-          settle(task);
-          persist();
-        }
+            return executeTask(task, wave.index, currentBaseRef, reviewing);
+          },
+          settle: async task => {
+            const item = taskStateById.get(task.id)!;
+            if (!await integrate({index:item.waveIndex,tasks:[task],taskIds:[task.id]},item.baseRef ?? currentBaseRef)) {
+              item.status = "blocked";
+              item.error = state.error;
+              return false;
+            }
+            if (!published(item)) {
+              if (item.status === "running") item.status = "blocked";
+              stopReason ??= item.error ?? ("task failed: " + task.id);
+              stoppedAtWave = item.waveIndex;
+            }
+            settle(task);
+            persist();
+            return true;
+          },
+        });
       } finally {
-        // A cancelled/failed run must not tear down worktrees still in use.
-        await Promise.allSettled(active.values());
         for (const item of state.tasks) {
           if (settled.has(item.id)) continue;
           if (item.status !== "failed" && item.status !== "escalated") {
@@ -1093,6 +1168,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       if (stopReason) {
         state.error ??= stopReason;
         if (state.status === "running") state.status = state.tasks.some(t=>t.status==="escalated") ? "escalated" : "failed";
+        state.phase = "stopped";
       }
     }
 
@@ -1104,7 +1180,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       state.error = cancellationReason();
     }
     if (state.status === "running") {
-      const allCompleted = state.tasks.length > 0 && state.tasks.every((task) => task.status === "completed");
+      const allCompleted = allPublished(state.tasks);
       if (allCompleted) {
         state.status = "complete";
         state.phase = "complete";

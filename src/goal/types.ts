@@ -1,6 +1,7 @@
 import type { ConductorConfig, RunProgressUpdate, TierName } from "../types.ts";
 
-export const GOAL_STATE_SCHEMA_VERSION = 1 as const;
+export const LEGACY_GOAL_STATE_SCHEMA_VERSION = 1 as const;
+export const GOAL_STATE_SCHEMA_VERSION = 2 as const;
 export const DEFAULT_GOAL_MAX_DURATION_MS = 48 * 60 * 60 * 1000;
 export const DEFAULT_GOAL_TASK_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -89,6 +90,8 @@ export interface GoalReviewResult extends Pick<RunnerResult,"errorCode"|"retryab
 }
 
 export interface GoalTaskState extends GoalTask {
+  /** False while publication is pending or unconfirmed. */
+  published?: boolean;
   status: TaskStatus;
   baseTier: TierName;
   tier: TierName;
@@ -137,7 +140,7 @@ export interface GoalEvent {
 }
 
 export interface GoalState {
-  schemaVersion: typeof GOAL_STATE_SCHEMA_VERSION;
+  schemaVersion: typeof LEGACY_GOAL_STATE_SCHEMA_VERSION | typeof GOAL_STATE_SCHEMA_VERSION;
   runId: string;
   goal: string;
   acceptanceCriteria: string[];
@@ -284,6 +287,7 @@ export interface GoalRunners {
 }
 
 export interface GitCommitHookContext {
+  signal?: AbortSignal;
   task: GoalTaskState;
   state: GoalState;
   cwd: string;

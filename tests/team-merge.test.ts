@@ -427,3 +427,30 @@ test("arbiter leaving conflict markers is treated as unresolved and escalated", 
     repo.cleanup();
   }
 });
+
+test("arbiter timeout aborts its hook, and conflicting success evidence cannot publish",async()=>{
+  const repo=createTempGitRepo();
+  try {
+    repo.write("shared.txt","base");
+    const base=repo.commitAll("base");
+    const manager=managerFor(repo,"arbiter-deadline");
+    const b=createTaskBranch(repo,manager,{waveIndex:0,taskId:"B",baseRef:base,files:{"shared.txt":"B"}});
+    repo.write("shared.txt","main");
+    const head=repo.commitAll("main");
+    for (const mode of ["timeout","missing","contradiction"]) {
+      let aborted=false;
+      const report=await mergeTaskBranches({repoRoot:repo.repo,baseRef:base,timeoutMs:500,
+        tasks:[{taskId:"B",branch:b.branch,baseRef:base}],
+        arbiter:async req=>{
+          writeFileSync(path.join(req.repoRoot,"shared.txt"),"candidate");
+          if(mode==="timeout") await new Promise<void>(resolve=>req.signal!.addEventListener("abort",()=>{aborted=true;resolve();}));
+          if(mode==="missing") return {resolved:true};
+          return {status:"done",resolved:true,timedOut:mode==="contradiction"};
+        },escalate:async()=>({decision:"abort",resolved:true})});
+      assert.equal(aborted,mode==="timeout");
+      assert.equal(report.status,"escalated");
+      assert.equal(repo.git(["rev-parse","HEAD"]).stdout.trim(),head);
+      assert.equal(repo.read("shared.txt"),"main");
+    }
+  } finally {repo.cleanup();}
+});

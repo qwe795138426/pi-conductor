@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, cpSync, symlinkSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -46,7 +47,8 @@ import type {
   WorkerRequest,
 } from "../src/goal/index.ts";
 import type { ConductorConfig, RunProgressUpdate } from "../src/types.ts";
-import { makeTempDir } from "./helpers/fakes.ts";
+import { createFakeSdk, makeTempDir } from "./helpers/fakes.ts";
+import { createTempGitRepo } from "./helpers/team-git.ts";
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
   const config = defaultConfig();
@@ -1328,8 +1330,13 @@ for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes r
     state = applyTransition(state,{type:"plan_completed",tasks:taskStates([task()],config)});
     state = applyTransition(state,{type:"task_started",taskId:"T1"});
     state = applyTransition(state,{type:"task_worker_done",taskId:"T1",summary:"saved result",status:"done"});
+    const recoveredState = state as import("../src/goal/store.ts").RecoverableGoalState;
+    recoveredState.strictEvidence = true;
+    recoveredState.evidence = {};
     store.saveAll(state);
     const artifact = store.writeTaskArtifact("T1","worker-attempt-1.json",{taskId:"T1",attempt:1,result:{status:"done",summary:"saved result"}});
+    recoveredState.evidence["T1:worker-attempt:1"] = createHash("sha256").update(readFileSync(artifact)).digest("hex");
+    store.saveAll(state);
     const {runners,log} = fakeRunners();
     const result = await recover({...options,runDir:store.paths.runDir,runners});
     assert.equal(result.state.status,"complete");
@@ -1480,7 +1487,7 @@ test("continueGoal resumes a blocked terminal run, keeps completed tasks, and re
     });
     const first = fakeRunners({
       planner: async () => ({ tasks: [task({ id: "T1" })], notes: [] }),
-      worker: async () => ({ status: "failed", summary: "temporary failure", error: "503 provider unavailable", turns: 1 }),
+      worker: async () => ({ status: "failed", beforeTools: true, summary: "temporary failure", error: "503 provider unavailable", turns: 1 }),
       goalReviewer: async () => ({ status: "done", data: goalReview("blocked", { summary: "task failed" }) }),
     });
     const blocked = await runGoal({ config, goal: "continue test", cwd: temp.dir, runId: "run-continue", runners: first.runners });
@@ -1512,6 +1519,34 @@ test("continueGoal resumes a blocked terminal run, keeps completed tasks, and re
   }
 });
 
+test("terminal continuation reuses a verified predecessor and rejects unproven retries", async () => {
+  for (const beforeTools of [true, false, undefined]) {
+    const temp = makeTempDir();
+    try {
+      const config = configWith(c => { c.budgets.maxAttemptsPerTask = 1; });
+      const calls: string[] = [];
+      const { runners } = fakeRunners({
+        planner: async () => ({ tasks: [task(), task({id:"T2", dependencies:["T1"]})] }),
+        worker: async ({task}) => {
+          calls.push(task.id);
+          return calls.length === 2 ? {status:"failed", error:"503 unavailable", beforeTools} : {status:"done", summary:"verified"};
+        },
+      });
+      const options = {config, cwd:temp.dir, goal:"terminal recovery", runId:"terminal", runners};
+      const first = await runGoal(options);
+      assert.equal(first.state.status, "blocked");
+      const resume = () => continueGoal({...options, runDir:first.runDir});
+      if (beforeTools) {
+        assert.equal((await resume()).state.status, "complete");
+        assert.deepEqual(calls, ["T1", "T2", "T2"]);
+      } else {
+        await assert.rejects(resume, /unproven worker/);
+        assert.deepEqual(calls, ["T1", "T2"]);
+      }
+    } finally { temp.cleanup(); }
+  }
+});
+
 test("resumeGoal recovers interrupted tasks, retries incomplete failures, and skips completed tasks", async () => {
   const temp = makeTempDir();
   try {
@@ -1531,6 +1566,9 @@ test("resumeGoal recovers interrupted tasks, retries incomplete failures, and sk
     );
     state = applyTransition(state, { type: "plan_completed", tasks });
     state.tasks[0].status = "completed";
+    state.tasks[0].workerAttempts = 1;
+    state.tasks[0].lastWorkerStatus = "done";
+    state.tasks[0].lastReview = review("pass");
     state.tasks[1].status = "failed";
     state.tasks[1].failureCount = 1;
     state.tasks[1].workerAttempts = 1;
@@ -1539,6 +1577,21 @@ test("resumeGoal recovers interrupted tasks, retries incomplete failures, and sk
     state.tasks[2].workerAttempts = 1;
     state.phase = "escalate";
     const store = new GoalStore({ cwd: temp.dir, runId, config });
+    const recoverable = state as import("../src/goal/store.ts").RecoverableGoalState;
+    recoverable.strictEvidence = true;
+    recoverable.evidence = {};
+    store.saveAll(state);
+    const saveWorkerEvidence = (id: string, attempt: number, result: unknown) => {
+      const file = store.writeTaskArtifact(id, `worker-attempt-${attempt}.json`, {taskId:id,attempt,result});
+      recoverable.evidence![`${id}:worker-attempt:${attempt}`] = createHash("sha256").update(readFileSync(file)).digest("hex");
+    };
+    saveWorkerEvidence("T1", 1, {status:"done",summary:"previously completed"});
+    saveWorkerEvidence("T2", 1, {status:"failed",beforeTools:true,error:"transient"});
+    saveWorkerEvidence("T3", 1, {status:"failed",beforeTools:true,error:"interrupted before tools"});
+    const reviewArtifact = store.writeTaskArtifact("T1", "review-1.json", {
+      taskId:"T1", attempt:1, review:state.tasks[0].lastReview,
+    });
+    recoverable.evidence!["T1:review:1"] = createHash("sha256").update(readFileSync(reviewArtifact)).digest("hex");
     store.saveAll(state);
 
     const log: FakeRunnerLog = { planner: [], worker: [], reviewer: [], goalReviewer: [] };
@@ -1623,6 +1676,156 @@ test("goal store rejects unsafe run ids, contains artifacts, and cleans temporar
   } finally {
     temp.cleanup();
   }
+});
+
+test("Goal recovery verifies saved evidence and does not replay the published predecessor", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();
+    const controller=new GoalController();
+    const seen:string[]=[];
+    const {runners}=fakeRunners({
+      planner:async()=>({tasks:[task(),task({id:"T2",dependencies:["T1"]})]}),
+      worker:async request=>{seen.push(request.task.id);return {status:"done",summary:"verified"};},
+    });
+    const initial=await runGoal({config,cwd:repo.repo,goal:"recover verified work",runId:"goal-verified",runners,controller,
+      onProgress:event=>{if(event.type==="task_review_passed" && event.taskId==="T1") controller.pause();}});
+    assert.equal(initial.state.status,"paused");
+    const recovered=await resumeGoal({config,cwd:repo.repo,goal:initial.state.goal,runId:initial.state.runId,runDir:initial.runDir,runners});
+    assert.equal(recovered.state.status,"complete",recovered.state.error);
+    assert.deepEqual(seen,["T1","T2"]);
+  } finally {repo.cleanup();}
+});
+
+test("Goal recovery refuses changed workspaces, baselines and task evidence", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();
+    const controller=new GoalController();
+    const {runners}=fakeRunners();
+    const initial=await runGoal({config,cwd:repo.repo,goal:"verify recovery",runId:"goal-validate",runners,controller,
+      onProgress:event=>{if(event.type==="task_review_passed") controller.pause();}});
+    assert.equal(initial.state.status,"paused");
+    const original=readFileSync(initial.statePath,"utf8");
+    const options={config,cwd:repo.repo,goal:initial.state.goal,runId:initial.state.runId,runDir:initial.runDir,runners};
+    const downgraded=JSON.parse(original); delete downgraded.strictEvidence; delete downgraded.evidence;
+    writeFileSync(initial.statePath,JSON.stringify(downgraded));
+    await assert.rejects(()=>resumeGoal(options),/evidence policy/);
+    const altered=JSON.parse(original); altered.workspace.base="f".repeat(40);
+    writeFileSync(initial.statePath,JSON.stringify(altered));
+    await assert.rejects(()=>resumeGoal(options),/baseline/);
+    writeFileSync(initial.statePath,original);
+    const invalid=JSON.parse(original); invalid.tasks[0].predictedFiles=["../escape"];
+    writeFileSync(initial.statePath,JSON.stringify(invalid));
+    await assert.rejects(()=>resumeGoal(options),/path|escapes/);
+    writeFileSync(initial.statePath,original);
+    writeFileSync(path.join(repo.repo,"user-change.txt"),"keep");
+    await assert.rejects(()=>resumeGoal(options),/workspace changed/);
+    assert.equal(readFileSync(path.join(repo.repo,"user-change.txt"),"utf8"),"keep");
+  } finally {repo.cleanup();}
+});
+
+test("Goal recovery rejects a copied checkpoint in another Git repository", async () => {
+  const first=createTempGitRepo(), second=createTempGitRepo();
+  try {
+    const config=defaultConfig(), controller=new GoalController();
+    const {runners}=fakeRunners();
+    const initial=await runGoal({config,cwd:first.repo,goal:"wrong repository",runId:"wrong-repo",runners,controller,
+      onProgress:event=>{if(event.type==="task_review_passed") controller.pause();}});
+    const target=path.join(second.repo,config.artifacts.root,"wrong-repo");
+    mkdirSync(path.dirname(target),{recursive:true});
+    cpSync(initial.runDir,target,{recursive:true});
+    await assert.rejects(()=>resumeGoal({config,cwd:second.repo,goal:initial.state.goal,runId:"wrong-repo",runDir:target,runners}),/identity/);
+    assert.equal(second.read("README.md"),"# temp repo\n");
+  } finally {first.cleanup();second.cleanup();}
+});
+
+test("Goal checkpoint paths reject symlink escape before reading external files", () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();
+    const root=path.join(repo.repo,config.artifacts.root);
+    const outside=path.join(repo.dir,"outside");
+    mkdirSync(root,{recursive:true}); mkdirSync(outside,{recursive:true});
+    writeFileSync(path.join(outside,"keep"),"keep");
+    symlinkSync(outside,path.join(root,"escape"));
+    assert.throws(()=>new GoalStore({config,cwd:repo.repo,runId:"escape"}),/symlink/);
+    assert.equal(readFileSync(path.join(outside,"keep"),"utf8"),"keep");
+  } finally {repo.cleanup();}
+});
+
+test("Goal recovery rejects missing historical artifacts and preserves the prior worker count", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig(), controller=new GoalController();
+    let workers=0;
+    const {runners}=fakeRunners({worker:async request=>{workers++;return {status:"done",summary:request.task.id};}});
+    const initial=await runGoal({config,cwd:repo.repo,goal:"artifact recovery",runId:"goal-missing-artifact",runners,controller,
+      onProgress:event=>{if(event.type==="task_review_passed")controller.pause();}});
+    assert.equal(initial.state.status,"paused");
+    const artifact=path.join(initial.runDir,"tasks","T1","worker-attempt-1.json");
+    unlinkSync(artifact);
+    await assert.rejects(()=>resumeGoal({config,cwd:repo.repo,goal:initial.state.goal,runId:initial.state.runId,runDir:initial.runDir,runners}),/missing or invalid worker-attempt evidence/);
+    assert.equal(workers,1);
+  } finally {repo.cleanup();}
+});
+
+test("Goal never replays a crashed writer without before-tools evidence", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();
+    let calls=0;
+    const {runners}=fakeRunners({worker:async()=>{calls++;writeFileSync(path.join(repo.repo,"unfinished.txt"),"keep");throw new Error("crash");}});
+    const initial=await runGoal({config,cwd:repo.repo,goal:"interrupted writer",runId:"goal-crash",runners});
+    assert.equal(initial.state.status,"blocked");
+    const unproven=JSON.parse(readFileSync(initial.statePath,"utf8"));
+    delete unproven.strictEvidence;
+    delete unproven.evidence;
+    writeFileSync(initial.statePath,JSON.stringify(unproven));
+    await assert.rejects(()=>continueGoal({config,cwd:repo.repo,goal:initial.state.goal,runId:initial.state.runId,runDir:initial.runDir,runners}),/evidence policy/);
+    assert.equal(calls,1);
+    assert.equal(readFileSync(path.join(repo.repo,"unfinished.txt"),"utf8"),"keep");
+  } finally {repo.cleanup();}
+});
+
+test("legacy Goal checkpoints with executed work remain readable but cannot reuse missing proof", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig(), controller=new GoalController();
+    let workers=0;
+    const {runners}=fakeRunners({worker:async()=>{workers++;return {status:"done",summary:"finished"};}});
+    const initial=await runGoal({config,cwd:repo.repo,goal:"legacy executed checkpoint",runId:"goal-legacy-executed",runners,controller,
+      onProgress:event=>{if(event.type==="task_review_passed")controller.pause();}});
+    const legacy=JSON.parse(readFileSync(initial.statePath,"utf8"));
+    legacy.schemaVersion=1;
+    for(const key of ["workspace","initialWorkspaceBase","workspaceSnapshot","taskGraphDigest","strictEvidence","evidence"]) delete legacy[key];
+    writeFileSync(initial.statePath,JSON.stringify(legacy));
+    const store=new GoalStore({config,cwd:repo.repo,runId:initial.state.runId,runDir:initial.runDir});
+    assert.equal(store.loadState().status,"paused");
+    await assert.rejects(()=>resumeGoal({config,cwd:repo.repo,goal:initial.state.goal,runId:initial.state.runId,runDir:initial.runDir,runners}),/unproven executed work/);
+    assert.equal(workers,1);
+  } finally {repo.cleanup();}
+});
+
+test("unstarted legacy Goal state is migrated without fabricating task results", async () => {
+  const repo=createTempGitRepo();
+  try {
+    const config=defaultConfig();
+    const opts={config,cwd:repo.repo,goal:"legacy",runId:"legacy-safe"};
+    const store=new GoalStore(opts);
+    const state=createGoalState(opts);
+    store.saveAll(state);
+    const legacy=JSON.parse(readFileSync(store.paths.statePath,"utf8"));
+    delete legacy.schemaVersion;
+    delete legacy.workspace;
+    delete legacy.initialWorkspaceBase;
+    delete legacy.workspaceSnapshot;
+    delete legacy.taskGraphDigest;
+    writeFileSync(store.paths.statePath,JSON.stringify(legacy));
+    const {runners}=fakeRunners();
+    const result=await resumeGoal({...opts,runDir:store.paths.runDir,runners});
+    assert.equal(result.state.status,"complete",result.state.error);
+  } finally {repo.cleanup();}
 });
 
 test("TASK_RESULT parsing tolerates case, markdown formatting, CRLF, and multiple blocks", async () => {
@@ -1796,3 +1999,171 @@ test("session runner factory exposes all four goal roles", () => {
   assert.equal(typeof runners.reviewer, "function");
   assert.equal(typeof runners.goalReviewer, "function");
 });
+
+test("Goal never publishes a reviewed task when a requested commit fails or is unconfirmed",async()=>{
+  const temp=makeTempDir();
+  try {
+    for (const outcome of [{error:"hook failed"},{skipped:true},{},{hash:"abc",error:"failed"}]) {
+      const {runners,log}=fakeRunners({planner:async()=>({tasks:[task(),task({id:"end",final:true})]})});
+      const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"publish",runners,commit:true,gitCommit:async()=>outcome});
+      assert.equal(result.state.status,"blocked");
+      assert.equal(result.state.tasks[0].published,false);
+      assert.deepEqual(log.worker.map(r=>r.task.id),["T1"]);
+      assert.equal(log.goalReviewer.length,0);
+      assert.doesNotMatch(readFileSync(result.eventsPath,"utf8"),/"type":"goal_complete"/);
+    }
+  } finally {temp.cleanup();}
+});
+
+test("review rework cannot start another worker with an exhausted turn budget",async()=>{
+  const temp=makeTempDir();
+  try {
+    const {runners,log}=fakeRunners({reviewer:async()=>review("reject",{turns:1})});
+    const config=configWith(c=>{c.budgets.maxTurnsPerTask=2;});
+    const result=await runGoal({config,cwd:temp.dir,goal:"budget",runners});
+    assert.equal(result.state.status,"budget_exhausted");
+    assert.equal(log.worker.length,1);
+  } finally {temp.cleanup();}
+});
+
+test("Goal requires explicit worker completion and ignores stale plan and review payloads",async()=>{
+  const temp=makeTempDir();
+  try {
+    for (const overrides of [
+      {worker:async()=>({})},
+      {worker:async()=>({text:"plain response"})},
+      {planner:async()=>({status:"partial" as const,data:{tasks:[task()]}})},
+      {reviewer:async()=>({...review("pass"),error:"failed"})},
+      {goalReviewer:async()=>({status:"done" as const,error:"failed",data:goalReview("complete")})},
+    ]) {
+      const {runners}=fakeRunners(overrides);
+      const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"guard",runners});
+      assert.notEqual(result.state.status,"complete");
+    }
+    const {runners}=fakeRunners({worker:async()=>({text:"TASK_RESULT:\nstatus: done\nsummary: verified"})});
+    const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"structured",runners});
+    assert.equal(result.state.status,"complete");
+  } finally {temp.cleanup();}
+});
+
+test("Goal approval does not cover work added by a replan",async()=>{
+  const temp=makeTempDir();
+  try {
+    let gates=0;
+    const {runners,log}=fakeRunners({
+      planner:async req=>({tasks:[task({id:`T${req.iteration}`})]}),
+      goalReviewer:async()=>goalReview("incomplete"),
+    });
+    const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"approve",runners,
+      approvalGate:async()=>({approved:++gates===1})});
+    assert.equal(result.state.status,"blocked");
+    assert.equal(gates,2);
+    assert.deepEqual(log.worker.map(r=>r.task.id),["T1"]);
+  } finally {temp.cleanup();}
+});
+
+test("a hanging Goal publication is aborted and stays unpublished",async()=>{
+  const temp=makeTempDir();
+  try {
+    let aborted=false;
+    const {runners}=fakeRunners();
+    const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"commit timeout",runners,commit:true,taskTimeoutMs:100,
+      gitCommit:async({signal})=>{
+        await new Promise<void>(resolve=>signal!.addEventListener("abort",()=>{aborted=true;resolve();}));
+        return {hash:"stale"};
+      }});
+    assert.equal(aborted,true);
+    assert.equal(result.state.tasks[0].published,false);
+    assert.equal(result.state.status,"blocked");
+  } finally {temp.cleanup();}
+});
+
+test("a Goal reader releases worker capacity for an independent reader during review",{timeout:4000},async()=>{
+  const temp=makeTempDir();
+  try {
+    const config=configWith(c=>{c.team.maxConcurrency=1;});
+    const order:string[]=[];
+    let release!:()=>void;
+    const wait=new Promise<void>(resolve=>release=resolve);
+    const {runners}=fakeRunners({
+      planner:async()=>({tasks:[task({id:"A",readOnly:true}),task({id:"B",readOnly:true})]}),
+      worker:async req=>{
+        order.push(req.task.id);
+        if(req.task.id==="B") release();
+        return {status:"done",summary:"read"};
+      },reviewer:async req=>{
+        if(req.task.id==="A") {await wait;order.push("review A");}
+        return verifiedReview(req);
+      },
+    });
+    const result=await runGoal({config,cwd:temp.dir,goal:"read",runners,taskTimeoutMs:1500});
+    assert.equal(result.state.status,"complete",result.state.error);
+    assert.deepEqual(order,["A","B","review A"]);
+  } finally {temp.cleanup();}
+});
+
+test("an empty independent review is not a request for business rework",async()=>{
+  const temp=makeTempDir();
+  try {
+    const {runners,log}=fakeRunners({reviewer:async()=>({})});
+    const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"review",runners});
+    assert.notEqual(result.state.status,"complete");
+    assert.equal(log.worker.length,1);
+    assert.equal(result.state.tasks[0].reworkCount,0);
+  } finally {temp.cleanup();}
+});
+
+for (const [label, answer] of [
+  ["plain text", "Finished all changes"],
+  ["missing status", "TASK_RESULT:\nsummary: finished"],
+  ["invalid status", "TASK_RESULT:\nstatus: approved\nsummary: finished"],
+  ["failed", "TASK_RESULT:\nstatus: failed\nsummary: stopped"],
+  ["partial", "TASK_RESULT:\nstatus: partial\nsummary: unfinished"],
+  ["blocked", "TASK_RESULT:\nstatus: blocked\nsummary: waiting"],
+  ["done", "TASK_RESULT:\nstatus: done\nsummary: finished"],
+] as const) {
+  test(`Goal SDK worker requires explicit success: ${label}`, async () => {
+    const temp = makeTempDir();
+    try {
+      const config = defaultConfig();
+      const { sdk } = createFakeSdk({ agentDir: temp.dir });
+      const create = sdk.createAgentSession!;
+      const done = label === "done";
+      const responses = [
+        JSON.stringify({ tasks: [task(), task({ id: "T2", dependencies: ["T1"] })] }),
+        answer,
+        ...(done ? [JSON.stringify(review("pass")), answer, JSON.stringify(review("pass"))] : []),
+        JSON.stringify(goalReview(done ? "complete" : "blocked")),
+      ];
+      let prompts = 0;
+      sdk.createAgentSession = async options => {
+        const result = await create(options);
+        let emit!: (event: unknown) => void;
+        result.session.subscribe = listener => { emit = listener; return () => {}; };
+        result.session.prompt = () => emit({ type: "message_end", message: {
+          role: "assistant", stopReason: "stop", content: responses[prompts++],
+        }});
+        return result;
+      };
+      const successes: string[] = [];
+      const runners = createSessionGoalRunners({ config, sdk,
+        router: {
+          getSessionState: () => undefined,
+          routeWithModel: async () => ({ decision: {}, model: { provider: "offline", id: "fixture" } }),
+        } as unknown as import("../src/model-router.ts").AdaptiveModelRouter,
+        onOutcome: outcome => { if (outcome.success) successes.push(outcome.sessionId!); },
+      });
+      let commits = 0;
+      const result = await runGoal({ config, cwd: temp.dir, goal: "SDK status", runners,
+        commit: true, gitCommit: async () => ({ hash: `commit-${++commits}` }),
+      });
+      assert.equal(prompts, done ? 6 : 3, result.state.error ?? label);
+      assert.equal(successes.filter(id => id.includes(":reviewer:")).length, done ? 2 : 0);
+      assert.equal(commits, done ? 2 : 0);
+      assert.equal(result.state.status === "complete", done, result.state.error);
+      assert.equal(result.state.tasks[1].workerAttempts, done ? 1 : 0);
+      assert.equal(successes.filter(id => id.includes(":worker:")).length, done ? 2 : 0);
+      if (!done) assert.doesNotMatch(readFileSync(result.eventsPath, "utf8"), /"type":"task_worker_done"/);
+    } finally { temp.cleanup(); }
+  });
+}

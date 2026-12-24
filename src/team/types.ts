@@ -75,6 +75,8 @@ export interface TaskMergeResult {
 }
 
 export interface TeamTaskState extends TeamTask {
+  /** False while publication is pending or unconfirmed. */
+  published?: boolean;
   status: TeamTaskStatus;
   waveIndex: number;
   attempts: number;
@@ -201,6 +203,7 @@ export interface ArbiterRequest {
 }
 
 export interface ArbiterResult {
+  timedOut?: boolean;
   beforeTools?: boolean;
   errorCode?: string;
   retryable?: boolean;
@@ -218,6 +221,7 @@ export interface ArbiterResult {
 export type ArbiterRunner = (request: ArbiterRequest) => Promise<ArbiterResult>;
 
 export interface HumanEscalationRequest {
+  signal?: AbortSignal;
   repoRoot: string;
   baseRef: string;
   taskId: string;
@@ -242,6 +246,7 @@ export type HumanEscalationHandler = (
 ) => MaybePromise<HumanEscalationResult | void>;
 
 export interface RegenerateRequest {
+  signal?: AbortSignal;
   repoRoot: string;
   baseRef: string;
   files: string[];

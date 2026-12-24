@@ -6,7 +6,6 @@ import {
   mkdirSync,
   readdirSync,
   realpathSync,
-  rmSync,
   rmdirSync,
 } from "node:fs";
 import path from "node:path";
@@ -312,17 +311,6 @@ export class WorktreeManager {
     };
   }
 
-  private removeSafeDirectory(target: string): void {
-    const resolved = assertPathWithinRoot(this.root, target);
-    if (!existsSync(resolved) && !isBrokenSymlink(resolved)) return;
-    const stats = lstatSync(resolved);
-    if (stats.isSymbolicLink()) {
-      throw new WorktreePathError(`refusing to remove symlinked worktree path: ${resolved}`);
-    }
-    assertExistingRealPathInside(this.root, resolved);
-    rmSync(resolved, { recursive: true, force: true });
-  }
-
   cleanupWorktree(
     worktree: WorktreeInfo | string,
     options: { deleteBranch?: boolean; branch?: string } = {},
@@ -338,20 +326,34 @@ export class WorktreeManager {
 
     if (existsSync(resolved)) {
       assertExistingRealPathInside(this.root, resolved);
-      const remove = runGit(["worktree", "remove", "--force", resolved], {
-        cwd: this.repoRoot,
-        allowFailure: true,
-      });
-      if (remove.status !== 0) {
-        this.removeSafeDirectory(resolved);
-        runGit(["worktree", "prune"], { cwd: this.repoRoot, allowFailure: true });
+      if (lstatSync(resolved).isSymbolicLink() || !this.isWorktreeRegistered(resolved)) {
+        throw new WorktreePathError(`refusing to remove an unregistered or symlinked worktree: ${resolved}`);
+      }
+      const common = (cwd: string) => {
+        const value = gitStdout(["rev-parse", "--git-common-dir"], { cwd });
+        return realpathSync(path.resolve(cwd, value));
+      };
+      if (common(resolved) !== common(this.repoRoot)) throw new WorktreePathError("worktree belongs to another repository");
+      const ignored = runGit(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], { cwd: resolved });
+      if (ignored.stdout.length > 0) throw new WorktreeError(`refusing to remove worktree with ignored files: ${resolved}`);
+      if (runGit(["status", "--porcelain", "--untracked-files=all", "-z"], { cwd: resolved }).stdout) {
+        throw new WorktreeError(`refusing to remove dirty worktree: ${resolved}`);
+      }
+      const checkedOut = runGit(["symbolic-ref", "--short", "HEAD"], { cwd: resolved, allowFailure: true });
+      if (!branch || checkedOut.status !== 0 || checkedOut.stdout.trim() !== branch) {
+        throw new WorktreeError(`refusing to remove worktree with unexpected branch: ${resolved}`);
+      }
+      const integrated = runGit(["merge-base", "--is-ancestor", gitStdout(["rev-parse", "HEAD"], { cwd: resolved }), "HEAD"], { cwd: this.repoRoot, allowFailure: true }).status === 0;
+      // A clean checkout may be removed, but even an explicit deletion request cannot discard unpublished commits.
+      runGit(["worktree", "remove", resolved], { cwd: this.repoRoot });
+      if (deleteBranch && integrated) {
+        const safeBranch = validateRefArg(branch, "branch");
+        runGit(["branch", "-d", safeBranch], { cwd: this.repoRoot, allowFailure: true });
       }
     } else {
-      runGit(["worktree", "prune"], { cwd: this.repoRoot, allowFailure: true });
-    }
-    if (deleteBranch && branch) {
-      const safeBranch = validateRefArg(branch, "branch");
-      runGit(["branch", "-D", safeBranch], { cwd: this.repoRoot, allowFailure: true });
+      // A missing checkout does not prove that a branch is safe to delete.
+      if (branch) throw new WorktreeError(`worktree is missing; retaining branch: ${branch}`);
+      return;
     }
     this.releaseLease(key);
 

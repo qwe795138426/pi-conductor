@@ -67,3 +67,66 @@ test("arbiter gives up its lease while backing off, cancellation prevents a seco
     assert.equal(pool.snapshot().reviewer.queued,0);
   } finally {temp.cleanup();}
 });
+
+test("publication, not preparation, releases successors; failure propagates transitively",async()=>{
+  const {frontier,allPublished}=await import("../src/core/execution.ts");
+  const tasks=[
+    {id:"C",dependencies:["B"],status:"pending"},
+    {id:"B",dependencies:["A"],status:"rework"},
+    {id:"A",dependencies:[],status:"completed",published:false},
+    {id:"D",dependencies:[],status:"pending"},
+  ];
+  assert.equal(allPublished([tasks[2]]),false);
+  assert.deepEqual(frontier(tasks).ready,[tasks[3]]);
+  tasks[2].published=true;
+  assert.deepEqual(frontier(tasks).ready,[tasks[1],tasks[3]]);
+  tasks[2].status="failed";
+  assert.deepEqual(frontier(tasks).blocked,[tasks[0],tasks[1]]);
+  assert.deepEqual(frontier(tasks).ready,[tasks[3]]);
+});
+
+test("deadline never launches an already cancelled hook and preserves the parent abort reason",async()=>{
+  const {withDeadline}=await import("../src/core/execution.ts");
+  const parent=new AbortController();
+  const options={signal:parent.signal,timeout:()=>new Error("timeout"),cancelled:()=>new Error("cancelled")};
+  let starts=0;
+  const run=()=>withDeadline(options,async signal=>{
+    starts++;
+    parent.abort(new Error("caller stopped"));
+    assert.equal(signal.reason,parent.signal.reason);
+    return "stale success";
+  });
+  await assert.rejects(run(),/cancelled/);
+  await assert.rejects(run(),/cancelled/);
+  assert.equal(starts,1);
+});
+
+test("a zero turn budget does not acquire a worker lease",async()=>{
+  let calls=0;
+  await assert.rejects(runAttempts({role:"worker",config,remaining:0,
+    execute:async()=>{calls++;return {turns:1};},failed:()=>false,onRetry:()=>{},
+  }),/budget exhausted/);
+  assert.equal(calls,0);
+});
+
+test("explicit business decisions never authorize channel replay",()=>{
+  for (const evidence of [{decision:"reject"},{decision:"blocked"},{status:"blocked"},{status:"partial"},{status:"done"}]) {
+    const result=recovery({role:"worker",config,attempt:1,evidence:{...evidence,beforeTools:true,error:"503 unavailable",retryable:true}});
+    assert.equal(result.retry,false);
+  }
+});
+
+test("a cancelled bound runner cannot return stale success and releases its real slot",async()=>{
+  const temp=makeTempDir();
+  try {
+    const pool=new ResourceScheduler(temp.dir,{maxWorkers:1});
+    const controller=new AbortController();
+    const run=new RunExecution("lease",pool).bind("worker",async (_req:{signal?:AbortSignal})=>{
+      controller.abort(new Error("stop now"));
+      return {status:"done"};
+    });
+    await assert.rejects(run({signal:controller.signal}),/stop now/);
+    assert.equal(pool.snapshot().worker.active,0);
+    assert.equal(pool.snapshot().worker.queued,0);
+  } finally {temp.cleanup();}
+});

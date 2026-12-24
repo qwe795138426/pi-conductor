@@ -1,21 +1,15 @@
-import { randomBytes } from "node:crypto";
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { trackIntermediate } from "../intermediates.ts";
+import { assertCheckpointPath, workspaceIdentity, workspaceSnapshot, type WorkspaceIdentity, type WorkspaceSnapshot } from "../checkout-lock.ts";
 
 import { TIER_NAMES, type ConductorConfig } from "../types.ts";
 import {
   DEFAULT_GOAL_MAX_DURATION_MS,
   DEFAULT_GOAL_TASK_TIMEOUT_MS,
   GOAL_STATE_SCHEMA_VERSION,
+  LEGACY_GOAL_STATE_SCHEMA_VERSION,
   type GoalEvent,
   type GoalLimits,
   type GoalPhase,
@@ -85,9 +79,11 @@ export function validateGoalRunId(runId: string): string {
 export function resolveGoalRunDir(options: GoalStoreOptions): string {
   const cwd = path.resolve(options.cwd);
   const runId = validateGoalRunId(options.runId);
-  if (options.runDir) return path.resolve(cwd, options.runDir);
-  const root = options.artifactRoot ?? options.config?.artifacts.root ?? "tmp/pi-conductor";
-  return path.resolve(cwd, root, runId);
+  const root = path.resolve(cwd, options.artifactRoot ?? options.config?.artifacts.root ?? "tmp/pi-conductor");
+  const candidate = options.runDir ? path.resolve(cwd, options.runDir) : path.join(root, runId);
+  try { assertCheckpointPath(root, candidate); }
+  catch (error) { throw new GoalStateError((error as Error).message); }
+  return candidate;
 }
 
 export function resolveGoalLimits(
@@ -104,6 +100,16 @@ export function resolveGoalLimits(
     maxDurationMs: options.maxDurationMs ?? DEFAULT_GOAL_MAX_DURATION_MS,
     taskTimeoutMs: options.taskTimeoutMs ?? DEFAULT_GOAL_TASK_TIMEOUT_MS,
   };
+}
+
+export type RecoverableGoalState = GoalState & { workspace?: WorkspaceIdentity; initialWorkspaceBase?: string | null; workspaceSnapshot?: WorkspaceSnapshot; taskGraphDigest?: string; strictEvidence?: boolean; evidence?: Record<string, string> };
+
+export function goalGraphDigest(state: GoalState): string {
+  const tasks = state.tasks.map(task => ({id:task.id, title:task.title, scope:task.scope,
+    acceptanceCriteria:task.acceptanceCriteria, dependencies:task.dependencies, before:task.before,
+    after:task.after, final:task.final, readOnly:task.readOnly, risk:task.risk,
+    suggestedTier:task.suggestedTier, predictedFiles:task.predictedFiles, blastRadius:task.blastRadius, checks:task.checks}));
+  return createHash("sha256").update(JSON.stringify(tasks)).digest("hex");
 }
 
 export function createGoalState(options: {
@@ -134,8 +140,11 @@ export function createGoalState(options: {
   });
   const deadlineAt = new Date(startedAt.getTime() + limits.maxDurationMs).toISOString();
   const acceptanceCriteria = (options.acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean);
+  const workspace = workspaceIdentity(options.cwd);
   return {
     schemaVersion: GOAL_STATE_SCHEMA_VERSION,
+    workspace,
+    initialWorkspaceBase: workspace.base ?? null,
     runId,
     goal: options.goal,
     acceptanceCriteria,
@@ -154,7 +163,7 @@ export function createGoalState(options: {
     tasks: [],
     steering: [],
     gitCommits: [],
-  };
+  } as RecoverableGoalState;
 }
 
 const VALID_STATUSES: readonly GoalStatus[] = [
@@ -194,7 +203,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function validateGoalState(value: unknown): GoalState {
   if (!isRecord(value)) throw new GoalStateError("goal state must be an object");
-  if (value.schemaVersion !== GOAL_STATE_SCHEMA_VERSION) {
+  if (value.schemaVersion !== GOAL_STATE_SCHEMA_VERSION && value.schemaVersion !== LEGACY_GOAL_STATE_SCHEMA_VERSION) {
     throw new GoalStateError(`unsupported goal state schemaVersion: ${String(value.schemaVersion)}`);
   }
   for (const key of ["runId", "goal", "cwd", "runDir", "startedAt", "updatedAt", "deadlineAt"]) {
@@ -283,10 +292,11 @@ export function validateGoalState(value: unknown): GoalState {
 }
 
 function atomicWrite(filePath: string, content: string): void {
+  assertCheckpointPath(path.dirname(filePath), filePath);
   mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
   try {
-    writeFileSync(tmp, content, "utf8");
+    writeFileSync(tmp, content, {encoding:"utf8", flag:"wx", mode:0o600});
     renameSync(tmp, filePath);
   } catch (error) {
     try {
@@ -448,6 +458,7 @@ export class GoalStore {
   }
 
   init(): void {
+    assertCheckpointPath(this.paths.runDir, this.paths.tasksDir);
     mkdirSync(this.paths.tasksDir, { recursive: true });
   }
 
@@ -457,11 +468,19 @@ export class GoalStore {
 
   saveState(state: GoalState): void {
     validateGoalState(state);
+    state.schemaVersion = GOAL_STATE_SCHEMA_VERSION;
+    const saved = state as RecoverableGoalState;
+    if (saved.workspace) {
+      saved.taskGraphDigest = goalGraphDigest(state);
+      saved.workspaceSnapshot = workspaceSnapshot(state.cwd, state.runDir);
+    }
     this.init();
     atomicWrite(this.paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
   }
 
   loadState(): GoalState {
+    try { assertCheckpointPath(this.paths.runDir, this.paths.statePath); }
+    catch (error) { throw new GoalStateError((error as Error).message); }
     if (!existsSync(this.paths.statePath)) {
       throw new GoalStateError(`goal state not found: ${this.paths.statePath}`);
     }
@@ -472,6 +491,11 @@ export class GoalStore {
       parsed = JSON.parse(raw);
     } catch (error) {
       throw new GoalStateError(`invalid goal state JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Schema 0/1 checkpoints predate the 0.2 evidence contract. Preserve the
+    // legacy version so recovery can migrate only states with no executed work.
+    if (parsed && typeof parsed === "object" && (parsed as Record<string, unknown>).schemaVersion === undefined) {
+      (parsed as Record<string, unknown>).schemaVersion = LEGACY_GOAL_STATE_SCHEMA_VERSION;
     }
     return validateGoalState(parsed);
   }
@@ -492,6 +516,7 @@ export class GoalStore {
       taskId: input.taskId,
       details: input.details,
     };
+    assertCheckpointPath(this.paths.runDir, this.paths.eventsPath);
     appendFileSync(this.paths.eventsPath, `${JSON.stringify(event)}\n`, "utf8");
     return event;
   }
@@ -503,10 +528,9 @@ export class GoalStore {
   writeTaskArtifact(taskId: string, name: string, content: unknown): string {
     // Preserve recoverable output until the entire run has succeeded.
     const dir = path.join(this.paths.tasksDir, sanitizeTaskId(taskId));
-    mkdirSync(dir, { recursive: true });
     const filePath = path.join(dir, sanitizeArtifactFileName(name));
     const text = typeof content === "string" ? content : `${JSON.stringify(content, null, 2)}\n`;
-    writeFileSync(filePath, text, "utf8");
+    atomicWrite(filePath, text);
     trackIntermediate(this.paths.runDir, filePath, text);
     return filePath;
   }

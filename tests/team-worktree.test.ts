@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -16,6 +16,51 @@ import {
 } from "../src/team/worktree.ts";
 import { TeamStore, TeamStoreError, validateTeamRunId } from "../src/team/store.ts";
 import { createTempGitRepo, git } from "./helpers/team-git.ts";
+
+test("cleanup retains dirty checkouts and preserves unpublished branches after removing clean checkouts", () => {
+  const repo = createTempGitRepo();
+  try {
+    const manager = new WorktreeManager({repoRoot:repo.repo,worktreeRoot:repo.worktreeRoot,runId:"retain"});
+    const info = manager.createWorktree({waveIndex:0,taskId:"T1",baseRef:repo.baseRef});
+    writeFileSync(path.join(info.path,"partial.txt"),"user changes");
+    assert.throws(() => manager.cleanupWorktree(info), /dirty/);
+    assert.equal(existsSync(path.join(info.path,"partial.txt")),true);
+    const commit=commitWorktreeChanges(info.path,"unpublished").commit;
+    manager.cleanupWorktree(info);
+    assert.equal(git(repo.repo,["rev-parse",info.branch]).stdout,commit);
+    assert.equal(existsSync(info.path),false);
+    git(repo.repo,["merge","--ff-only",info.branch]);
+    assert.equal(git(repo.repo,["rev-parse","HEAD"]).stdout,commit);
+  } finally {repo.cleanup();}
+});
+
+test("cleanup refuses to recursively delete unregistered directories", () => {
+  const repo=createTempGitRepo();
+  try {
+    const manager=new WorktreeManager({repoRoot:repo.repo,worktreeRoot:repo.worktreeRoot,runId:"foreign"});
+    const target=manager.worktreePathFor(0,"T1");
+    mkdirSync(target,{recursive:true});
+    writeFileSync(path.join(target,"keep"),"keep");
+    assert.throws(()=>manager.cleanupWorktree(target),/unregistered/);
+    assert.equal(existsSync(path.join(target,"keep")),true);
+  } finally {repo.cleanup();}
+});
+
+test("cleanup preserves ignored user files inside a managed worktree", () => {
+  const repo=createTempGitRepo();
+  try {
+    repo.write(".gitignore", "*.user-cache\n");
+    repo.commitAll("add ignored-file fixture");
+    const base=repo.git(["rev-parse","HEAD"]).stdout.trim();
+    const manager=new WorktreeManager({repoRoot:repo.repo,worktreeRoot:repo.worktreeRoot,runId:"ignored-preserve"});
+    const info=manager.createWorktree({waveIndex:0,taskId:"T1",baseRef:base});
+    const ignored=path.join(info.path,"notes.user-cache");
+    writeFileSync(ignored,"private user data");
+    assert.throws(()=>manager.cleanupWorktree(info),/ignored files/);
+    assert.equal(readFileSync(ignored,"utf8"),"private user data");
+    assert.equal(manager.isWorktreeRegistered(info.path),true);
+  } finally {repo.cleanup();}
+});
 
 test("WorktreeManager creates and cleans up a safe branch from the wave base", () => {
   const repo = createTempGitRepo();
@@ -51,6 +96,9 @@ test("WorktreeManager creates and cleans up a safe branch from the wave base", (
       WorktreeError,
     );
 
+    // Only integrated branches are disposable. The unmerged case is covered separately.
+    git(repo.repo, ["merge", "--ff-only", info.branch]);
+    assert.equal(git(repo.repo, ["rev-parse", "HEAD"]).stdout, first.commit);
     manager.cleanupWorktree(info);
     assert.equal(existsSync(info.path), false);
     assert.equal(manager.isWorktreeRegistered(info.path), false);
@@ -248,6 +296,22 @@ test("TeamStore rejects unsafe run ids, contains artifacts, and cleans temporary
   } finally {
     repo.cleanup();
   }
+});
+
+test("failed evidence replacement leaves no temporary files and never follows a task symlink", () => {
+  const repo = createTempGitRepo();
+  try {
+    const store = new TeamStore({repoRoot:repo.repo, runId:"atomic-evidence"});
+    const dir = path.join(store.tasksDir,"T1");
+    mkdirSync(path.join(dir,"worker.json"), {recursive:true});
+    assert.throws(() => store.writeTaskArtifact("T1","worker.json",{ok:true}), /EISDIR|ENOTDIR/);
+    assert.deepEqual(readdirSync(dir), ["worker.json"]);
+    const outside = path.join(repo.dir,"outside");
+    mkdirSync(outside);
+    symlinkSync(outside, path.join(store.tasksDir,"T2"));
+    assert.throws(() => store.writeTaskArtifact("T2","worker.json",{ok:true}), /symlink/);
+    assert.deepEqual(readdirSync(outside), []);
+  } finally { repo.cleanup(); }
 });
 
 test("createWorktree validates base refs and branch names", () => {
