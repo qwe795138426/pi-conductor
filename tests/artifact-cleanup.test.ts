@@ -7,7 +7,7 @@ import { createGoalState } from "../src/goal/store.ts";
 import { defaultConfig } from "../src/config.ts";
 import { cleanupArtifacts } from "../src/artifact-cleanup.ts";
 
-test("cleanup only removes exact atomic files from completed owned runs", () => {
+test("cleanup only removes exact atomic files from completed owned runs", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-conductor-cleanup-"));
   const run = path.join(root, "goal-test-1"); mkdirSync(run);
   const state = createGoalState({config:defaultConfig(), cwd:root, runId:"goal-test-1", runDir:"goal-test-1", artifactRoot:".", goal:"cleanup"});
@@ -24,7 +24,7 @@ test("cleanup only removes exact atomic files from completed owned runs", () => 
   assert.equal(existsSync(near), true); assert.equal(existsSync(ordinary), true);
 });
 
-test("failed runs retain atomic recovery files", () => {
+test("failed runs retain atomic recovery files", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-conductor-cleanup-"));
   const run = path.join(root, "team-test-1"); mkdirSync(run);
   writeFileSync(path.join(run, "state.json"), JSON.stringify({status:"failed", phase:"stopped"}));
