@@ -6,7 +6,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ModelDescriptor, RateLimitsConfig } from "./types.ts";
 
-type Pool = "worker" | "reviewer";
+import type { ResourcePool as Pool } from "./core/roles.ts";
 type Release = () => void;
 const key = (text: string) => createHash("sha256").update(text).digest("hex").slice(0,24);
 const fileFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;

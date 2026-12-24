@@ -86,18 +86,7 @@ const GATE_KEYS = ["beforeExecution", "beforeMerge", "requiredKinds", "autoAppro
 const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
 const WRITER_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
 
-export const DEFAULT_ROLE_NAMES = [
-  "planner",
-  "worker",
-  "reviewer",
-  "merger",
-  "goal-reviewer",
-  "refactor",
-  "arbiter",
-] as const;
-
-/** Roles that are safe-by-default and cannot mutate the workspace. */
-export const READ_ONLY_ROLES = ["planner", "reviewer", "goal-reviewer"] as const;
+export { roleNames as DEFAULT_ROLE_NAMES, readOnlyRoles as READ_ONLY_ROLES } from "./core/roles.ts";
 
 export const DEFAULT_TIER_CONFIGS: Record<TierName, TierConfig> = {
   fast: {

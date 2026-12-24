@@ -24,17 +24,7 @@ import type {
   ThinkingLevel,
 } from "../types.ts";
 
-export const ORCHESTRATOR_ROLES = [
-  "planner",
-  "worker",
-  "reviewer",
-  "merger",
-  "goal-reviewer",
-  "refactor",
-  "arbiter",
-] as const;
-
-export type BuiltinOrchestratorRole = (typeof ORCHESTRATOR_ROLES)[number];
+export { roleNames as ORCHESTRATOR_ROLES, type Role as BuiltinOrchestratorRole } from "../core/roles.ts";
 export type OrchestrationMode = "goal" | "team" | "direct" | string;
 export type OrchestrationPhase =
   | "plan"

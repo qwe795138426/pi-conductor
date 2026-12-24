@@ -38,19 +38,12 @@ import {
   type ListRunsOptions,
   type RunSummary,
 } from "./observability.ts";
-import { resolveAllRolePolicies, resolveRolePolicy } from "./roles.ts";
+import { policyCapabilityOverrides, resolveAllRolePolicies, resolveRolePolicy } from "./roles.ts";
 import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type RunActivity, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
 import { UsageLedger } from "./usage.ts";
 
-const PHASE_BY_ROLE: Record<string, string> = {
-  planner: "plan",
-  worker: "execute",
-  reviewer: "review",
-  "goal-reviewer": "goal-review",
-  merger: "merge",
-  refactor: "refactor",
-  arbiter: "arbiter",
-};
+import { phaseFor } from "../core/roles.ts";
+import { RunExecution } from "../core/execution.ts";
 
 export class Orchestrator {
   private config: ConductorConfig;
@@ -206,7 +199,7 @@ export class Orchestrator {
       result[role] = resolveRolePolicy(
         this.config,
         role,
-        { mode, phase: PHASE_BY_ROLE[role] ?? "handoff" },
+        { mode, phase: phaseFor(role) },
         this.overrides,
       );
     }
@@ -454,37 +447,36 @@ export class Orchestrator {
     return this.executeGoalRun(options);
   }
 
-  private async executeGoalRun(options: OrchestratorGoalOptions, resumeDir?: string, continueDir?: string): Promise<GoalRunResult> {
-    const runId = options.runId ?? createGoalRunId(this.now);
-    const cwd = path.resolve(options.cwd ?? this.cwd);
-    const controller = options.controller ?? new GoalController();
-    const runConfig = this.configForRun(cwd);
-    const raw =
-      options.runners ??
-      createSessionGoalRunners({
+  private sessionOptions(runId:string, mode:"goal"|"team", cwd:string, config:ConductorConfig, inspectionOnly=false) {
+    return {
+        inspectionOnly,
         trustedMcpRoot: this.trustedMcpRoot === cwd ? cwd : undefined,
-        config: runConfig,
+        config,
         router: this.router,
         registry: this.registry,
         modelRuntime: this.modelRuntime,
         modelRegistry: this.modelRegistry ?? this.registry,
         rateLimiter: this.rateLimiter,
-        onActivity: (event) => this.recordActivity(runId, event),
+        onActivity: (event:import("../types.ts").RunActivityEvent) => this.recordActivity(runId, event),
         onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
         sdk: this.sdk,
-        roleOverrides: (role) => {
-          const policy = this.resolvePolicy(role, { mode: "goal", phase: PHASE_BY_ROLE[role] ?? "handoff" });
-          return {
-            tier: policy.tier,
-            thinking: policy.thinking,
-            tools: [...policy.grants.directTools],
-            mcp: [...policy.grants.mcpToolPatterns],
-            network: policy.network,
-            readOnly: policy.readOnly,
-            extensions: [...policy.extensions],
-          };
+        roleOverrides: (role:string) => {
+          const policy = this.resolvePolicy(role,{mode,phase:phaseFor(role)});
+          const overrides = policyCapabilityOverrides(policy);
+          if (!inspectionOnly) return overrides;
+          return {...overrides,readOnly:true,network:false,mcp:[],extensions:[],
+            tools:policy.grants.directTools.filter(t=>["read","grep","find","ls"].includes(t))};
         },
-      });
+    };
+  }
+
+  private async executeGoalRun(options: OrchestratorGoalOptions, resumeDir?: string, continueDir?: string): Promise<GoalRunResult> {
+    const runId = options.runId ?? createGoalRunId(this.now);
+    const cwd = path.resolve(options.cwd ?? this.cwd);
+    const controller = options.controller ?? new GoalController();
+    const runConfig = this.configForRun(cwd);
+    const execution = new RunExecution(runId,this.resources);
+    const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     const routingStart = this.router.getDecisions().length;
@@ -503,11 +495,11 @@ export class Orchestrator {
         runDir: options.runDir,
         artifactRoot: options.artifactRoot ?? this.artifactRoot,
         runners: {
-          planner: request => this.resources.run("worker",runId,request.signal,()=>raw.planner(request)),
-          worker: request => this.resources.run("worker",runId,request.signal,()=>raw.worker(request)),
-          reviewer: request => this.resources.run("reviewer",runId,request.signal,()=>raw.reviewer(request)),
-          goalReviewer: request => this.resources.run("reviewer",runId,request.signal,()=>raw.goalReviewer(request)),
-        } as import("../goal/types.ts").GoalRunners,
+          planner: execution.bind("planner",raw.planner),
+          worker: execution.bind("worker",raw.worker),
+          reviewer: execution.bind("reviewer",raw.reviewer),
+          goalReviewer: execution.bind("goal-reviewer",raw.goalReviewer),
+        },
         controller,
         approvalGate: this.gates.hook(),
         commit: options.commit,
@@ -642,35 +634,11 @@ export class Orchestrator {
     const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(repoRoot);
-    let worker = options.worker;
-    let arbiter = options.arbiter;
-    if (!worker || !arbiter) {
-      const runners = createSessionTeamRunners({
-        trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
-        config: runConfig,
-        router: this.router,
-        registry: this.registry,
-        modelRuntime: this.modelRuntime,
-        modelRegistry: this.modelRegistry ?? this.registry,
-        rateLimiter: this.rateLimiter,
-        onActivity: (event) => this.recordActivity(runId, event),
-        sdk: this.sdk,
-        roleOverrides: (role) => {
-          const policy = this.resolvePolicy(role, { mode: "team", phase: PHASE_BY_ROLE[role] ?? "handoff" });
-          return {
-            tier: policy.tier,
-            thinking: policy.thinking,
-            tools: [...policy.grants.directTools],
-            mcp: [...policy.grants.mcpToolPatterns],
-            network: policy.network,
-            readOnly: policy.readOnly,
-            extensions: [...policy.extensions],
-          };
-        },
-      });
-      worker ??= runners.worker;
-      arbiter ??= runners.arbiter;
-    }
+    const execution = new RunExecution(runId,this.resources);
+    const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);
+    const runners = createSessionTeamRunners(session);
+    const worker = options.worker ?? runners.worker;
+    const arbiter = options.arbiter ?? runners.arbiter;
     const runDir = resolveTeamRunDir({ repoRoot, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     const routingStart = this.router.getDecisions().length;
@@ -680,20 +648,8 @@ export class Orchestrator {
     const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
     this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
-      const review = options.reviewer ?? (!options.worker && this.config.review.requireIndependentReview
-          ? createSessionGoalRunners({config:runConfig,router:this.router,registry:this.registry,inspectionOnly:options.readOnly,
-              trustedMcpRoot: this.trustedMcpRoot === repoRoot ? repoRoot : undefined,
-              modelRuntime:this.modelRuntime,modelRegistry:this.modelRegistry ?? this.registry,sdk:this.sdk,
-              rateLimiter:this.rateLimiter,onActivity:event=>this.recordActivity(runId,event),
-              roleOverrides:role=>{
-                const policy=this.resolvePolicy(role,{mode:"team",phase:PHASE_BY_ROLE[role] ?? "handoff"});
-                if (options.readOnly) return {tier:policy.tier,thinking:policy.thinking,
-                  tools:policy.grants.directTools.filter(t=>["read","grep","find","ls"].includes(t)),
-                  mcp:[],network:false,readOnly:true,extensions:[]};
-                return {tier:policy.tier,thinking:policy.thinking,tools:[...policy.grants.directTools],
-                  mcp:[...policy.grants.mcpToolPatterns],network:policy.network,readOnly:role === "worker" ? policy.readOnly : true,extensions:[...policy.extensions]};
-              },
-              onOutcome:outcome=>this.router.recordOutcome(outcome)}).reviewer : undefined);
+      const review = options.reviewer ?? (!options.worker && runConfig.review.requireIndependentReview
+        ? createSessionGoalRunners(session).reviewer : undefined);
       const result = await runTeam({
         config: runConfig,
         tasks: options.tasks,
@@ -702,9 +658,9 @@ export class Orchestrator {
         runId,
         runDir: options.runDir,
         artifactRoot: options.artifactRoot ?? this.artifactRoot,
-        worker: request => this.resources.run("worker",runId,request.signal,()=>worker!(request)),
-        reviewer: review ? request => this.resources.run("reviewer",runId,request.signal,()=>review(request)) : undefined,
-        arbiter: arbiter ? request => this.resources.run("reviewer",runId,request.signal,()=>arbiter!(request)) : undefined,
+        worker: execution.bind("worker",worker),
+        reviewer: review && execution.bind("reviewer",review),
+        arbiter: execution.bind("arbiter",arbiter),
         escalate: options.escalate,
         regenerateGeneratedFiles: options.regenerateGeneratedFiles,
         generatedFilePatterns: options.generatedFilePatterns,
