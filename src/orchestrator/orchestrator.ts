@@ -1,6 +1,7 @@
 import { ResourceScheduler } from "../resources.ts";
 import { assertCheckpointPath } from "../checkout-lock.ts";
 import { beginIntermediates } from "../intermediates.ts";
+import { cleanupArtifacts } from "../artifact-cleanup.ts";
 import { sanitizeProgressText } from "../progress.ts";
 import { appendFileSync, constants, openSync, closeSync, existsSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -519,6 +520,9 @@ export class Orchestrator {
     const cwd = path.resolve(options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(cwd);
+    if (runConfig.artifacts.cleanup?.enabled !== false) {
+      cleanupArtifacts({ root: path.resolve(cwd, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs });
+    }
     const execution = new RunExecution(runId,this.resources);
     const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
@@ -715,6 +719,9 @@ export class Orchestrator {
     const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(repoRoot);
+    if (runConfig.artifacts.cleanup?.enabled !== false) {
+      cleanupArtifacts({ root: path.resolve(repoRoot, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs });
+    }
     const execution = new RunExecution(runId,this.resources);
     const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);
     const runners = createSessionTeamRunners(session);

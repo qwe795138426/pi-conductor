@@ -142,9 +142,16 @@ export interface RoutingConfig {
   modelCooldownMs: number;
 }
 
+export interface ArtifactsCleanupConfig {
+  enabled?: boolean;
+  maxBatch?: number;
+  minAgeMs?: number;
+}
+
 export interface ArtifactsConfig {
   root: string;
   persistSessions: boolean;
+  cleanup?: ArtifactsCleanupConfig;
 }
 
 export interface GatesConfig {

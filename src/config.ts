@@ -79,7 +79,8 @@ const ROUTING_KEYS = [
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
 const RATE_LIMIT_KEYS = ["default", "providers", "models", "maxConcurrentPerProvider", "maxWorkers", "maxReviewers"] as const;
 const RATE_LIMIT_RULE_KEYS = ["rpm", "adaptive", "minRpm"] as const;
-const ARTIFACT_KEYS = ["root", "persistSessions"] as const;
+const ARTIFACT_KEYS = ["root", "persistSessions", "cleanup"] as const;
+const ARTIFACT_CLEANUP_KEYS = ["enabled", "maxBatch", "minAgeMs"] as const;
 const ORCHESTRATOR_KEYS = ["gates", "roleOverrides", "modeOverrides", "phaseOverrides"] as const;
 const GATE_KEYS = ["beforeExecution", "beforeMerge", "requiredKinds", "autoApprove"] as const;
 
@@ -208,6 +209,7 @@ export const DEFAULT_RATE_LIMITS: RateLimitsConfig = {
 export const DEFAULT_ARTIFACTS: ArtifactsConfig = {
   root: "tmp/pi-conductor",
   persistSessions: false,
+  cleanup: { enabled: true, maxBatch: 50, minAgeMs: 60 * 60 * 1000 },
 };
 
 export const DEFAULT_GATES: GatesConfig = {
@@ -603,6 +605,15 @@ export function validateConfigObject(
       }
       if ("persistSessions" in value.artifacts) {
         checkBoolean(value.artifacts.persistSessions, "artifacts.persistSessions", issues);
+      }
+      if ("cleanup" in value.artifacts) {
+        if (!isPlainObject(value.artifacts.cleanup)) issues.push("artifacts.cleanup: expected an object");
+        else {
+          checkKnownKeys(value.artifacts.cleanup, ARTIFACT_CLEANUP_KEYS, "artifacts.cleanup", issues);
+          if ("enabled" in value.artifacts.cleanup) checkBoolean(value.artifacts.cleanup.enabled, "artifacts.cleanup.enabled", issues);
+          if ("maxBatch" in value.artifacts.cleanup) checkPositiveInteger(value.artifacts.cleanup.maxBatch, "artifacts.cleanup.maxBatch", issues);
+          if ("minAgeMs" in value.artifacts.cleanup) checkPositiveInteger(value.artifacts.cleanup.minAgeMs, "artifacts.cleanup.minAgeMs", issues, true);
+        }
       }
     }
   }

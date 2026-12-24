@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { cleanupArtifacts, type ArtifactCleanupOptions, type ArtifactCleanupResult } from "./artifact-cleanup.ts";
+
+export { cleanupArtifacts };
+export type { ArtifactCleanupOptions, ArtifactCleanupResult };
 
 // Only files written through the internal stores during this execution are eligible.
 const active = new Map<string, Map<string, string>>();
