@@ -179,6 +179,10 @@ function isGitMetadata(dir: string): boolean {
  * untracked files: that would enter private directories before we can reject them. */
 function untrackedFiles(root: string, runDir: string, beforeIgnore: (files: string[]) => void, excludesFile: string | undefined, tracked?: Set<string>): string[] {
   const limit = tracked ? maxEntries : 512;
+  const internal = (file: string) => {
+    const rel = path.relative(root, file).split(path.sep).join("/");
+    return rel === "pi-conductor" || rel.startsWith("pi-conductor/");
+  };
   let count = 0;
   const files: string[] = [];
   let dirs = [root];
@@ -194,7 +198,7 @@ function untrackedFiles(root: string, runDir: string, beforeIgnore: (files: stri
           if (tracked && dir === root && entry.name === ".git") continue;
           const file = path.join(dir, entry.name);
           if (protectedPath(file) || entry.isSymbolicLink()) throw new Error("protected workspace path");
-          if (file === runDir) continue;
+          if (file === runDir || entry.name === ".cleanup-lock" || internal(file)) continue;
           const name = path.relative(root, file).split(path.sep).join("/");
           if (tracked?.has(name)) continue;
           names.push(name);
@@ -238,6 +242,10 @@ export function workspaceSnapshot(cwd: string, runDir: string, expected?: Worksp
     if (expected) assertSameWorkspace(expected, identity);
     const root = identity.repoRoot ?? identity.cwd;
     if (!safeRoot(root) || !safeGitMetadata(identity)) return undefined;
+    const internal = (file: string) => {
+      const rel = path.relative(root, file).split(path.sep).join("/");
+      return rel === "pi-conductor" || rel.startsWith("pi-conductor/");
+    };
     const hash = createHash("sha256");
     let total = 0, dirty = false;
     const sizes = new Map<string, number>();
@@ -345,7 +353,7 @@ export function workspaceSnapshot(cwd: string, runDir: string, expected?: Worksp
         const name = entry.slice(entry.indexOf("\t") + 1);
         if (!/^100(?:644|755) [a-f0-9]+ 0\t/.test(entry) || protectedPath(path.join(root, name))) return undefined;
         tracked.add(name);
-        if (tracked.size > maxEntries || path.join(root, name).startsWith(runDir + path.sep)) return undefined;
+        if (tracked.size > maxEntries || path.basename(name) === ".cleanup-lock" || internal(path.join(root, name))) return undefined;
         include(name, true);
       }
       // Status can read tracked content in addition to our digest pass.
@@ -356,6 +364,7 @@ export function workspaceSnapshot(cwd: string, runDir: string, expected?: Worksp
       dirty = !!status;
     }
     for (const name of untrackedFiles(root, runDir, beforeIgnore, excludesFile, tracked)) {
+      if (internal(path.join(root, name))) continue;
       include(name, false);
       dirty = true;
     }
