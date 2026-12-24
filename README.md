@@ -65,7 +65,7 @@ pi install ./pi-conductor
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
 - `conductor_doctor` 显示工作目录、Git、flock、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
 - `conductor_route_preview` 接受 `{"description":"修复文档拼写","role":"worker","risk":"low"}`，预览新任务的模型、思考等级和路由依据。不会改变运行中会话的模型选择或写入路由日志。
-- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "cancel" | "steer" | "reply", runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal。每次启动、`continue` 或从磁盘 `resume` 时重新读取 `budgets`，受信任项目配置优先；不改变并行运行中的预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。Team 不支持持久化恢复。
+- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "cancel" | "steer" | "reply", cwd?, runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal。每次启动、`continue` 或从磁盘 `resume` 时重新读取 `budgets`，受信任项目配置优先；不改变并行运行中的预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。Team 不支持持久化恢复。
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
@@ -77,7 +77,20 @@ pi install ./pi-conductor
 - 路由约定：`worker:<taskId>` 表示任务 worker；`task:<taskId>` 是 peer 目标别名；`planner` / `orchestrator` / `reviewer` / `user` 是向上收件人；`all` 是广播。`request_help` 默认发往 `orchestrator` 并抄送 `planner`。
 - 消息按 `critical > urgent > routine` 排序；`request`/`escalation` 默认需要回复；回复通过 `replyTo`/`threadId` 保持线程。`MessageBus` 参考 D-Bus 的语义：well-known 名称（`planner`、`worker:T1`、`orchestrator`）、订阅/匹配规则、method call（`call`）、signal 广播（`signal`）、reply、离线队列和每个收件人的 deliveredTo 回执；JSONL 只作为审计日志，不是传输轮询机制。
 - Goal 在 worker 启动前会把 `worker:<taskId>` 的未读消息注入 prompt，在 replan 时把 `planner` 收件箱（包括 worker 的求助）注入 planner feedback；Team 在任务启动前同样注入 `worker:<taskId>` 消息并保留 steering mailbox 的 task/wave/broadcast 目标。
-- 所有消息写入 run 目录用于审计和重试恢复；同进程内由 `MessageBus` 实时路由并 `steer()` 注入运行中的会话。跨独立进程（例如两个 Paseo 进程）目前仍以持久化文件和任务边界恢复为主，尚未提供独立 daemon/socket 总线。
+- 所有消息写入 run 目录用于审计和重试恢复；同进程内由 `MessageBus` 实时路由并 `steer()` 注入运行中的会话。跨进程只转发下列运行控制，不开放通用消息总线。
+
+### Linux 跨进程运行控制
+
+例如在另一个 Pi / Paseo 进程中调用 `conductor_control`：
+
+```json
+{"cwd":"/home/me/project","runId":"goal-123","action":"steer","message":"先验证边界条件"}
+```
+
+- 两个进程必须在同一台 Linux 主机、同一用户和同一 `agentDir`（默认 `~/.pi/agent`，或 `PI_CODING_AGENT_DIR`）下。**同时指定 `cwd` 和 `runId`** 时，按工作区真实路径和运行 ID 精确匹配，优先本进程，否则尝试对应的活动端点。`pause`、`resume`、`cancel`（可带 `message`）、`steer`（需 `message`）、`reply`（需 `messageId` 和 `message`）复用原控制器和消息投递逻辑；收到回执不等于已到达检查点。
+- Linux 上这五种动作指定完整目标时只控制活跃运行，**不会因连接失败从磁盘启动任务**。省略任一目标参数、使用斜杠命令或在非 Linux 平台时，只使用原本地逻辑；省略 ID 默认选择本进程最新运行。恢复已落盘的暂停 Goal 时，在原工作区显式调用 `{"action":"resume","runId":"goal-123"}`，不传 `cwd`。`continue` 始终是本地检查点操作，不经 IPC。
+- 每次运行使用私有目录（0700）中的 Unix socket（0600），通常在 `agentDir/.pi-conductor-control`；若 `agentDir` 位于目标工作区内，为避免干扰恢复快照，改用 `/tmp/pi-conductor-<目标摘要>`。需要 Linux `/proc/self/fd`；`agentDir` 应归当前用户、不可由组或其他用户写入，路径不能经过符号链接。端点身份包含用户、agentDir、工作区和运行 ID；同一目标并发启动只允许一个。权限或路径不安全、端点被占用时拒绝注册；正常结束移除本次端点，异常退出后仅下次启动时检查并清除确认已拒绝连接的旧 socket。
+- 无轮询、无网络监听、无远程命令执行。单次 JSON 帧上限 64 KiB。未连接、断连、拒绝、取消或 3 秒内未收到响应均返回错误，不重试；发送后超时或取消不代表操作未生效。IPC 不记录或回显正文，但原运行的消息审计与检查点仍按原规则保存，请勿发送凭据。
 
 ### 长任务进度与取消
 
@@ -218,7 +231,7 @@ pi install ./pi-conductor
 
 ## 团队并行模式（Team mode）
 
-工具 `conductor_goal`、`conductor_team`、`conductor_doctor`、`conductor_status`、`conductor_runs` 和 `conductor_control` 支持可选 `cwd`：已有目录的绝对路径，或相对 Pi 会话目录的路径。一次 shell 的 cd 不会改变后续工具目录。跨目录恢复时传入原 cwd 和 runId。不会切换宿主目录，也不会因指定路径而信任目标项目的 .pi 配置或 MCP。
+工具 `conductor_goal`、`conductor_team`、`conductor_doctor`、`conductor_status`、`conductor_runs` 和 `conductor_control` 支持可选 `cwd`：已有目录的绝对路径，或相对 Pi 会话目录的路径。一次 shell 的 cd 不会改变后续工具目录。跨目录 `continue` 时传入原 cwd 和 runId；Linux 上从磁盘 `resume` 的参数见上文。不会切换宿主目录，也不会因指定路径而信任目标项目的 .pi 配置或 MCP。
 
 - 检查 `conductor_doctor({cwd})` 返回的 git 和 hasHead；没有 HEAD 时不需要初始化、复制仓库或创建基线提交。
 - 并行检查当前文件（包括未跟踪和未提交内容）：`conductor_team({cwd, readOnly:true, maxConcurrency:5, tasks})`。只读 worker 和 reviewer 的文件工具限 read/grep/find/ls，禁用 shell、MCP、外部扩展及联网，不创建工作树、不提交、不合并；运行记录仍写入目标目录的 artifacts 路径。工具授权不是操作系统沙箱。自定义 SDK runner 须自行遵守只读约定。

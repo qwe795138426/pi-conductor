@@ -42,6 +42,7 @@ import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type Orch
 import { UsageLedger } from "./usage.ts";
 
 import { phaseFor } from "../core/roles.ts";
+import { listenControl, captureWorkspaceIdentity, matchesWorkspaceIdentity, type ControlCommand, type WorkspaceIdentity } from "../core/control.ts";
 import { RunExecution } from "../core/execution.ts";
 
 export class Orchestrator {
@@ -61,6 +62,7 @@ export class Orchestrator {
   private readonly overrides: OrchestratorPolicyOverrides;
   private readonly now: () => Date;
   private readonly activeRuns = new Map<string, ActiveRunInfo>();
+  private readonly runWorkspaceIdentities = new Map<string, WorkspaceIdentity>();
   private readonly runActivity = new Map<string, RunActivity>();
   private readonly listeners = new Set<(event: OrchestratorEvent) => void>();
   private routingLogPath: string;
@@ -226,19 +228,34 @@ export class Orchestrator {
   // Active run registry + controls
   // ---------------------------------------------------------------------------
 
-  trackRun(info: Omit<ActiveRunInfo, "startedAt"> & { startedAt?: string }): ActiveRunInfo {
+  trackRun(info: Omit<ActiveRunInfo, "startedAt"> & { startedAt?: string }, workspaceIdentity?: WorkspaceIdentity): ActiveRunInfo {
     if (this.activeRuns.has(info.runId)) throw new Error("Run already active: " + info.runId);
-    const entry: ActiveRunInfo = { ...info, startedAt: info.startedAt ?? this.now().toISOString() };
+    let identity = workspaceIdentity;
+    if (!identity && info.cwd) {
+      try { identity = captureWorkspaceIdentity(info.cwd); } catch { /* Unverifiable manual registrations cannot match explicit cwd controls. */ }
+    }
+    if (identity && (!info.cwd || !matchesWorkspaceIdentity(identity, info.cwd))) {
+      throw new Error("Active run workspace identity changed or cannot be verified");
+    }
+    const entry: ActiveRunInfo = { ...info, ...(identity ? { cwd: identity.cwd } : {}), startedAt: info.startedAt ?? this.now().toISOString() };
     this.activeRuns.set(entry.runId, entry);
+    if (identity) this.runWorkspaceIdentities.set(entry.runId, identity);
     this.runActivity.set(entry.runId, { runId: entry.runId, startedAt: entry.startedAt, lastActivityAt: entry.startedAt });
     this.emit({ type: "run_started", runId: entry.runId, mode: entry.mode, message: `${entry.mode} run ${entry.runId} started` });
     return entry;
+  }
+
+  matchesActiveRunWorkspace(runId: string, cwd: string): boolean {
+    const run = this.activeRuns.get(runId);
+    const identity = this.runWorkspaceIdentities.get(runId);
+    return !!run?.cwd && !!identity && run.cwd === identity.cwd && matchesWorkspaceIdentity(identity, cwd);
   }
 
   untrackRun(runId: string): void {
     const entry = this.activeRuns.get(runId);
     if (!entry) return;
     this.activeRuns.delete(runId);
+    this.runWorkspaceIdentities.delete(runId);
     this.runActivity.delete(runId);
     this.workFeeds.delete(runId);
     this.recentWork.delete(runId);
@@ -341,6 +358,43 @@ export class Orchestrator {
   }
 
   private readonly runBuses = new Map<string, MessageBus>();
+
+  controlRun(runId: string, command: ControlCommand): ActiveRunInfo | undefined {
+    switch (command.action) {
+      case "pause": return this.pauseRun(runId);
+      case "resume": return this.resumeRun(runId);
+      case "cancel": return this.cancelRun(runId, command.message);
+      case "steer": return this.steerRun(command.message, runId);
+      case "reply": return this.replyToRequest(runId, command.messageId, command.message);
+    }
+  }
+
+  private async openRun(info: Pick<ActiveRunInfo, "mode" | "runId" | "controller"> & { cwd: string },
+    dir: string, progress?: (event: RunProgressUpdate) => void) {
+    const { runId, mode, cwd, controller } = info;
+    const workspaceIdentity = captureWorkspaceIdentity(cwd);
+    const close = await listenControl({ agentDir: this.agentDir, cwd, runId }, command => {
+      if (this.activeRuns.get(runId)?.controller !== controller || !this.controlRun(runId, command)) {
+        throw new Error("No matching active run");
+      }
+      return { mode, paused: controller.isPaused(), cancelled: controller.isCancelled() };
+    });
+    let disconnect;
+    try {
+      if (!matchesWorkspaceIdentity(workspaceIdentity, cwd)) throw new Error("Active run workspace identity changed or cannot be verified");
+      disconnect = this.connectRun(runId, mode, dir, progress);
+      this.trackRun({ ...info, cwd: workspaceIdentity.cwd }, workspaceIdentity);
+    } catch (error) {
+      disconnect?.();
+      await close();
+      throw error;
+    }
+    return async () => {
+      disconnect();
+      this.untrackRun(runId);
+      await close();
+    };
+  }
 
   private connectRun(runId: string, mode: "goal" | "team", dir: string, progress?: (event: RunProgressUpdate) => void) {
     if (this.activeRuns.has(runId) || this.runBuses.has(runId)) throw new Error("Run already active: " + runId);
@@ -470,10 +524,9 @@ export class Orchestrator {
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
-    const disconnect = this.connectRun(runId, "goal", runDir, options.onProgress);
+    const finish = await this.openRun({ runId, mode: "goal", controller, cwd }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
     const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress);
-    this.trackRun({ runId, mode: "goal", controller, cwd });
     try {
       const runOptions = {
         config: runConfig,
@@ -547,8 +600,7 @@ export class Orchestrator {
       return result;
     } finally {
       intermediates.close();
-      disconnect();
-      this.untrackRun(runId);
+      await finish();
     }
   }
 
@@ -632,10 +684,9 @@ export class Orchestrator {
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
-    const disconnect = this.connectRun(runId, "team", runDir, options.onProgress);
+    const finish = await this.openRun({ runId, mode: "team", controller, cwd: repoRoot }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
     const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
-    this.trackRun({ runId, mode: "team", controller, cwd: repoRoot });
     try {
       const review = options.reviewer ?? (!options.worker && runConfig.review.requireIndependentReview
         ? createSessionGoalRunners(session).reviewer : undefined);
@@ -723,8 +774,7 @@ export class Orchestrator {
       return result;
     } finally {
       intermediates.close();
-      disconnect();
-      this.untrackRun(runId);
+      await finish();
     }
   }
 

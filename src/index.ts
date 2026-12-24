@@ -3,6 +3,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 
+import { parseCommand, sendControl } from "./core/control.ts";
 import { defaultConfig, loadConfig } from "./config.ts";
 import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
 import { createToolProgressReporter, startHeartbeat } from "./progress.ts";
@@ -871,7 +872,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       description: "Control an active goal/team, resume a saved paused goal, or continue the latest failed/blocked/timeout/unmet goal in its original workspace.",
       promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer), or continue a saved unfinished goal.",
       promptGuidelines: [
-        "Use conductor_control with action=steer to send guidance to a running worker or goal loop.",
+        "On Linux specify both cwd and runId for live-only control across Pi processes. To resume a saved paused goal, omit cwd in its original workspace.",
       ],
       parameters: Type.Object({
         cwd: workspaceDirectory,
@@ -887,34 +888,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const cwd = toolCwd(ctx, params.cwd);
           const action = typeof params.action === "string" ? params.action.trim().toLowerCase() : "";
           const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
-          const message = typeof params.message === "string" ? params.message.trim() : "";
-          if (params.cwd !== undefined && action !== "continue") {
-            const active = orchestrator.getActiveRun(runId);
-            if (active && (!active.cwd || realpathSync(active.cwd) !== cwd)) return errorResult("Active run cwd mismatch; specify the matching runId");
-          }
-          let run;
-          if (action === "pause") run = orchestrator.pauseRun(runId);
-          else if (action === "resume") {
-            run = orchestrator.resumeRun(runId);
-            if (!run && runId) {
-              const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
-              try {
-                const result = await orchestrator.resumePausedGoal(runId, {
-                  cwd, signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
-                });
-                refreshWidget();
-                return {
-                  content: [{ type: "text", text: "goal " + result.state.status + " — " + result.reportPath }],
-                  details: { ok: result.state.status === "complete", action, runId, mode: "goal", status: result.state.status, reportPath: result.reportPath },
-                };
-              } finally {
-                stopHeartbeat();
-                progress.flush();
-                progress.dispose();
-              }
-            }
-          }
-          else if (action === "continue") {
+          if (params.runId !== undefined && !runId) return errorResult("Invalid control runId");
+          if (action === "continue") {
             const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
             try {
               const result = await orchestrator.continueGoal(runId, {
@@ -931,34 +906,56 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               progress.dispose();
             }
           }
-          else if (action === "cancel") run = orchestrator.cancelRun(runId, message || undefined);
-          else if (action === "reply") {
-            if (!runId || !message || typeof params.messageId !== "string") return errorResult("reply needs runId, messageId and message");
-            run = orchestrator.replyToRequest(runId, params.messageId, message);
+          const command = parseCommand({ action,
+            ...(params.message !== undefined ? { message: params.message } : {}),
+            ...(params.messageId !== undefined ? { messageId: params.messageId } : {}),
+          });
+          if (action === "reply" && !runId) return errorResult("reply needs runId");
+          const signal = _signal ?? ctx?.signal;
+          if (signal?.aborted) return errorResult("Control request cancelled");
+          const active = orchestrator.getActiveRun(runId);
+          const activePathMatches = !!active?.cwd && (() => {
+            try { return realpathSync(active.cwd) === cwd; } catch { return false; }
+          })();
+          const localWorkspaceMatches = !!active && activePathMatches && orchestrator.matchesActiveRunWorkspace(active.runId, cwd);
+          if (active && params.cwd !== undefined && activePathMatches && !localWorkspaceMatches) {
+            return errorResult("Active run workspace identity changed or cannot be verified");
           }
-          else if (action === "steer") {
-            if (!message) return errorResult("message is required for steer");
-            run = orchestrator.steerRun(message, runId);
+          const matches = active && (params.cwd === undefined || localWorkspaceMatches);
+          let state;
+          if (matches) {
+            const run = orchestrator.controlRun(active.runId, command);
+            if (!run) return errorResult("No matching active run");
+            state = { mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() };
+            refreshWidget();
+          } else if (params.cwd !== undefined && runId && process.platform === "linux") {
+            // An explicit pair is live-only. Never fall back to a checkpoint after IPC failure.
+            state = await sendControl({ agentDir: orchestrator.agentDir, cwd, runId }, command, signal);
+          } else if (active) {
+            return errorResult("Active run cwd mismatch; specify the matching runId");
+          } else if (action === "resume" && runId) {
+            const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
+            try {
+              const result = await orchestrator.resumePausedGoal(runId, {
+                cwd, signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
+              });
+              refreshWidget();
+              return {
+                content: [{ type: "text", text: "goal " + result.state.status + " — " + result.reportPath }],
+                details: { ok: result.state.status === "complete", action, runId, mode: "goal", status: result.state.status, reportPath: result.reportPath },
+              };
+            } finally {
+              stopHeartbeat();
+              progress.flush();
+              progress.dispose();
+            }
           } else {
-            return errorResult(`unknown control action: ${action || "(empty)"}`);
+            return { content: [{ type: "text", text: "no active run found" }], details: { ok: false, action, runId } };
           }
-          if (!run) {
-            return {
-              content: [{ type: "text", text: `no active run found${runId ? ` for ${runId}` : ""}` }],
-              details: { ok: false, action, runId },
-            };
-          }
-          refreshWidget();
+          const targetId = runId ?? active!.runId;
           return {
-            content: [{ type: "text", text: `${action} sent to ${run.runId}${message ? `: ${message}` : ""}` }],
-            details: {
-              ok: true,
-              action,
-              runId: run.runId,
-              mode: run.mode,
-              paused: run.controller.isPaused(),
-              cancelled: run.controller.isCancelled(),
-            },
+            content: [{ type: "text", text: `${action} sent to ${targetId}` }],
+            details: { ok: true, action, runId: targetId, ...state },
           };
         } catch (error) {
           return errorResult(error);
