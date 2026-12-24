@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { matchesWorkspaceIdentity, type WorkspaceIdentity as DirectoryIdentity } from "../core/control.ts";
 import { trackIntermediate } from "../intermediates.ts";
 import { assertCheckpointPath, verifyWorkspaceIdentity, type WorkspaceIdentity } from "../checkout-lock.ts";
 import { runGit, WorktreeManager } from "./worktree.ts";
@@ -42,7 +43,12 @@ export class TeamStoreError extends Error {
   }
 }
 export interface TeamRunPolicy {
-  version: 1;
+  version: 2;
+  directory: DirectoryIdentity;
+  worktrees: boolean;
+  readOnly: boolean;
+  autoCommit: boolean;
+  authorizationDigest: string;
   approvalRequired: boolean;
   reviewRequired: boolean;
   independentReviewRequired: boolean;
@@ -72,12 +78,7 @@ export function teamRunPolicyDigest(state: RecoverableTeamState & {initialBaseRe
     taskGraphDigest: state.taskGraphDigest,
     worktrees: state.worktrees,
     readOnly: state.readOnly === true,
-    policy: policy && {
-      version: policy.version,
-      approvalRequired: policy.approvalRequired,
-      reviewRequired: policy.reviewRequired,
-      independentReviewRequired: policy.independentReviewRequired,
-    },
+    policy,
   })).digest("hex");
 }
 
@@ -258,10 +259,15 @@ export class TeamStore {
         JSON.stringify(state.waves[i]?.taskIds) !== JSON.stringify(p.taskIds))) throw new TeamStoreError("checkpoint waves do not match task graph");
     if (typeof saved.reviewRequired !== "boolean" || typeof saved.approvalRequired !== "boolean") throw new TeamStoreError("checkpoint review or approval policy is missing");
     const policy = saved.runPolicy;
-    if (!policy || policy.version !== 1 || typeof policy.approvalRequired !== "boolean" ||
+    if (!policy || policy.version !== 2 || !policy.directory ||
+        policy.worktrees !== saved.worktrees || typeof saved.readOnly !== "boolean" || policy.readOnly !== saved.readOnly ||
+        typeof policy.autoCommit !== "boolean" || (policy.readOnly && (policy.worktrees || policy.autoCommit)) ||
+        typeof policy.authorizationDigest !== "string" || !/^[a-f0-9]{64}$/.test(policy.authorizationDigest) ||
+        typeof policy.approvalRequired !== "boolean" ||
         typeof policy.reviewRequired !== "boolean" || typeof policy.independentReviewRequired !== "boolean" ||
         saved.approvalRequired !== policy.approvalRequired || saved.reviewRequired !== policy.reviewRequired ||
         saved.runPolicyDigest !== teamRunPolicyDigest(saved)) throw new TeamStoreError("checkpoint run policy evidence is invalid");
+    if (!matchesWorkspaceIdentity(policy.directory, this.repoRoot)) throw new TeamStoreError("checkpoint workspace identity mismatch");
     const manager = state.worktrees && worktreeRoot ? new WorktreeManager({ repoRoot: this.repoRoot, runId: this.runId, worktreeRoot }) : undefined;
     if (state.worktrees && !manager) throw new TeamStoreError("worktree root is required for recovery");
     for (const task of state.tasks) {

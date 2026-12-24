@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { captureWorkspaceIdentity } from "../core/control.ts";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { reviewTierForTask } from "../goal/graph.ts";
@@ -134,12 +136,20 @@ async function recoverTeam(options: ResumeTeamOptions, mode: "resume" | "continu
     // Loading and path validation precede even the creation of the recovery lock.
     store.loadState();
     const release = lockCheckpoint(store.runDir);
-    try { return await runTeamLocked({...options, tasks: []}, mode); }
+    try {
+      const saved = store.loadState() as RecoverableTeamState;
+      return await runTeamLocked({
+        ...options, tasks: [],
+        readOnly: options.readOnly ?? saved.readOnly,
+        worktrees: options.worktrees ?? saved.worktrees,
+        autoCommit: options.autoCommit ?? saved.runPolicy?.autoCommit,
+      }, mode, saved);
+    }
     finally { release(); }
   }, options.controller);
 }
 
-async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | "continue"): Promise<TeamRunResult> {
+async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | "continue", restored?: RecoverableTeamState): Promise<TeamRunResult> {
   const now = options.now ?? (() => new Date());
   const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? process.cwd());
   if (options.config.review.requireIndependentReview && !options.reviewer) {
@@ -164,15 +174,25 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     artifactRoot: options.artifactRoot,
   });
 
-  let restored: RecoverableTeamState | undefined;
-  if (recoveryMode) {
-    restored = store.loadState() as RecoverableTeamState;
+  const autoCommit = worktreesEnabled && options.autoCommit !== false;
+  const authorizationDigest = createHash("sha256").update(JSON.stringify({
+    host: options.authorization,
+    grants: ["worker", "reviewer", "arbiter"].map(role => resolveCapabilityGrants(config, role)),
+    gates: config.orchestrator.gates,
+    sandboxChecks: config.review.sandboxChecks,
+    worktreeRoot: worktreesEnabled ? config.team.worktreeRoot : undefined,
+    mergeStrategy: config.team.mergeStrategy,
+    generatedFilePatterns: options.generatedFilePatterns,
+  })).digest("hex");
+  if (restored) {
     if (restored.status === "complete") throw new TeamEngineError("cannot recover a completed team run");
     if (recoveryMode === "resume" && restored.status !== "running") throw new TeamEngineError(`use continueTeam for ${restored.status} checkpoints`);
     if (recoveryMode === "continue" && restored.status === "running") throw new TeamEngineError("use resumeTeam for interrupted or paused checkpoints");
     if (restored.worktrees !== worktreesEnabled || Boolean(restored.readOnly) !== Boolean(options.readOnly)) throw new TeamEngineError("recovery workspace mode mismatch");
     store.verifyCheckpoint(restored, config.team.worktreeRoot);
     const policy = restored.runPolicy!;
+    if (policy.autoCommit !== autoCommit) throw new TeamEngineError("recovery autoCommit policy mismatch");
+    if (policy.authorizationDigest !== authorizationDigest) throw new TeamEngineError("recovery approval or permission policy mismatch");
     if (policy.independentReviewRequired !== config.review.requireIndependentReview) {
       throw new TeamEngineError("recovery review policy differs from the original run");
     }
@@ -183,11 +203,17 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       throw new TeamEngineError(policy.reviewRequired ? "recovery requires the original reviewer" : "recovery reviewer policy mismatch");
     }
     if (options.baseRef && tryResolveHead(repoRoot, options.baseRef) !== restored.baseRef) throw new TeamEngineError("requested recovery baseline mismatch");
+    const started = new Set(restored.events.filter(event => event.type === "task_started").map(event => event.taskId));
     for (const task of restored.tasks) {
-      if (task.status !== "completed" && task.attempts !== 0) throw new TeamEngineError(`cannot replay interrupted or failed worker ${task.id}`);
-      if (task.status !== "completed" && task.status !== "pending" && task.status !== "blocked") throw new TeamEngineError(`unsafe task state for recovery: ${task.id}`);
+      if (task.status === "completed") continue;
+      if (task.attempts !== 0 || task.turns !== 0 || task.startedAt || task.published !== undefined || started.has(task.id) ||
+          task.worktreePath || task.branch || task.commit || task.merge || restored.evidence?.[task.id]) {
+        throw new TeamEngineError(`cannot replay interrupted or failed worker ${task.id}`);
+      }
+      if (task.status !== "pending" && task.status !== "blocked") throw new TeamEngineError(`unsafe task state for recovery: ${task.id}`);
     }
   } else if (existsSync(store.statePath)) throw new Error("Team run already exists: " + runId);
+  const previousTurns = restored && new Map(restored.tasks.map(task => [task.id, task.turns]));
   const tasks = normalizeTeamTasks(restored?.tasks ?? options.tasks);
   const wavePlans = planTeamWaves(tasks);
   const taskStateById = new Map<string, TeamTaskState>();
@@ -239,6 +265,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     state.phase = "init";
     state.error = undefined;
     state.waves = waveStates;
+    state.maxConcurrency = effectiveConcurrency;
     state.limits = { maxWaves, maxConcurrency: effectiveConcurrency, taskTimeoutMs, maxTurnsPerTask: config.budgets.maxTurnsPerTask };
   }
 
@@ -821,7 +848,12 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       });
       const saved = state as RecoverableTeamState;
       saved.runPolicy = {
-        version: 1,
+        version: 2,
+        directory: captureWorkspaceIdentity(repoRoot),
+        worktrees: worktreesEnabled,
+        readOnly: options.readOnly === true,
+        autoCommit,
+        authorizationDigest,
         approvalRequired: Boolean(options.approvalGate),
         reviewRequired: Boolean(options.reviewer),
         independentReviewRequired: config.review.requireIndependentReview,
@@ -834,7 +866,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       state.error = `wave budget exceeded: ${wavePlans.length} waves > maxWaves ${maxWaves}`;
       recordEvent({type:"team_budget_exhausted", message:state.error, details:{waves:wavePlans.length,maxWaves}});
       persist();
-      return { state, runDir: store.runDir, statePath: store.statePath, eventsPath: store.eventsPath, reportPath: store.reportPath };
+      return { state, previousTurns, runDir: store.runDir, statePath: store.statePath, eventsPath: store.eventsPath, reportPath: store.reportPath };
     }
     state.phase = "waves";
     recordEvent({
@@ -1222,6 +1254,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
 
   return {
     state,
+    previousTurns,
     runDir: store.runDir,
     statePath: store.statePath,
     eventsPath: store.eventsPath,

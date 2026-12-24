@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, renameSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -1001,4 +1001,25 @@ test("changes after review invalidate Team publication without discarding the wo
     assert.equal(repo.exists("A.txt"),false);
     assert.equal(readFileSync(path.join(worktree,"A.txt"),"utf8"),"unreviewed");
   } finally {repo.cleanup();}
+});
+
+test("Team refuses changed autoCommit, missing policy proof and a replaced checkout at the same path", async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const config = configWith(c => { c.team.worktreeRoot = repo.worktreeRoot; });
+  const options = { config, repoRoot: repo.repo, runId: "pinned", worker: async () => ({ status: "done" as const }),
+    approvalGate: async () => ({ approved: false }) };
+  const first = await runTeam({ ...options, tasks: [task("A")], autoCommit: false });
+  await assert.rejects(continueTeam({ ...options, autoCommit: true }), /autoCommit/);
+  const original = readFileSync(first.statePath, "utf8");
+  const saved = JSON.parse(original);
+  assert.equal(saved.runPolicy.autoCommit, false);
+  delete saved.runPolicy.autoCommit;
+  writeFileSync(first.statePath, JSON.stringify(saved));
+  await assert.rejects(continueTeam(options), /policy evidence/);
+  writeFileSync(first.statePath, original);
+  const old = repo.repo + "-old";
+  renameSync(repo.repo, old);
+  cpSync(old, repo.repo, { recursive: true });
+  await assert.rejects(continueTeam(options), /workspace identity/);
 });

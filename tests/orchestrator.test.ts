@@ -830,3 +830,70 @@ test("TUI snapshot renderers, widget attachment, and dashboard controls work", (
     temp.cleanup();
   }
 });
+
+test("Team recovery keeps published work and charges only new turns, including after host replacement", async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const config = configWith(c => { c.team.worktreeRoot = repo.worktreeRoot; });
+  const options = { config, cwd: repo.repo, agentDir: repo.dir };
+  const host = new Orchestrator(options);
+  const runId = "team-usage";
+  const tasks = [goalTask(), { ...goalTask(), id: "T2", dependencies: ["T1"], predictedFiles: ["other.txt"] }];
+  const calls: string[] = [];
+  const worker: import("../src/team/types.ts").TeamWorkerRunner = async request => {
+    calls.push(request.taskId);
+    writeFileSync(path.join(request.cwd, request.task.predictedFiles[0]), request.taskId);
+    return { status: "done", turns: request.taskId === "T1" ? 3 : 2 };
+  };
+  const first = await host.runTeam({ tasks, runId, worker, onProgress(event) {
+    if (event.type === "task_completed" && event.taskId === "T1") host.cancelRun(runId);
+  } });
+  assert.equal(first.state.status, "cancelled");
+  assert.equal(first.state.tasks[0].published, true);
+  await assert.rejects(host.resumeTeam(runId, { worker }), /continueTeam/);
+  host.setBudgetLoader(() => ({ ...config.budgets, maxWaves: 1 }));
+  const retry = await host.continueTeam(runId, { worker });
+  assert.equal(retry.state.status, "budget_exhausted");
+  assert.equal(host.getUsage().summary({ runId }).turns, 3);
+  const next = new Orchestrator(options);
+  const result = await next.continueTeam(runId, { worker });
+  assert.equal(result.state.status, "complete", result.state.error);
+  assert.deepEqual(calls, ["T1", "T2"]);
+  assert.equal(next.getUsage().summary({ runId }).turns, 2);
+  assert.equal(next.getUsage().summary({ runId }).requests, 2);
+  assert.equal(repo.read("other.txt"), "T2");
+  await assert.rejects(next.continueTeam(runId, { worker }), /completed/);
+});
+
+test("Team recovery rejects approval, review and grant drift and preserves disabled autoCommit", async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const config = configWith(c => { c.team.worktreeRoot = repo.worktreeRoot; });
+  const options = { config, cwd: repo.repo, agentDir: repo.dir };
+  const gates = new ApprovalGateManager({ requireBeforeExecution: true, requireBeforeMerge: true });
+  const host = new Orchestrator({ ...options, gates });
+  const runId = "team-policy";
+  let calls = 0;
+  const worker: import("../src/team/types.ts").TeamWorkerRunner = async request => {
+    calls++;
+    writeFileSync(path.join(request.cwd, "feature.txt"), "uncommitted");
+    return { status: "done" };
+  };
+  const first = await host.runTeam({ tasks: [goalTask()], runId, worker, autoCommit: false });
+  assert.equal(first.state.status, "blocked");
+  for (const changed of [new ApprovalGateManager(), new ApprovalGateManager({
+    requireBeforeExecution: true, requireBeforeMerge: true, autoApprove: true,
+  })]) {
+    await assert.rejects(new Orchestrator({ ...options, gates: changed }).continueTeam(runId, { worker }), /approval/);
+  }
+  const changed = new Orchestrator({ ...options, gates, overrides: { roleOverrides: { worker: { network: !host.resolvePolicy("worker").network } } } });
+  await assert.rejects(changed.continueTeam(runId, { worker }), /permission/);
+  await assert.rejects(host.continueTeam(runId, { worker, reviewer: fakeGoalRunners().reviewer }), /reviewer/);
+  assert.equal(calls, 0);
+  gates.setApprover(() => true);
+  const result = await host.continueTeam(runId, { worker });
+  assert.match(result.state.tasks[0].error ?? "", /autoCommit disabled/);
+  assert.equal(repo.git(["rev-parse", "HEAD"]).stdout, repo.baseRef);
+  await assert.rejects(host.continueTeam(runId, { worker }), /cannot replay/);
+  assert.equal(calls, 1);
+});

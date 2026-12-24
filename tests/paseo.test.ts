@@ -131,6 +131,10 @@ test("explicit cwd targets an unborn checkout for five concurrent readers or one
     assert.equal(doctor.details.git,true);
     assert.equal(doctor.details.hasHead,false);
     let peak=0,active=0;
+    // Hold readers until all five have entered, rather than assuming Git and
+    // scheduler setup always finish within a 30 ms window on a busy host.
+    let releaseReaders!: () => void;
+    const readersReady = new Promise<void>(resolve => { releaseReaders = resolve; });
     const team=o.runTeam.bind(o);
     o.runTeam=options=>team({...options,
       worker:async r=>{
@@ -138,7 +142,15 @@ test("explicit cwd targets an unborn checkout for five concurrent readers or one
         assert.equal(r.capabilities.readOnly,!!options.readOnly);
         if (options.readOnly) assert.deepEqual(r.capabilities.directTools.sort(),["find","grep","ls","read"]);
         peak=Math.max(peak,++active);
-        await new Promise(resolve=>setTimeout(resolve,30));
+        if (options.readOnly) {
+          if (active === 5) releaseReaders();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([readersReady, new Promise<void>((_, reject) => {
+              timer = setTimeout(() => reject(new Error("five concurrent readers did not start")), 3000);
+            })]);
+          } finally { clearTimeout(timer); }
+        } else await new Promise(resolve=>setTimeout(resolve,30));
         active--;
         return {status:"done",summary:"inspected"};
       },reviewer:async()=>({data:{decision:"pass",summary:"ok",criteria:[{criterion:"ok",passed:true,evidence:"source"}]}}),
@@ -656,4 +668,72 @@ test("concurrent Paseo agents isolate run ids, artifacts, routing logs, and work
     repo.cleanup();
     temp.cleanup();
   }
+});
+
+test("headless Team disk actions require explicit identity, restore readOnly and refresh budgets", async t => {
+  const repo = createTempGitRepo();
+  t.after(repo.cleanup);
+  const config = configWith(() => {});
+  const options = { cwd: repo.dir, agentDir: repo.dir, config, artifactRoot: path.join(repo.dir, "artifacts") };
+  const first = createOrchestrator(options);
+  const runId = "headless-team";
+  const task: TeamTask = { id: "A", title: "inspect", scope: "inspect", dependencies: [], acceptanceCriteria: ["ok"],
+    risk: "low", suggestedTier: "fast", blastRadius: "small", predictedFiles: [], checks: [] };
+  const statePath = path.join(options.artifactRoot, runId, "state.json");
+  let interrupted = "";
+  const original = await first.runTeam({ cwd: repo.repo, runId, readOnly: true,
+    tasks: [task, { ...task, id: "B", dependencies: ["A"] }], worker: async () => ({ status: "done" }),
+    onProgress(event) {
+      if (event.type === "wave_started" && !interrupted) {
+        interrupted = readFileSync(statePath, "utf8");
+        first.cancelRun(runId);
+      }
+    },
+  });
+  assert.equal(original.state.status, "cancelled");
+  assert.equal(JSON.parse(interrupted).status, "running");
+  writeFileSync(statePath, interrupted); // simulate loss of the first host before dispatch
+  const next = createOrchestrator(options);
+  const { pi, tools } = createFakePi();
+  piConductor(pi as never, { orchestrator: next });
+  const calls: string[] = [];
+  const worker: import("../src/team/types.ts").TeamWorkerRunner = async request => {
+    assert.equal(request.cwd, repo.repo);
+    assert.equal(request.capabilities.readOnly, true);
+    assert.equal(request.capabilities.network, false);
+    assert.equal(request.worktreePath, undefined);
+    calls.push(request.taskId);
+    return { status: "done", turns: 1 };
+  };
+  const resume = next.resumeTeam.bind(next), retry = next.continueTeam.bind(next);
+  next.resumeTeam = (id, args) => resume(id, { ...args, worker });
+  next.continueTeam = (id, args) => retry(id, { ...args, worker });
+  const control = tools.get("conductor_control")!.execute as ToolExec;
+  const updates: unknown[] = [];
+  const call = (args: Record<string, unknown>) => control("test", args, undefined, (event: unknown) => updates.push(event),
+    { cwd: repo.dir, mode: "rpc", hasUI: false });
+  const target = { cwd: repo.repo, runId, action: "resume-team" };
+  for (const args of [{ action: target.action, runId }, { action: target.action, cwd: repo.repo },
+    { ...target, cwd: repo.dir }, { ...target, runId: "missing" }, { ...target, commit: true },
+    { ...target, action: "continue-team" }]) assert.ok((await call(args)).isError);
+  assert.equal(readFileSync(statePath, "utf8"), interrupted);
+  const damaged = JSON.parse(interrupted);
+  damaged.runPolicy.readOnly = false;
+  writeFileSync(statePath, JSON.stringify(damaged));
+  assert.match(String((await call(target)).details.error), /policy evidence/);
+  writeFileSync(statePath, interrupted);
+  const setLimit = (maxWaves: number) => writeFileSync(path.join(repo.dir, "pi-conductor.json"), JSON.stringify({ budgets: { maxWaves } }));
+  setLimit(1);
+  const limited = await call(target);
+  assert.equal(limited.details.status, "budget_exhausted", limited.content[0].text);
+  assert.equal(limited.details.maxWaves, 1);
+  assert.deepEqual(calls, []);
+  assert.ok((await call(target)).isError);
+  setLimit(3);
+  const result = await call({ ...target, action: "continue-team" });
+  assert.equal(result.details.status, "complete", result.content[0].text);
+  assert.equal(result.details.maxWaves, 3);
+  assert.equal(result.details.mode, "team");
+  assert.deepEqual(calls, ["A", "B"]);
+  assert.ok(updates.length > 0);
 });

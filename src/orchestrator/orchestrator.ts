@@ -1,7 +1,8 @@
 import { ResourceScheduler } from "../resources.ts";
+import { assertCheckpointPath } from "../checkout-lock.ts";
 import { beginIntermediates } from "../intermediates.ts";
 import { sanitizeProgressText } from "../progress.ts";
-import { appendFileSync, constants, openSync, closeSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, constants, openSync, closeSync, existsSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { getMessageBus, messageFilePath, releaseMessageBus, type MessageBus } from "../messaging.ts";
@@ -11,10 +12,10 @@ import { GoalController, type GoalRunResult } from "../goal/types.ts";
 import { continueGoal as continueGoalEngine, resumeGoal, runGoal } from "../goal/engine.ts";
 import { createSessionGoalRunners } from "../goal/session-runners.ts";
 import { createGoalRunId, GoalStore, resolveGoalRunDir } from "../goal/store.ts";
-import { runTeam } from "../team/engine.ts";
+import { continueTeam, resumeTeam, runTeam } from "../team/engine.ts";
 import { createSessionTeamRunners } from "../team/session-runners.ts";
-import { createTeamRunId, resolveTeamRunDir } from "../team/store.ts";
-import type { TeamRunResult } from "../team/types.ts";
+import { createTeamRunId, resolveTeamRunDir, TeamStore, validateTeamRunId } from "../team/store.ts";
+import type { TeamRunOptions, TeamRunResult } from "../team/types.ts";
 import type {
   ConductorConfig,
   ModelRegistryLike,
@@ -38,7 +39,7 @@ import {
   type RunSummary,
 } from "./observability.ts";
 import { policyCapabilityOverrides, resolveAllRolePolicies, resolveRolePolicy } from "./roles.ts";
-import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type RunActivity, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
+import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type RunActivity, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type OrchestratorTeamRecoveryOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
 import { UsageLedger } from "./usage.ts";
 
 import { phaseFor } from "../core/roles.ts";
@@ -671,6 +672,45 @@ export class Orchestrator {
   // ---------------------------------------------------------------------------
 
   async runTeam(options: OrchestratorTeamOptions): Promise<TeamRunResult> {
+    return this.executeTeamRun(options);
+  }
+
+  async resumeTeam(runId: string, options: OrchestratorTeamRecoveryOptions = {}): Promise<TeamRunResult> {
+    return this.recoverTeam("resume", runId, options);
+  }
+
+  async continueTeam(runId: string, options: OrchestratorTeamRecoveryOptions = {}): Promise<TeamRunResult> {
+    return this.recoverTeam("continue", runId, options);
+  }
+
+  private async recoverTeam(mode: "resume" | "continue", id: string, options: OrchestratorTeamRecoveryOptions) {
+    const runId = validateTeamRunId(id);
+    if (this.activeRuns.has(runId)) throw new Error("Team is already active");
+    const repoRoot = path.resolve(options.cwd ?? this.cwd);
+    const artifactRoot = options.artifactRoot ?? this.artifactRoot;
+    // Only select the session restrictions here. The engine re-reads and verifies
+    // the checkpoint under both locks before it can dispatch any runner.
+    const store = new TeamStore({ repoRoot, runId, config: this.config, artifactRoot });
+    const saved = store.loadState();
+    // Host-side logs and handoffs are outside the engine's task evidence checks.
+    for (const file of ["messages.jsonl", "routing.jsonl", "usage.json", "orchestrator.json", "handoffs"]) {
+      assertCheckpointPath(store.runDir, path.join(store.runDir, file));
+    }
+    const handoffs = path.join(store.runDir, "handoffs");
+    if (existsSync(handoffs)) {
+      for (const name of readdirSync(handoffs)) assertCheckpointPath(store.runDir, path.join(handoffs, name));
+    }
+    return this.executeTeamRun({
+      runId, repoRoot, cwd: repoRoot, artifactRoot, tasks: [],
+      readOnly: saved.readOnly === true, worktrees: saved.worktrees,
+      worker: options.worker, reviewer: options.reviewer, arbiter: options.arbiter,
+      escalate: options.escalate, regenerateGeneratedFiles: options.regenerateGeneratedFiles,
+      generatedFilePatterns: options.generatedFilePatterns, controller: options.controller,
+      signal: options.signal, onProgress: options.onProgress,
+    }, mode);
+  }
+
+  private async executeTeamRun(options: OrchestratorTeamOptions, recovery?: "resume" | "continue"): Promise<TeamRunResult> {
     const runId = options.runId ?? createTeamRunId(this.now);
     const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
@@ -690,7 +730,15 @@ export class Orchestrator {
     try {
       const review = options.reviewer ?? (!options.worker && runConfig.review.requireIndependentReview
         ? createSessionGoalRunners(session).reviewer : undefined);
-      const result = await runTeam({
+      // An injected manager may differ from config.orchestrator.gates. Pin the
+      // actual policy and reject changes while waiting for the checkout lock.
+      const gatePolicy = () => ({
+        requiredKinds: this.gates.requiredKindsList().sort(),
+        autoApprove: this.gates["autoApprove"],
+      });
+      const gates = gatePolicy();
+      const approve = this.gates.hook();
+      const runOptions: TeamRunOptions & { runId: string } = {
         config: runConfig,
         tasks: options.tasks,
         repoRoot,
@@ -705,7 +753,18 @@ export class Orchestrator {
         regenerateGeneratedFiles: options.regenerateGeneratedFiles,
         generatedFilePatterns: options.generatedFilePatterns,
         controller,
-        approvalGate: this.gates.hook(),
+        approvalGate: request => {
+          if (JSON.stringify(gates) !== JSON.stringify(gatePolicy())) {
+            return { approved: false, reason: "Team approval policy changed during execution" };
+          }
+          return approve(request);
+        },
+        authorization: {
+          ...gates,
+          trustedMcpRoot: session.trustedMcpRoot,
+          grants: ["worker", "reviewer", "arbiter"].map(role =>
+            this.resolvePolicy(role, { mode: "team", phase: phaseFor(role) }).grants),
+        },
         baseRef: options.baseRef,
         maxConcurrency: options.maxConcurrency,
         maxWaves: options.maxWaves,
@@ -717,16 +776,19 @@ export class Orchestrator {
         onProgress,
         onOutcome: (outcome) => this.router.recordOutcome(outcome),
         now: this.now,
-      });
+      };
+      const result = recovery === "resume" ? await resumeTeam(runOptions)
+        : recovery === "continue" ? await continueTeam(runOptions) : await runTeam(runOptions);
       let totalTurns = 0;
       for (const task of result.state.tasks) {
-        if (task.turns > 0) {
-          totalTurns += task.turns;
+        const turns = task.turns - (result.previousTurns?.get(task.id) ?? 0);
+        if (turns > 0) {
+          totalTurns += turns;
           this.usage.record({
             runId,
             role: "worker",
-            turns: task.turns,
-            requests: task.turns,
+            turns,
+            requests: turns,
             note: `team task ${task.id} ${task.status}`,
           });
         }

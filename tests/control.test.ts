@@ -285,6 +285,13 @@ test("occupied listener, disconnect, timeout and AbortSignal settle without dele
   const steer = (message: string) => ({ action: "steer" as const, message });
   await assert.rejects(sendControl(target, steer("disconnect")), /disconnect|connection failed/);
   await assert.rejects(sendControl(target, pause, undefined, 50), /timeout/);
+  const { owner, call } = tool(target.agentDir);
+  let diskCalls = 0;
+  const unexpected = async () => { diskCalls++; throw new Error("unexpected disk recovery"); };
+  owner.resumeTeam = owner.continueTeam = owner.resumePausedGoal = unexpected;
+  const result = await call({ action: "resume", cwd: target.cwd, runId: target.runId });
+  assert.match(String(result.details.error), /timeout/);
+  assert.equal(diskCalls, 0);
   const abort = new AbortController();
   child.once("message", () => abort.abort());
   await assert.rejects(sendControl(target, steer("abort"), abort.signal), /cancelled/);

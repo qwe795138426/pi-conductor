@@ -319,6 +319,8 @@ export interface TeamRunOptions {
   generatedFilePatterns?: string[];
   controller?: GoalController;
   approvalGate?: ApprovalGateHook;
+  /** Effective host restrictions not represented by the engine configuration. */
+  authorization?: { requiredKinds: string[]; autoApprove: boolean; trustedMcpRoot?: string; grants: RoleGrants[] };
   mailbox?: SteeringMailbox;
   worktreeManager?: WorktreeManager;
   baseRef?: string;
@@ -336,6 +338,8 @@ export interface TeamRunOptions {
 }
 
 export interface TeamRunResult {
+  /** Snapshot under the recovery lock, not billable to this invocation. */
+  previousTurns?: ReadonlyMap<string, number>;
   state: TeamState;
   runDir: string;
   statePath: string;

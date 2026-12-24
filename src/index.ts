@@ -869,16 +869,17 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     pi.registerTool({
       name: "conductor_control",
       label: "Conductor Control",
-      description: "Control an active goal/team, resume a saved paused goal, or continue the latest failed/blocked/timeout/unmet goal in its original workspace.",
-      promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer), or continue a saved unfinished goal.",
+      description: "Control an active goal/team, recover a saved Goal, or explicitly recover a Team checkpoint with resume-team/continue-team.",
+      promptSnippet: "Control active pi-conductor runs (pause/resume/cancel/steer), or explicitly recover a saved Goal or Team.",
       promptGuidelines: [
+        "Team disk recovery requires original cwd and runId. Use resume-team for interrupted/paused, continue-team for stopped unfinished runs. Never change commit policy.",
         "On Linux specify both cwd and runId for live-only control across Pi processes. To resume a saved paused goal, omit cwd in its original workspace.",
       ],
       parameters: Type.Object({
         cwd: workspaceDirectory,
-        action: Type.String({ description: "pause | resume | continue | cancel | steer | reply" }),
+        action: Type.String({ description: "pause | resume | continue | resume-team | continue-team | cancel | steer | reply" }),
         messageId: Type.Optional(Type.String({description:"Help request id for reply"})),
-        runId: Type.Optional(Type.String({ description: "Target active run id (default latest), or saved goal run id for resume/continue" })),
+        runId: Type.Optional(Type.String({ description: "Target active run id (default latest), or saved run id (required for Team recovery)" })),
         commit: Type.Optional(Type.Boolean({ description: "Opt in to scoped commits when resuming a saved paused goal" })),
         message: Type.Optional(Type.String({ description: "Steering message or cancel reason" })),
       }),
@@ -889,6 +890,32 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const action = typeof params.action === "string" ? params.action.trim().toLowerCase() : "";
           const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
           if (params.runId !== undefined && !runId) return errorResult("Invalid control runId");
+          // Disk-only actions are never a fallback for an unanswered live command.
+          if (action === "resume-team" || action === "continue-team") {
+            if (!runId || params.cwd === undefined) return errorResult(`${action} requires cwd and runId`);
+            if (Object.keys(params).some(key => !["action", "cwd", "runId"].includes(key))) {
+              return errorResult(`${action} accepts only cwd and runId; saved Team policy cannot be overridden`);
+            }
+            const signal = _signal ?? ctx?.signal;
+            if (signal?.aborted) return errorResult("Control request cancelled");
+            const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
+            try {
+              const options = { cwd, signal, onProgress: _onUpdate ? reportProgress : undefined };
+              const result = action === "resume-team" ? await orchestrator.resumeTeam(runId, options)
+                : await orchestrator.continueTeam(runId, options);
+              refreshWidget();
+              const { status, waves, limits } = result.state;
+              return {
+                content: [{ type: "text", text: `team ${status} · waves ${waves.length}/${limits.maxWaves} — ${result.reportPath}` }],
+                details: { ok: status === "complete", action, runId, cwd, mode: "team", status, waves: waves.length,
+                  maxWaves: limits.maxWaves, reportPath: result.reportPath, statePath: result.statePath, error: result.state.error },
+              };
+            } finally {
+              stopHeartbeat();
+              progress.flush();
+              progress.dispose();
+            }
+          }
           if (action === "continue") {
             const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
             try {

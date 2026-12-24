@@ -203,6 +203,11 @@ export interface OrchestratorTeamOptions {
   onProgress?: (update: RunProgressUpdate) => void;
 }
 
+/** Recovery accepts runners and control hooks, never a replacement graph, budget or commit policy. */
+export type OrchestratorTeamRecoveryOptions = Pick<OrchestratorTeamOptions,
+  "cwd" | "artifactRoot" | "worker" | "reviewer" | "arbiter" | "escalate" | "regenerateGeneratedFiles" |
+  "generatedFilePatterns" | "controller" | "signal" | "onProgress">;
+
 export interface OrchestratorOptions {
   config: ConductorConfig;
   cwd?: string;
