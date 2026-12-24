@@ -428,7 +428,7 @@ test("rate-limited worker failures record automatic backoff before retry", async
     let first = true;
     const { runners } = fakeRunners({
       worker: async () => {
-        if (first) { first = false; return { status: "failed", summary: "rate limited", error: "429 rate limit exceeded", turns: 1 }; }
+        if (first) { first = false; return { status: "failed", beforeTools:true, summary: "rate limited", error: "429 rate limit exceeded", turns: 1 }; }
         return { status: "done", summary: "recovered", turns: 1 };
       },
     });
@@ -440,11 +440,24 @@ test("rate-limited worker failures record automatic backoff before retry", async
   } finally { temp.cleanup(); }
 });
 
+test("Goal cannot replay a transport failure with unknown or observed tool side effects",async()=>{
+  const temp=makeTempDir();
+  try {
+    for(const beforeTools of [false,undefined]) {
+      const {runners}=fakeRunners({worker:async()=>({status:"failed",errorCode:"quota_exhausted",beforeTools,turns:1})});
+      const result=await runGoal({config:defaultConfig(),cwd:temp.dir,goal:"preserve",runners});
+      assert.equal(result.state.tasks[0].workerAttempts,1);
+      assert.equal(result.state.tasks[0].status,"blocked");
+    }
+  } finally {temp.cleanup();}
+});
+
 test("worker failure retries with escalation and blocks after maxAttemptsPerTask", async () => {
   const temp = makeTempDir();
   try {
     const config = configWith((draft) => {
       draft.budgets.maxAttemptsPerTask = 2;
+      draft.retry.baseDelayMs = 1;
       draft.routing.escalateOnFailure = true;
     });
     const log: FakeRunnerLog = { planner: [], worker: [], reviewer: [], goalReviewer: [] };
@@ -459,7 +472,7 @@ test("worker failure retries with escalation and blocks after maxAttemptsPerTask
         log.worker.push(request);
         if (failFirst) {
           failFirst = false;
-          return { status: "failed", summary: "first attempt failed", turns: 1, error: "boom" };
+          return { status: "failed", beforeTools:true, retryable:true, summary: "first attempt failed", turns: 1, error: "boom" };
         }
         return { status: "done", summary: "recovered", turns: 1 };
       },
@@ -488,7 +501,7 @@ test("worker failure retries with escalation and blocks after maxAttemptsPerTask
       },
       worker: async (request) => {
         log2.worker.push(request);
-        return { status: "failed", summary: "nope", turns: 1, error: "always fails" };
+        return { status: "failed", beforeTools:true, retryable:true, summary: "nope", turns: 1, error: "always fails" };
       },
       reviewer: async (request) => {
         log2.reviewer.push(request);
@@ -1433,7 +1446,7 @@ test("controller cancellation interrupts worker backoff", {timeout:3000}, async 
   try {
     const controller = new GoalController();
     const config = configWith(draft => { draft.retry.baseDelayMs = 10000; draft.budgets.maxAttemptsPerTask = 2; });
-    const {runners} = fakeRunners({worker:async () => ({status:"failed",error:"429 retry-after: 10",summary:"limited"})});
+    const {runners} = fakeRunners({worker:async () => ({status:"failed",beforeTools:true,error:"429 retry-after: 10",summary:"limited"})});
     const result = await runGoal({config,controller,runners,cwd:temp.dir,goal:"retry",onProgress(e) {
       if (e.type === "task_retry_backoff") setImmediate(() => controller.cancel("stop waiting"));
     }});

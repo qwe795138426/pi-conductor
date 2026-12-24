@@ -1,6 +1,7 @@
-import { reviewAttempts, reviewFailure, retryDelay } from "./review-retry.ts";
+import { recovery } from "../core/recovery.ts";
+import { reviewAttempts, reviewFailure } from "./review-retry.ts";
 import { taskCategory } from "../model-router.ts";
-import { classifyFailure, computeRetryDelayMs, sleepWithAbort, isToolProtocolFailure } from "../retry.ts";
+import { classifyFailure, sleepWithAbort, isToolProtocolFailure } from "../retry.ts";
 import { withCheckoutLock } from "../checkout-lock.ts";
 import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
@@ -383,24 +384,18 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
         return;
       }
       plannerAttempts += 1;
-      const retryablePlannerFailure = error instanceof GoalRunnerError || error instanceof RunnerTimeoutError;
-      if (ctx.config.retry.enabled && retryablePlannerFailure && plannerAttempts < maxPlannerAttempts) {
-        const message = error instanceof RunnerTimeoutError
-          ? `planner timed out after ${ctx.state.limits.taskTimeoutMs}ms`
-          : error.message;
-        const failure = classifyFailure(message, error instanceof RunnerTimeoutError);
-        recordEvent(ctx, {
-          type: "planner_retry",
-          message: `planner failed; retrying with another model (${plannerAttempts}/${maxPlannerAttempts - 1})`,
-          details: { attempt: plannerAttempts, errorCode: failure.code, retryable: failure.retryable },
-        });
+      const cause = error instanceof GoalRunnerError ? error.cause : undefined;
+      const evidence = cause && typeof cause === "object" && "status" in cause
+        ? cause as import("./types.ts").RunnerResult
+        : {error:cause instanceof Error ? cause.message : String(error),timedOut:error instanceof RunnerTimeoutError};
+      const {retry,notice} = recovery({role:"planner",config:ctx.config.retry,attempt:plannerAttempts,maxAttempts:maxPlannerAttempts,evidence});
+      if ((error instanceof GoalRunnerError || error instanceof RunnerTimeoutError) && retry && evidence.status !== "blocked") {
+        addTurns(ctx,undefined,evidence.turns);
+        recordEvent(ctx,{type:"planner_retry",message:"Rotating planner",details:{...notice}});
         persist(ctx);
-        if (failure.code === "rate_limit" || (failure.code === "provider_error" && /\b5\d\d\b|overloaded|ECONN|unavailable/i.test(message))) {
-          const delayMs = retryDelay(ctx.config.retry, plannerAttempts, failure);
-          if (!await waitForRetry(ctx, delayMs)) return;
-          if (checkControl(ctx, "planner retry backoff")) return;
-        }
-        request.previousFailure = true;
+        if (notice.delayMs && !await waitForRetry(ctx,notice.delayMs)) return;
+        if (checkControl(ctx,"planner retry backoff")) return;
+        request.previousFailure=true;
         continue;
       }
       if (error instanceof RunnerTimeoutError) {
@@ -691,11 +686,8 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
       error: workerResult.error ?? workerResult.summary ?? `worker returned ${workerResult.status}`,
     });
     task = getTask(ctx.state, taskId);
-    const failure = {
-      code: workerResult.errorCode ?? workerFailure.code,
-      retryable: workerResult.retryable ?? workerFailure.retryable,
-      retryAfterMs: workerResult.retryAfterMs ?? workerFailure.retryAfterMs,
-    };
+    const {failure,retry,notice} = recovery({role:"worker",config:ctx.config.retry,attempt:task.failureCount,
+      maxAttempts:ctx.state.limits.maxAttemptsPerTask,readOnly:base.capabilities.readOnly,evidence:workerResult});
     recordEvent(ctx, {
       type: "task_worker_failed",
       message: `task ${task.id} worker failed: ${task.error ?? workerResult.status}`,
@@ -703,15 +695,10 @@ async function executeOneTask(ctx: EngineContext, taskId: string): Promise<void>
       details: { status: workerResult.status, timedOut: workerResult.timedOut, errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs },
     });
     persist(ctx);
-    if (workerResult.status === "failed" && task.failureCount < ctx.state.limits.maxAttemptsPerTask) {
-      if (failure.code === "rate_limit") {
-        const delayMs = Math.min(ctx.config.retry.maxAgentDelayMs,Math.max(failure.retryAfterMs ?? 0, computeRetryDelayMs(ctx.config.retry, task.failureCount, task.error)));
-        recordEvent(ctx, {
-          type: "task_retry_backoff",
-          message: `task ${taskId} rate-limited; waiting ${delayMs}ms before retry`,
-          taskId,
-          details: { delayMs, attempt: task.failureCount, error: task.error },
-        });
+    if (workerResult.status === "failed" && retry) {
+      const {delayMs}=notice;
+      if (delayMs) {
+        recordEvent(ctx,{type:"task_retry_backoff",taskId,message:failure.code === "rate_limit" ? "Worker rate-limited; waiting before retry" : "Waiting before worker rotation",details:{...notice}});
         persist(ctx);
         if (!await waitForRetry(ctx, delayMs)) return;
         if (!task.readOnly && checkControl(ctx, "retry backoff")) return;
@@ -793,7 +780,7 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   let review:ReviewResult;
   try {
     review=await runWithTimeout(ctx,signal=>reviewAttempts<ReviewResult>({
-      config:ctx.config.retry,signal,remaining,failed,
+      role:"reviewer",config:ctx.config.retry,signal,remaining,failed,
       execute:previousFailure=>runIndependentReview({...reviewerRequest,signal,previousFailure,remainingTurns:remaining()},ctx.options.runners.reviewer),
       onRetry:(notice,prior)=>{
         addTurns(ctx,getTask(ctx.state,taskId),prior.turns);
@@ -913,7 +900,7 @@ async function handleGoalReview(ctx: EngineContext): Promise<void> {
   let review:GoalReviewResult;
   try {
     review=await runWithTimeout(ctx,signal=>reviewAttempts<GoalReviewResult>({
-      config:ctx.config.retry,signal,
+      role:"goal-reviewer",config:ctx.config.retry,signal,
       execute:previousFailure=>runGoalReview({...request,signal,previousFailure},ctx.options.runners.goalReviewer),
       failed:error=>({decision:"failed",summary:error,error,remainingWork:[],replanScope:"targeted",turns:1}),
       onRetry:(notice,prior)=>{

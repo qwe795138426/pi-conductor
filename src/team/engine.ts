@@ -2,6 +2,7 @@ import path from "node:path";
 import { existsSync } from "node:fs";
 import { reviewTierForTask } from "../goal/graph.ts";
 import { runIndependentReview } from "../goal/reviewer.ts";
+import { runAttempts, failureOf } from "../core/recovery.ts";
 import { reviewAttempts } from "../goal/review-retry.ts";
 import type { ReviewResult } from "../goal/types.ts";
 import { taskCategory } from "../model-router.ts";
@@ -521,25 +522,20 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
     let result: TeamWorkerResult;
     let timedOut = false;
     try {
-      result = await runWorkerWithTimeout(async signal => {
-        for (;;) {
-          signal.throwIfAborted();
-          const remainingTurns = state.limits.maxTurnsPerTask - taskState.turns;
-          const response = await options.worker({...request, signal, attempt: taskState.attempts, remainingTurns});
-          const consumed = Math.max(1, Math.floor(response.turns || 1));
-          const quotaExhausted = response.errorCode === "quota_exhausted";
-          if ((!capabilities.readOnly && !response.beforeTools) || !config.retry.enabled || response.status !== "failed" ||
-              (!quotaExhausted && response.errorCode !== "auth_failed" && response.errorCode !== "tool_protocol") || !response.model || consumed >= remainingTurns ||
-              taskState.attempts >= Math.min(config.budgets.maxAttemptsPerTask, config.retry.maxRetries + 1)) {
-            return response;
-          }
-          options.onOutcome?.({modelRef:response.model,taskKind:taskCategory(task),failure:true,quotaExhausted});
-          taskState.turns += consumed;
+      result = await runWorkerWithTimeout(signal=>runAttempts<TeamWorkerResult>({
+        role:"worker",config:config.retry,signal,readOnly:capabilities.readOnly,
+        maxAttempts:config.budgets.maxAttemptsPerTask,remaining:state.limits.maxTurnsPerTask-taskState.turns,
+        execute:(attempt,remainingTurns)=>options.worker({...request,signal,attempt,remainingTurns}),
+        failed:response=>response.status === "failed",
+        onRetry:(notice,response,consumed)=>{
+          if (response.model) options.onOutcome?.({modelRef:response.model,taskKind:taskCategory(task),failure:true,
+            quotaExhausted:notice.errorCode==="quota_exhausted",errorCode:notice.errorCode});
+          taskState.turns+=consumed;
           taskState.attempts++;
-          recordEvent({type:"task_retry_scheduled",taskId:task.id,waveIndex,message:quotaExhausted ? "Quota exhausted; rotating model" : "Authentication or tool protocol failed; rotating model"});
+          recordEvent({type:"task_retry_scheduled",taskId:task.id,waveIndex,message:"Rotating worker",details:{...notice}});
           persist();
-        }
-      }, "task " + task.id);
+        },
+      }),"task "+task.id);
     } catch (error) {
       if (error instanceof TeamAbortedError) {
         result = {
@@ -641,7 +637,7 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
       let review:ReviewResult;
       try {
         review = await runWorkerWithTimeout(signal => reviewAttempts<ReviewResult>({
-          config:config.retry, signal, remaining, failed,
+          role:"reviewer",config:config.retry, signal, remaining, failed,
           execute:previousFailure=>runIndependentReview({
             previousFailure,role:"reviewer",runId,task,cwd,artifactDir:store.runDir,goal:task.title,
             tier:reviewTierForTask(task,config,taskState.attempts>1 ? "strong" : undefined),workerModel:result.model,
@@ -905,7 +901,21 @@ async function runTeamLocked(options: TeamRunOptions): Promise<TeamRunResult> {
             tasks: mergeInputs,
             alreadyMergedTaskIds: state.tasks.filter(t=>t.merge?.status === "merged").map(t=>t.id),
             strategy: config.team.mergeStrategy,
-            arbiter: options.arbiter,
+            arbiter: options.arbiter && (request=>runAttempts<import("./types.ts").ArbiterResult>({
+              role:"arbiter",config:config.retry,signal:request.signal,
+              maxAttempts:config.budgets.maxAttemptsPerTask,remaining:state.limits.maxTurnsPerTask,
+              execute:async(attempt,remainingTurns)=>{
+                const result=await options.arbiter!({...request,attempt,remainingTurns});
+                const failure=failureOf(result);
+                if (result.model && result.status==="failed" && failure.retryable) options.onOutcome?.({modelRef:result.model,
+                  taskKind:"arbiter",failure:true,errorCode:failure.code,quotaExhausted:failure.code==="quota_exhausted"});
+                if ((result.turns ?? 1)>remainingTurns) return {status:"blocked",resolved:false,error:"Arbiter turn budget exceeded"};
+                return result;
+              },
+              failed:result=>result.status==="failed",
+              onRetry:notice=>recordEvent({type:"arbiter_retry",taskId:request.taskId,waveIndex:wave.index,
+                message:"Rotating merge arbiter",details:{...notice}}),
+            })),
             escalate: options.escalate,
             regenerate: options.regenerateGeneratedFiles,
             generatedFilePatterns: options.generatedFilePatterns,

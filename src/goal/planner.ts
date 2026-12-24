@@ -27,7 +27,7 @@ export function normalizePlannerResult(
   }
   const runnerResult = result as RunnerResult;
   if (runnerResult.status === "failed" || runnerResult.status === "blocked") {
-    throw new GoalRunnerError("planner", runnerResult.error ?? runnerResult.summary ?? `planner returned ${runnerResult.status}`);
+    throw new GoalRunnerError("planner", runnerResult.error ?? runnerResult.summary ?? `planner returned ${runnerResult.status}`,runnerResult);
   }
   if (runnerResult.timedOut) {
     throw new GoalRunnerError("planner", "planner timed out");

@@ -233,6 +233,7 @@ async function runSession(
         text: output.text,
         turns: output.turns || 1,
         timedOut: true,
+        beforeTools: !output.toolStarted,
         error: `${role} session timed out after ${request.timeoutMs}ms${output.describeFailure() ? " (" + output.describeFailure() + ")" : ""}`,
         errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs,
         model: sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined),
@@ -260,9 +261,9 @@ async function runSession(
     const message = error instanceof Error ? error.message : String(error);
     const failure = classifyFailure(message);
     recordRoleFailure(failure);
-    const unsafeReplay = role === "worker" && failure.code === "tool_protocol" && output.toolStarted && !sessionResult.capabilities.readOnly;
     return {
-      status: unsafeReplay ? "blocked" : "failed",
+      status: "failed",
+      beforeTools: !output.toolStarted,
       summary: message,
       text: output.text,
       turns: output.turns || 1,

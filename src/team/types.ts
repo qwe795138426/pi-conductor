@@ -185,6 +185,8 @@ export interface TeamWorkerResult {
 export type TeamWorkerRunner = (request: TeamWorkerRequest) => Promise<TeamWorkerResult>;
 
 export interface ArbiterRequest {
+  attempt?: number;
+  remainingTurns?: number;
   repoRoot: string;
   baseRef: string;
   taskId: string;
@@ -199,6 +201,11 @@ export interface ArbiterRequest {
 }
 
 export interface ArbiterResult {
+  beforeTools?: boolean;
+  errorCode?: string;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  turns?: number;
   status?: "resolved" | "failed" | "blocked" | "done";
   resolved?: boolean;
   summary?: string;

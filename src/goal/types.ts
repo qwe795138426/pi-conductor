@@ -244,6 +244,7 @@ export interface CheckReceipt {
 }
 
 export interface RunnerResult {
+  beforeTools?: boolean;
   checkReceipts?: CheckReceipt[];
   status?: "done" | "partial" | "blocked" | "failed";
   summary?: string;

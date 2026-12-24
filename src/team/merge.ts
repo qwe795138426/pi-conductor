@@ -404,6 +404,7 @@ async function resolveWithArbiter(
     overlappingFiles.length > 0 ? `Overlapping files: ${overlappingFiles.join(", ")}` : "No overlapping files detected.",
     unmerged.length > 0 ? `Unmerged files: ${unmerged.join(", ")}` : "No unmerged files; verify semantic correctness of overlapping edits.",
     "Inspect both sides, edit the files to a correct combined result, stage resolved files, and leave no unmerged paths.",
+    "End with TASK_RESULT:\nstatus: done|blocked|failed\nsummary: <verification and changes>",
   ].join("\n");
   const request: ArbiterRequest = {
     repoRoot: ctx.repoRoot,
@@ -424,6 +425,8 @@ async function resolveWithArbiter(
     message: `semantic merge arbiter started for ${task.taskId}`,
     details: { overlappingFiles, unmergedFiles: unmerged },
   });
+  const cancel = new AbortController();
+  request.signal = request.signal ? AbortSignal.any([request.signal,cancel.signal]) : cancel.signal;
   let arbiterResult: ArbiterResult | undefined;
   let arbiterError: string | undefined;
   try {
@@ -433,10 +436,12 @@ async function resolveWithArbiter(
       "merge arbiter",
     );
   } catch (error) {
+    cancel.abort(error);
     arbiterError = error instanceof Error ? error.message : String(error);
   }
   ctx.options.signal?.throwIfAborted();
-  if (!arbiterResult || arbiterError || arbiterResult.status === "failed" || arbiterResult.status === "blocked" || arbiterResult.resolved === false) {
+  if (!arbiterResult || arbiterError || arbiterResult.error || arbiterResult.resolved === false ||
+      !(arbiterResult.status === "resolved" || arbiterResult.status === "done" || (arbiterResult.status === undefined && arbiterResult.resolved === true))) {
     const reason = arbiterError ?? arbiterResult?.error ?? "arbiter failed to resolve merge";
     const remaining = unmergedFiles(ctx);
     return escalateTask(ctx, task, reason, {

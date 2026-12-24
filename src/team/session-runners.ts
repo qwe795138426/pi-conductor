@@ -271,7 +271,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       "arbiter",
       `team:arbiter:${request.taskId}:${request.branch}`,
       request.prompt,
-      0,
+      (request.attempt ?? 1)-1,
     );
     const created = await createIsolatedWorkerSession({
       config: options.config,
@@ -290,7 +290,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       systemPrompt:
         "You are a pi-conductor semantic merge arbiter. Resolve overlapping edits in the git working tree, preserve both intents, stage resolved files, and leave no unmerged paths. Do not create unrelated changes.",
     });
-    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"arbiter", taskId:request.taskId}));
+    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"arbiter", taskId:request.taskId}),request.remainingTurns);
     try {
       const { timedOut, aborted } = await promptSession(
         created.session,
@@ -320,12 +320,13 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       }
       const text = collector.answer();
       const parsed = parseTaskResultBlock(text);
-      if (parsed?.status === "failed" || parsed?.status === "blocked") {
+      if (parsed?.status !== "done") {
         return {
-          status: parsed.status === "blocked" ? "blocked" : "failed",
+          status: parsed?.status === "blocked" ? "blocked" : "failed",
           resolved: false,
-          summary: parsed.summary,
-          error: parsed.summary || "arbiter failed",
+          summary: parsed?.summary,
+          error: parsed?.summary || "Arbiter did not confirm completion",
+          turns: collector.getTurns(),
           model: created.capabilities.model?.ref,
           thinkingLevel: created.capabilities.thinkingLevel,
         };
@@ -333,6 +334,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       return {
         status: "resolved",
         resolved: true,
+        turns: collector.getTurns(),
         summary: parsed?.summary || text.trim().slice(0, 500),
         model: created.capabilities.model?.ref,
         thinkingLevel: created.capabilities.thinkingLevel,
@@ -341,6 +343,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       return {
         status: "failed",
         resolved: false,
+        model:created.capabilities.model?.ref, beforeTools:collector.beforeTools(), turns:collector.getTurns(),
         error: error instanceof Error ? error.message : String(error),
         summary: error instanceof Error ? error.message : String(error),
       };
