@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { devNull, homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { tryAcquirePortableLockSync } from "./core/portable-locks.ts";
 
 /** Checkpoint paths are data: never follow a symlink inside the configured root. */
 export function assertCheckpointPath(root: string, target: string): void {
@@ -406,8 +407,9 @@ export function lockCheckpoint(runDir: string): () => void {
   const file = path.join(runDir, ".recovery.lock");
   assertCheckpointPath(runDir, file);
   if (process.platform !== "linux") {
-    mkdirSync(file + ".d");
-    return () => rmdirSync(file + ".d");
+    const handle = tryAcquirePortableLockSync(file, { staleMs: 60_000, heartbeatMs: 5_000 });
+    if (!handle) throw new Error("Checkpoint recovery locked or unavailable");
+    return handle.release;
   }
   const fd = openSync(file, "a", 0o600);
   const result = spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "ignore", "pipe", fd] });
@@ -431,7 +433,18 @@ async function acquireCheckout<T>(cwd:string,signal:AbortSignal,work:()=>Promise
   const git = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd, encoding: "utf8",env:{...process.env,LC_ALL:"C"} });
   if (git.error) throw git.error;
   if (git.status !== 0 && !git.stderr.includes("not a git repository")) throw new Error(git.stderr);
-  if (git.status !== 0 || process.platform !== "linux") return work();
+  if (git.status !== 0) return work();
+  const lockDir = path.join(git.stdout.trimEnd(), "pi-conductor.lock.d");
+  if (process.platform !== "linux") {
+    for (;;) {
+      signal.throwIfAborted();
+      const handle = tryAcquirePortableLockSync(lockDir, { staleMs: 60_000, heartbeatMs: 5_000 });
+      if (handle) {
+        try { return await work(); } finally { handle.release(); }
+      }
+      await delay(200, undefined, { signal });
+    }
+  }
   const fd = openSync(path.join(git.stdout.trimEnd(), "pi-conductor.lock"), "a", 0o600);
   try {
     for (;;) {

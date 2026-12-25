@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {chmodSync,closeSync,linkSync,lstatSync,openSync,readdirSync,symlinkSync,unlinkSync,utimesSync,writeFileSync} from "node:fs";
+import {chmodSync,closeSync,existsSync,linkSync,lstatSync,openSync,readdirSync,symlinkSync,unlinkSync,utimesSync,writeFileSync} from "node:fs";
 import path from "node:path";
 import {spawn,spawnSync} from "node:child_process";
 import {once} from "node:events";
@@ -95,12 +95,92 @@ test("Linux Paseo processes share worker, model load and stream slots; SIGKILL r
   }
 });
 
+test("portable backlogs rotate by run and release capacity after cancellation",async t=>{
+  const temp=makeTempDir();
+  const signal=AbortSignal.timeout(15_000);
+  const children=[contender(temp.dir,"A",4,"A","portable")];
+  try {
+    await until(()=>children[0].grants.length===3,signal);
+    children.push(contender(temp.dir,"B",2,"B","portable"),contender(temp.dir,"C",2,"C","portable"));
+    await until(()=>tickets(temp.dir,"worker").length>=2 && tickets(temp.dir,"reviewer").length>=2,signal);
+    const history={worker:"",reviewer:""};
+    const counts=new Map<string,number>();
+    for(let tick=0;tick<200 && !children.every(c=>c.child.exitCode!==null);tick++) {
+      let progressed=false;
+      for(const c of children) {
+        for(const token of [...c.grants]) {
+          const index=c.grants.indexOf(token);
+          if(index<0) continue;
+          c.grants.splice(index,1);
+          const role=token.split(":")[0];
+          const key=`${c.id}:${role}`;
+          const count=counts.get(key)??0;
+          assert.equal(token,`${role}:${count}`,"same-run FIFO");
+          counts.set(key,count+1);
+          if(role==="worker"||role==="reviewer") history[role]+=c.id;
+          c.child.send(token);
+          progressed=true;
+        }
+      }
+      if(!progressed) await delay(20);
+    }
+    assert.ok(children.every(c=>c.child.exitCode!==null),"children did not finish");
+    for(const c of children) assert.deepEqual(await c.exited,[0,null]);
+    const totals=new Map<string,number>();
+    for(const [key,count] of counts) totals.set(key.split(":")[0],(totals.get(key.split(":")[0])??0)+count);
+    assert.deepEqual([...totals].sort(),[["A",8],["B",4],["C",4]]);
+    assert.equal(history.worker.slice(0,2),"AA");
+    assert.match(history.worker.slice(0,6),/B/);
+    assert.match(history.worker.slice(0,6),/C/);
+    assert.match(history.reviewer.slice(0,4),/B/);
+    assert.match(history.reviewer.slice(0,4),/C/);
+    t.diagnostic(`portable worker cap=2 ${history.worker}; reviewer cap=1 ${history.reviewer}`);
+    assert.equal(existsSync(path.join(temp.dir,"pi-conductor","slots","worker-0.lock")),false);
+  } finally { await stop(children); temp.cleanup(); }
+});
+
 const linux={skip:process.platform!=="linux",timeout:20_000};
+
+test("portable backend shares slots across processes and recovers a killed holder",{timeout:10_000},async()=>{
+  const temp=makeTempDir();
+  const child=spawn(process.execPath,["--input-type=module","-e",`
+    import {ResourceScheduler} from ${JSON.stringify(new URL("../src/resources.ts",import.meta.url).href)};
+    const pool=new ResourceScheduler(process.argv[1],{maxWorkers:1},{backend:"portable"});
+    await pool.run("worker","first",undefined,async()=>{
+      ResourceScheduler.choose([{model:{provider:"a"}}]);
+      await pool.providerSlot("a",1);
+      console.log("ready");
+      await new Promise(resolve=>setTimeout(resolve,4500));
+    });`,temp.dir],{stdio:["ignore","pipe","inherit"]});
+  const signal=AbortSignal.timeout(6000);
+  const exited=once(child,"exit");
+  const pending:Promise<unknown>[]=[];
+  try {
+    await once(child.stdout,"data",{signal});
+    const pool=new ResourceScheduler(temp.dir,{maxWorkers:1},{backend:"portable"});
+    const order:string[]=[];
+    pending.push(pool.run("worker","second",signal,async()=>{order.push("worker");}),
+      pool.providerSlot("a",1,signal).then(release=>{order.push("provider");release();}));
+    await delay(120);
+    assert.deepEqual(order,[]);
+    const chosen=await pool.run("reviewer","choose",signal,()=>router().route({suggestedTier:"fast"}));
+    assert.equal(chosen.model.provider,"b");
+    child.kill("SIGKILL");
+    assert.deepEqual(await exited,[null,"SIGKILL"]);
+    await Promise.all(pending);
+    assert.deepEqual(order.sort(),["provider","worker"]);
+  } finally {
+    if(child.exitCode===null && !child.signalCode) child.kill("SIGKILL");
+    await Promise.allSettled([exited,...pending]);
+    temp.cleanup();
+  }
+});
+
 const roles=["worker","reviewer"] as const;
 const slots=(root:string)=>path.join(root,"pi-conductor","slots");
 const queue=(root:string,role:string)=>path.join(slots(root),role+"-queue");
 function tickets(root:string,role:string) {
-  return readdirSync(queue(root,role)).filter(name=>name!=="mutex" && !name.endsWith(".turn"));
+  return readdirSync(queue(root,role)).filter(name=>name!=="mutex" && !name.endsWith(".turn") && !name.endsWith(".lock"));
 }
 async function until(predicate:()=>boolean,signal:AbortSignal) {
   while(!predicate()) await delay(10,undefined,{signal});
@@ -108,11 +188,11 @@ async function until(predicate:()=>boolean,signal:AbortSignal) {
 
 // Each child submits a full backlog to both pools, but cannot finish even
 // one job until the test sends its exact token back over IPC.
-function contender(root:string,id:string,count:number,run=id) {
+function contender(root:string,id:string,count:number,run=id,backend?:string) {
   const child=spawn(process.execPath,["--input-type=module","-e",`
     import {ResourceScheduler} from ${JSON.stringify(new URL("../src/resources.ts",import.meta.url).href)};
-    const [dir,id,count]=process.argv.slice(1);
-    const pool=new ResourceScheduler(dir,{maxWorkers:2,maxReviewers:1});
+    const [dir,id,count,backend]=process.argv.slice(1);
+    const pool=new ResourceScheduler(dir,{maxWorkers:2,maxReviewers:1},backend==="portable"?{backend:"portable"}:undefined);
     const gates=new Map();
     process.on("message",token=>gates.get(token)());
     process.on("disconnect",()=>process.exit(1));
@@ -124,7 +204,7 @@ function contender(root:string,id:string,count:number,run=id) {
       })
     )));
     process.removeAllListeners("disconnect");
-    process.disconnect();`,root,run,String(count)],{stdio:["ignore","ignore","inherit","ipc"]});
+    process.disconnect();`,root,run,String(count),backend??"linux"],{stdio:["ignore","ignore","inherit","ipc"]});
   const exited=once(child,"exit");
   const grants:string[]=[];
   child.on("message",token=>grants.push(String(token)));

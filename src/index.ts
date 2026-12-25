@@ -626,6 +626,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           hasHead: spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {cwd}).status === 0,
           git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, encoding: "utf8" }).stdout?.trim() === "true",
           flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
+          lockBackend: process.platform === "linux" ? "flock+portable" : "portable",
           budgets: orchestrator.configForRun(cwd).budgets,
           configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
@@ -955,7 +956,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             if (!run) return errorResult("No matching active run");
             state = { mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() };
             refreshWidget();
-          } else if (params.cwd !== undefined && runId && process.platform === "linux") {
+          } else if (params.cwd !== undefined && runId) {
             // An explicit pair is live-only. Never fall back to a checkpoint after IPC failure.
             state = await sendControl({ agentDir: orchestrator.agentDir, cwd, runId }, command, signal);
           } else if (active) {

@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { cleanupLockPath, tryAcquirePortableLockSync } from "./core/portable-locks.ts";
 
 // Only Store atomic writes, not append-only events, sessions or arbitrary JSON.
 export function atomicTarget(relative: string, mode?: "goal" | "team"): string | undefined {
@@ -23,6 +24,7 @@ const stat = (file: string) => lstatSync(file, {bigint:true});
 const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
 const unchanged = (a: BigIntStats, b: BigIntStats) => same(a,b) && a.ctimeNs === b.ctimeNs;
 const regular = (s: BigIntStats) => s.isFile() && s.nlink === 1n && (!process.getuid || Number(s.uid) === process.getuid());
+const noFollow = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const digest = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 interface Tracked { relative: string; digest: string; identity: BigIntStats; parents: [string, BigIntStats][] }
 const active = new Map<string, Map<string, Tracked>>();
@@ -50,7 +52,7 @@ function eligible(file: string, record: Tracked) {
   if (record.parents.some(([dir, before]) => !same(before, stat(dir))) || realpathSync(file) !== file) return;
   const current = stat(file);
   if (!regular(current) || !unchanged(record.identity, current)) return;
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const fd = openSync(file, constants.O_RDONLY | noFollow);
   try {
     if (!unchanged(current, fstatSync(fd, {bigint:true}))) return;
     const bytes = readFileSync(fd);
@@ -67,6 +69,9 @@ export function beginIntermediates(dir: string) {
     close() { if (active.get(root) === files) active.delete(root); },
     compact() {
       if (!files.size || active.get(root) !== files) return;
+      const lock = tryAcquirePortableLockSync(cleanupLockPath(root), { staleMs: 60_000, heartbeatMs: 5_000 });
+      if (!lock) return;
+      try {
       const archive = path.join(root, "intermediates.json.gz");
       const entries: Record<string, string> = Object.create(null);
       const originals = new Map<string, Tracked>();
@@ -107,6 +112,7 @@ export function beginIntermediates(dir: string) {
       if ([...empty].some(dir => path.dirname(dir) === path.join(root, "tasks"))) {
         try { rmdirSync(path.join(root, "tasks")); } catch { /* not empty */ }
       }
+      } finally { lock.release(); }
     },
   };
 }

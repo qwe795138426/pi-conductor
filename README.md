@@ -63,7 +63,7 @@ pi install ./pi-conductor
 - `conductor_team`：参数 `{ tasks: TeamTask[], runId?, baseRef?, maxConcurrency?, worktrees?, autoCommit?, taskTimeoutMs? }`，运行 team 模式。
 - `conductor_status`：参数 `{ runId? }`，返回活跃/最近 run、用量、路由日志路径等状态。
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
-- `conductor_doctor` 显示工作目录、Git、flock、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
+- `conductor_doctor` 显示工作目录、Git、锁后端（`flock+portable` 或 `portable`）、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
 - `conductor_route_preview` 接受 `{"description":"修复文档拼写","role":"worker","risk":"low"}`，预览新任务的模型、思考等级和路由依据。不会改变运行中会话的模型选择或写入路由日志。
 - `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "resume-team" | "continue-team" | "cancel" | "steer" | "reply", cwd?, runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal。每次启动、`continue` 或从磁盘 `resume` 时重新读取 `budgets`，受信任项目配置优先；不改变并行运行中的预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。
 
@@ -96,7 +96,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - Goal 在 worker 启动前会把 `worker:<taskId>` 的未读消息注入 prompt，在 replan 时把 `planner` 收件箱（包括 worker 的求助）注入 planner feedback；Team 在任务启动前同样注入 `worker:<taskId>` 消息并保留 steering mailbox 的 task/wave/broadcast 目标。
 - 所有消息写入 run 目录用于审计和重试恢复；同进程内由 `MessageBus` 实时路由并 `steer()` 注入运行中的会话。跨进程只转发下列运行控制，不开放通用消息总线。
 
-### Linux 跨进程运行控制
+### 跨进程运行控制（Linux / macOS / Windows）
 
 例如在另一个 Pi / Paseo 进程中调用 `conductor_control`：
 
@@ -104,10 +104,10 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 {"cwd":"/home/me/project","runId":"goal-123","action":"steer","message":"先验证边界条件"}
 ```
 
-- 两个进程必须在同一台 Linux 主机、同一用户和同一 `agentDir`（默认 `~/.pi/agent`，或 `PI_CODING_AGENT_DIR`）下。**同时指定 `cwd` 和 `runId`** 时，按工作区真实路径和运行 ID 精确匹配，优先本进程，否则尝试对应的活动端点。`pause`、`resume`、`cancel`（可带 `message`）、`steer`（需 `message`）、`reply`（需 `messageId` 和 `message`）复用原控制器和消息投递逻辑；收到回执不等于已到达检查点。
-- Linux 上这五种动作指定完整目标时只控制活跃运行，**不会因连接失败从磁盘启动任务**。省略任一目标参数、使用斜杠命令或在非 Linux 平台时，只使用原本地逻辑；省略 ID 默认选择本进程最新运行。恢复已落盘的暂停 Goal 时，在原工作区显式调用 `{"action":"resume","runId":"goal-123"}`，不传 `cwd`。`continue`、`resume-team`、`continue-team` 始终是本地检查点操作，不经 IPC。
-- 每次运行使用私有目录（0700）中的 Unix socket（0600），通常在 `agentDir/.pi-conductor-control`；若 `agentDir` 位于目标工作区内，为避免干扰恢复快照，改用 `/tmp/pi-conductor-<目标摘要>`。需要 Linux `/proc/self/fd`；`agentDir` 应归当前用户、不可由组或其他用户写入，路径不能经过符号链接。端点身份包含用户、agentDir、工作区和运行 ID；同一目标并发启动只允许一个。权限或路径不安全、端点被占用时拒绝注册；正常结束移除本次端点，异常退出后仅下次启动时检查并清除确认已拒绝连接的旧 socket。
-- 无轮询、无网络监听、无远程命令执行。单次 JSON 帧上限 64 KiB。未连接、断连、拒绝、取消或 3 秒内未收到响应均返回错误，不重试；发送后超时或取消不代表操作未生效。IPC 不记录或回显正文，但原运行的消息审计与检查点仍按原规则保存，请勿发送凭据。
+- 两个进程必须在同一台主机、同一用户和同一 `agentDir`（默认 `~/.pi/agent`，或 `PI_CODING_AGENT_DIR`）下。**同时指定 `cwd` 和 `runId`** 时，按工作区真实路径和运行 ID 精确匹配，优先本进程，否则尝试对应的活动端点。Linux 使用 Unix socket；macOS / Windows 使用绑定到 `127.0.0.1` 的临时 TCP 端口加随机令牌，并在私有目录中保存 0600 端点文件。`pause`、`resume`、`cancel`（可带 `message`）、`steer`（需 `message`）、`reply`（需 `messageId` 和 `message`）复用原控制器和消息投递逻辑；收到回执不等于已到达检查点。
+- 这五种动作指定完整目标时只控制活跃运行，**不会因连接失败从磁盘启动任务**。省略任一目标参数、使用斜杠命令时，只使用原本地逻辑；省略 ID 默认选择本进程最新运行。恢复已落盘的暂停 Goal 时，在原工作区显式调用 `{"action":"resume","runId":"goal-123"}`，不传 `cwd`。`continue`、`resume-team`、`continue-team` 始终是本地检查点操作，不经 IPC。
+- 每次运行使用私有目录（0700）中的端点，通常在 `agentDir/.pi-conductor-control`；若 `agentDir` 位于目标工作区内，为避免干扰恢复快照，改用系统临时目录中的 `pi-conductor-control-<目标摘要>`。Linux Unix socket 路径使用 `/proc/self/fd` 防替换；跨平台 TCP 端点使用随机令牌和原子发布的 0600 端点文件，并在启动时持有跨平台原子锁目录。端点身份包含用户、agentDir、工作区和运行 ID；同一目标并发启动只允许一个。权限或路径不安全、端点被占用时拒绝注册；正常结束移除本次端点和锁，异常退出后仅下次启动时清理已死亡进程的锁和端点。
+- 无轮询、无远程命令执行；macOS / Windows 只监听回环 `127.0.0.1` 的临时端口。单次 JSON 帧上限 64 KiB。未连接、断连、拒绝、取消或 3 秒内未收到响应均返回错误，不重试；发送后超时或取消不代表操作未生效。IPC 不记录或回显正文，但原运行的消息审计与检查点仍按原规则保存，请勿发送凭据。
 
 ### 长任务进度与取消
 
@@ -126,7 +126,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **配置信任**：项目 `.pi/pi-conductor.json` 只有在 `ctx.isProjectTrusted() === true` 时读取；默认 fail-closed 跳过。用户级 `~/.pi/agent/pi-conductor.json`（或 `PI_CODING_AGENT_DIR`）稳定加载；受信任项目配置损坏时跳过项目配置并保留有效用户配置。
 - **linked worktree**：`WorktreeManager` 可以在 Paseo 的 linked worktree 内创建/清理子 worktree，且不会改动父 linked worktree 本身；每个 run 的 worktree 位于 `team.worktreeRoot/<runId>`。
 - **host session**：扩展不写 `PI_SESSION_FILE` 或 `~/.pi/agent/settings.json`；worker 会话默认使用 in-memory `SessionManager`，除非显式配置 `artifacts.persistSessions: true`。
-- **并发 Paseo agents**：goal/team run ID 带随机后缀；artifact 目录为 `<artifactRoot>/<runId>`，worktree 根为 `<worktreeRoot>/<runId>`，分支含 runId。全局路由日志为追加式 JSONL，每个 run 另有自己的 `routing.jsonl`。Linux 下 Goal、恢复和 Team 在当前 Git 工作区持有 `flock` 排他锁。其他 Conductor 进程等待锁时可取消。进程退出会释放锁。不同 linked worktree 可独立运行，Team 内部任务仍可并行。
+- **并发 Paseo agents**：goal/team run ID 带随机后缀；artifact 目录为 `<artifactRoot>/<runId>`，worktree 根为 `<worktreeRoot>/<runId>`，分支含 runId。全局路由日志为追加式 JSONL，每个 run 另有自己的 `routing.jsonl`。Linux 下 Goal、恢复和 Team 在当前 Git 工作区持有 `flock` 排他锁；macOS / Windows 使用同一跨平台锁目录协议。其他 Conductor 进程等待锁时可取消。进程退出会释放锁。不同 linked worktree 可独立运行，Team 内部任务仍可并行。
 - **审批 gate**：没有交互 UI 且未启用 `orchestrator.gates.autoApprove` 时 gate 会安全拒绝并阻塞 run。
 
 ### TUI / 状态 widget
@@ -234,8 +234,8 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **评审故障恢复**：Team 独立评审、Goal 任务评审和终审统一处理。额度耗尽（包括带额度标记的 403）、认证和工具协议错误立即轮换；临时限流、上游 5xx、连接故障等按指数退避，考虑 Retry-After 并受 `maxAgentDelayMs` 限制。一次评审的尝试、排队和等待共用该评审时限，最多 `min(maxRetries,11)` 次额外尝试，禁用重试时不轮换。等待不占评审会话名额，任务评审沿用 worker 产物和余下回合，不重新执行 worker。拒绝验收、业务阻塞、取消、非额度的权限拒绝不会作为通道故障自动放行。
 - **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`、`retry.quotaCooldownMs`；planner/reviewer/goal-reviewer 的重试次数按 `retry.maxRetries`（上限 12）轮换不同模型；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
 - **额度耗尽**：`quota_exhausted` 与临时 `rate_limit` 分开处理；额度耗尽的模型会进入 `retry.quotaCooldownMs` 冷却（默认 5 分钟），自动路由/重试会切换到其他未被拒绝的模型；全部冷却时明确失败，不会反复请求已耗尽额度的模型。
-- **来源并发**：同一编排器内的 Goal 和 Team 共用来源队列。`rateLimits.maxConcurrentPerProvider` 默认 **3**，即使没有 RPM 配置也生效。生成结束释放名额，工具执行不占用。网关并发错误触发共享退避、并发减半（最低 1）和 Pi 原回合重试，连续成功 10 次后逐步恢复。`conductor_doctor` 的 `concurrency` 显示当前并发、队列与上限。同一 Linux 用户且使用相同 agentDir 和上限的多个 Pi 进程通过内核文件锁共用并发名额；来源的自适应退避和 FIFO 队列在各进程内，主聊天不参与。
-- **共享资源调度**：`rateLimits.maxWorkers` 默认 5（含规划），`rateLimits.maxReviewers` 默认 2（含目标验收、仲裁）。本地队列优先服务较久未获调度的运行。Linux 下，同一用户、相同 `agentDir` 和上限的进程还按 worker、reviewer 分池轮候：各池按登记顺序排队，同一 run 先登记先服务，每次拿到名额后把该 run 剩余请求移至队尾。已开始的任务不会被抢占。Team 的隔离工作树和只读任务可以边评审边派发，串行写入不重叠。新会话在同等可用性、能力和偏好下优先使用负载较低的来源，不改变既有 sticky。`conductor_doctor` 显示本进程资源占用。Linux 的 `pi-conductor/slots/`（0700，文件 0600）保存可复用 `flock` 锁、PID 和来源摘要，以及带 run 摘要和登记序号的临时排队票据。依赖支持 `flock` 的本地文件系统；进程退出由内核释放锁，后来者跳过并清理失锁的队首票据，不按 PID 或等待时长判定失效。排队可取消，计入任务时限；非 Linux 只在进程内调度。
+- **来源并发**：同一编排器内的 Goal 和 Team 共用来源队列。`rateLimits.maxConcurrentPerProvider` 默认 **3**，即使没有 RPM 配置也生效。生成结束释放名额，工具执行不占用。网关并发错误触发共享退避、并发减半（最低 1）和 Pi 原回合重试，连续成功 10 次后逐步恢复。`conductor_doctor` 的 `concurrency` 显示当前并发、队列与上限。同一用户且使用相同 agentDir 和上限的多个 Pi 进程共用并发名额：Linux 使用内核 `flock`，macOS / Windows 使用原子锁目录（PID、随机令牌和心跳，支持崩溃回收）；来源的自适应退避和 FIFO 队列在各进程内，主聊天不参与。
+- **共享资源调度**：`rateLimits.maxWorkers` 默认 5（含规划），`rateLimits.maxReviewers` 默认 2（含目标验收、仲裁）。本地队列优先服务较久未获调度的运行。同一用户、相同 `agentDir` 和上限的进程在 Linux、macOS 和 Windows 下都按 worker、reviewer 分池轮候：各池按登记顺序排队，同一 run 先登记先服务，每次拿到名额后把该 run 剩余请求移至队尾。已开始的任务不会被抢占。Team 的隔离工作树和只读任务可以边评审边派发，串行写入不重叠。新会话在同等可用性、能力和偏好下优先使用负载较低的来源，不改变既有 sticky。`conductor_doctor` 显示本进程资源占用。`pi-conductor/slots/`（0700）保存锁、PID 和来源摘要，以及带 run 摘要和登记序号的临时排队票据。Linux 复用 `flock` 文件；非 Linux 使用原子 `mkdir` 锁目录和心跳，进程退出后由后来者回收已死亡 PID 或过期租约。排队可取消，计入任务时限。
 - **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，命中 RPM 规则时关闭底层 provider 自动重试，等待中的请求会重新检查退避期限。
 - **模型能力分级**：`routing.modelTiers` 按 `provider/model`、模型 ID 或 glob 覆盖自动分级，例如 `{ "*/qwen3.8-max": "standard" }`。精确匹配优先，其次按配置顺序；不改变 `prefer` 首选顺序、白名单和故障回退策略。
 - **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；`routing.include` 是可选 allow-list，非空时只有匹配的模型可被自动选择；`routing.providerInclude` 可按 provider 限制模型（例如两个 sub2api 只允许 gpt-6.3-astra），不影响其他 provider；`routing.modelThinking` 可按 `provider/model`、模型 id、provider 或 glob 覆盖单个模型的 thinking（例如两个 gpt-6.3-astra 固定 `medium`，其余模型用 tier 的最高档）。命中的排除/未匹配白名单的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
@@ -248,7 +248,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 
 ## 团队并行模式（Team mode）
 
-工具 `conductor_goal`、`conductor_team`、`conductor_doctor`、`conductor_status`、`conductor_runs` 和 `conductor_control` 支持可选 `cwd`：已有目录的绝对路径，或相对 Pi 会话目录的路径。一次 shell 的 cd 不会改变后续工具目录。跨目录 `continue` 时传入原 cwd 和 runId；Linux 上从磁盘 `resume` 的参数见上文。不会切换宿主目录，也不会因指定路径而信任目标项目的 .pi 配置或 MCP。
+工具 `conductor_goal`、`conductor_team`、`conductor_doctor`、`conductor_status`、`conductor_runs` 和 `conductor_control` 支持可选 `cwd`：已有目录的绝对路径，或相对 Pi 会话目录的路径。一次 shell 的 cd 不会改变后续工具目录。跨目录 `continue` 时传入原 cwd 和 runId；从磁盘 `resume` 的参数见上文。不会切换宿主目录，也不会因指定路径而信任目标项目的 .pi 配置或 MCP。
 
 - 检查 `conductor_doctor({cwd})` 返回的 git 和 hasHead；没有 HEAD 时不需要初始化、复制仓库或创建基线提交。
 - 并行检查当前文件（包括未跟踪和未提交内容）：`conductor_team({cwd, readOnly:true, maxConcurrency:5, tasks})`。只读 worker 和 reviewer 的文件工具限 read/grep/find/ls，禁用 shell、MCP、外部扩展及联网，不创建工作树、不提交、不合并；运行记录仍写入目标目录的 artifacts 路径。工具授权不是操作系统沙箱。自定义 SDK runner 须自行遵守只读约定。
@@ -287,7 +287,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **运行注册与控制**：`Orchestrator` 跟踪活跃 run 的 `GoalController`，支持 pause/resume/cancel/steer，并暴露事件供 TUI widget 刷新。
 - **观测命令**：`/conductor status|routing|runs|gates|capabilities` 以及 `conductor_status`/`conductor_runs`/`conductor_control` 工具。
 - **Run 发现**：扫描 artifact root（默认 `<cwd>/tmp/pi-conductor`）下的 `state.json` / `orchestrator.json`，列出 goal/team run 状态与产物位置。
-- **临时文件清理**：默认启用 `artifacts.cleanup`。每次新建 Goal/Team 时对 Conductor 自己的、超过 1 小时且属于已完成 run 的原子写临时文件做有界清理（每次最多 50 个）；成功结束仍会立即归档并释放可证明未修改的中间散文件。失败、暂停、取消、未完成 run、用户文件、恢复证据和未合并成果保留。可用 `artifacts.cleanup.enabled: false` 关闭，或调整 `maxBatch` / `minAgeMs`；清理失败不会阻断任务，也不会递归扫描工作区其他临时文件。
+- **临时文件清理**：默认启用 `artifacts.cleanup`。每次新建 Goal/Team 时对 Conductor 自己的、超过 1 小时且属于已完成 run 的原子写临时文件做有界清理（每次最多 50 个，硬上限 500 个）；成功结束仍会立即归档并释放可证明未修改的中间散文件。失败、暂停、取消、未完成 run、用户文件、恢复证据和未合并成果保留。可用 `artifacts.cleanup.enabled: false` 关闭，或调整 `maxBatch`（1–500）/ `minAgeMs`；清理失败不会阻断任务，也不会递归扫描工作区其他临时文件。
 
 ## Worker 会话隔离与能力授权
 
@@ -305,9 +305,9 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - 单元测试使用 fake registry / fake SDK / fake runners；**未在自动化测试中调用真实远端模型**。真实 provider/凭据下的端到端模型请求需用户在 Pi 中配置后验证；扩展已通过 `pi --offline -e` headless 加载冒烟（无模型调用）。
 - `network: false` 通过过滤网络工具和 MCP 授权实现，不是操作系统级网络沙箱；被授予 `bash` 的角色仍可能通过 shell 访问网络。
 - MCP 配置在 worker 启动前按角色授权过滤：未授权服务器不会被连接或启动，只有授权工具会以 `direct` 暴露给模型；`hidden` 配置和未授权工具仍不可见。该过滤读取用户级 `mcp.json`，项目级配置仅在显式 `projectTrusted` 时读取。
-- Team 的独立工作树模式要求有提交的 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（Linux 下跨进程共享工作区锁）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
+- Team 的独立工作树模式要求有提交的 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（跨平台跨进程共享工作区锁）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
 - Goal/team 的 pause/resume/steer 依赖控制器在安全 checkpoint/worker 轮次读取；`AbortSignal` 取消会中断默认 session runner 的 prompt 并 dispose 会话，但对完全不配合 signal 的自定义 runner 无法强制终止。
-- Linux Git 仓库需要 `flock` 命令。非 Linux、非 Git 目录以及没有使用相同锁的外部写入者仍需自行协调。
+- Linux Git 仓库优先使用 `flock` 命令，非 Linux 使用跨平台原子锁目录。非 Git 目录以及没有使用相同锁的外部写入者仍需自行协调。macOS / Windows 尚未在真实桌面系统上做长期压力测试，已通过 Linux 上强制 TCP / portable 后端的跨进程回归。
 - 审批 gate 在没有交互式 UI 且未启用 `autoApprove` 时会安全拒绝并阻塞 run。
 - `/conductor team` 需要任务图 JSON 或文件路径；自然语言目标可先通过 planner（或 `conductor_goal`）生成任务图。
 

@@ -1,4 +1,5 @@
 import { ResourceScheduler } from "./resources.ts";
+import { tryAcquirePortableLockSync, type PortableLockHandle } from "./core/portable-locks.ts";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
@@ -1013,6 +1014,7 @@ export class AdaptiveModelRouter {
   private updateHealth(ref: string, outcome: RoutingOutcome): void {
     if (!outcome.failure && !outcome.success && !outcome.quotaExhausted) return;
     let fd: number | undefined;
+    let portable: PortableLockHandle | undefined;
     let writable = false;
     try {
       if (this.healthPath) {
@@ -1021,6 +1023,9 @@ export class AdaptiveModelRouter {
           fd = openSync(this.healthPath + ".lock", "a", 0o600);
           const lock = spawnSync("flock", ["-w", "1", "3"], {stdio:["ignore","ignore","pipe",fd]});
           if (lock.status !== 0) throw new Error("health lock unavailable");
+        } else {
+          portable = tryAcquirePortableLockSync(this.healthPath + ".lock.d", {staleMs:30_000,heartbeatMs:5_000});
+          if (!portable) throw new Error("health lock unavailable");
         }
         this.loadHealth();
         writable = true;
@@ -1029,7 +1034,10 @@ export class AdaptiveModelRouter {
     try {
       this.applyHealthOutcome(ref,outcome);
       if (writable) this.persistHealth();
-    } finally { if (fd !== undefined) closeSync(fd); }
+    } finally {
+      if (portable) portable.release();
+      if (fd !== undefined) closeSync(fd);
+    }
   }
 
   private applyHealthOutcome(ref: string, outcome: RoutingOutcome): void {

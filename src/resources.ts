@@ -1,29 +1,38 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ModelDescriptor, RateLimitsConfig } from "./types.ts";
+import { acquirePortableLockSyncWait, isPortableLockHeld, portableOwnerData, readPortableOwner, tryAcquirePortableLockSync, type PortableLockHandle } from "./core/portable-locks.ts";
 
 import type { ResourcePool as Pool } from "./core/roles.ts";
 type Release = () => void;
 const key = (text: string) => createHash("sha256").update(text).digest("hex").slice(0,24);
 const fileFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-function prepare(dir:string,queue?:string) {
+function prepare(dir:string,queue?:string,portable=false) {
   const parent=path.dirname(dir);
   const root=path.dirname(parent);
   mkdirSync(root,{recursive:true,mode:0o700});
-  if(realpathSync(root)!==root) throw new Error("Unsafe scheduler path");
+  const realRoot=realpathSync(root);
+  if(!portable && realRoot!==root) throw new Error("Unsafe scheduler path");
   const folders=[root,parent,dir];
   if(queue) folders.push(queue);
   for(const folder of folders) {
     if(folder!==root) mkdirSync(folder,{recursive:true,mode:0o700});
     const stat=lstatSync(folder);
-    const mask=folder===dir || folder===queue ? 0o077 : 0o022;
-    if(!stat.isDirectory() || stat.uid!==process.getuid?.() || (stat.mode & mask)) {
-      throw new Error("Unsafe scheduler directory");
+    if(!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe scheduler directory");
+    if(process.platform!=="win32") {
+      const mask=folder===dir || folder===queue ? 0o077 : 0o022;
+      if(!process.getuid || stat.uid!==process.getuid() || (stat.mode & mask)) throw new Error("Unsafe scheduler directory");
+    }
+    if(portable) {
+      const real=realpathSync(folder);
+      const norm=(value:string)=>process.platform==="win32"?value.toLowerCase():value;
+      const inside=norm(real)===norm(realRoot) || norm(real).startsWith(norm(realRoot)+path.sep);
+      if(!inside) throw new Error("Unsafe scheduler path");
     }
   }
 }
@@ -141,6 +150,81 @@ async function waitForHead(file:string,signal?:AbortSignal) {
   } finally { closeSync(fd); }
 }
 
+function portableQueueTicket(dir:string, next:bigint, hash:string) {
+  const file=path.join(dir,`${next}.${hash}.${randomUUID()}`);
+  const token=randomBytes(8).toString("hex");
+  const owner={pid:process.pid,token,heartbeatAt:Date.now()};
+  const fd=openSync(file,constants.O_CREAT|constants.O_EXCL|constants.O_RDWR,0o600);
+  try { writeSync(fd,JSON.stringify(owner)); } finally { closeSync(fd); }
+  const timer=setInterval(()=>{
+    try {
+      const st=lstatSync(file,{throwIfNoEntry:false});
+      if(!st?.isFile()) return;
+      const value=JSON.parse(readFileSync(file,"utf8"));
+      if(value.token!==token) return;
+      value.heartbeatAt=Date.now();
+      writeFileSync(file,JSON.stringify(value),{mode:0o600});
+    } catch { /* Removed or replaced ticket is no longer ours. */ }
+  },5000);
+  timer.unref?.();
+  return {file,token,stop(){clearInterval(timer);}};
+}
+
+function ticketStale(file:string, staleMs=60_000):boolean {
+  try {
+    const st=lstatSync(file); if(!st.isFile()) return true;
+    const owner=JSON.parse(readFileSync(file,"utf8")) as {pid?:number;heartbeatAt?:number};
+    if(!Number.isSafeInteger(owner.pid) || !owner.pid) return true;
+    if(owner.pid!==process.pid) {
+      try { process.kill(owner.pid,0); } catch(e) { if((e as NodeJS.ErrnoException).code==="ESRCH") return true; }
+    }
+    const hb=typeof owner.heartbeatAt==="number"?owner.heartbeatAt:st.mtimeMs;
+    return Date.now()-hb>staleMs;
+  } catch { return true; }
+}
+
+async function portableCoordinate<T>(dir:string,signal:AbortSignal|undefined,action:()=>Promise<T>):Promise<T> {
+  for(;;) {
+    signal?.throwIfAborted();
+    const lock=tryAcquirePortableLockSync(path.join(dir,"mutex.lock"),{staleMs:30_000,heartbeatMs:5000});
+    if(lock) {
+      try { return await action(); } finally { lock.release(); }
+    }
+    await delay(20,undefined,{signal});
+  }
+}
+
+async function portableWaitForHead(dir:string,file:string,signal?:AbortSignal) {
+  for(;;) {
+    signal?.throwIfAborted();
+    const st=lstatSync(file,{throwIfNoEntry:false});
+    if(!st) return;
+    if(ticketStale(file,60_000)) {
+      await portableCoordinate(dir,signal,async()=>{
+        if(ticketStale(file,60_000)) remove(file);
+      });
+      return;
+    }
+    try { await delay(50,undefined,{signal}); }
+    catch(error) { signal?.throwIfAborted(); throw error; }
+  }
+}
+
+async function portableLease(dir:string,name:string,cap:number,signal?:AbortSignal) {
+  for(;;) {
+    for(let i=0;i<cap;i++) {
+      signal?.throwIfAborted();
+      const handle=tryAcquirePortableLockSync(path.join(dir,`${name}-${i}.lock`),{staleMs:30_000,heartbeatMs:5000});
+      if(handle) {
+        if(signal?.aborted) { handle.release(); signal.throwIfAborted(); }
+        return handle;
+      }
+    }
+    try { await delay(50,undefined,{signal}); }
+    catch(error) { signal?.throwIfAborted(); throw error; }
+  }
+}
+
 interface Waiter { run:string; grant:()=>void }
 class FairPool {
   active=0;
@@ -183,16 +267,18 @@ class FairPool {
   }
 }
 
-interface Assignment { owner:ResourceScheduler; fd?:number; provider?:string; closed?:boolean }
+interface Assignment { owner:ResourceScheduler; fd?:number; portableLock?:PortableLockHandle; provider?:string; closed?:boolean }
 const current=new AsyncLocalStorage<Assignment>();
 
 export class ResourceScheduler {
   private readonly dir?:string;
+  private readonly portable:boolean;
   private readonly pools={worker:new FairPool(5),reviewer:new FairPool(2)};
   private readonly registration={worker:new FairPool(1),reviewer:new FairPool(1)};
   private readonly assignments=new Set<Assignment>();
-  constructor(agentDir:string,config:RateLimitsConfig={}) {
-    if(process.platform==="linux") this.dir=path.resolve(agentDir,"pi-conductor","slots");
+  constructor(agentDir:string,config:RateLimitsConfig={},options:{backend?:"auto"|"portable"}={}) {
+    this.portable=options.backend==="portable" || process.platform!=="linux";
+    this.dir=path.resolve(agentDir,"pi-conductor","slots");
     this.configure(config);
   }
   configure(config:RateLimitsConfig) {
@@ -202,9 +288,49 @@ export class ResourceScheduler {
   snapshot() {
     return Object.fromEntries(Object.entries(this.pools).map(([k,p])=>[k,{active:p.active,queued:p.queue.length,limit:p.limit}]));
   }
+  private async portableFairLease(job:Assignment,role:Pool,run:string,signal?:AbortSignal) {
+    const slots=this.dir!;
+    const dir=path.join(slots,role+"-queue");
+    const hash=key(run);
+    let ticket:ReturnType<typeof portableQueueTicket>|undefined;
+    try {
+      const registered=await this.registration[role].enter(run,signal);
+      let head:string|undefined;
+      try {
+        prepare(slots,dir,true);
+        head=await portableCoordinate(dir,signal,async()=>{
+          const state=queueState(dir);
+          ticket=portableQueueTicket(dir,state.next,hash);
+          return state.head ?? ticket.file;
+        });
+      } finally { registered(); }
+      while(head!==ticket?.file) {
+        signal?.throwIfAborted();
+        if(!head) throw new Error("Scheduler ticket disappeared");
+        await portableWaitForHead(dir,head,signal);
+        head=await portableCoordinate(dir,signal,async()=>queueState(dir).head);
+      }
+      const slot=await portableLease(slots,role,this.pools[role].limit,signal);
+      job.portableLock=slot;
+      await portableCoordinate(dir,signal,async()=>{
+        const {head:nowHead,next,turns,backlog}=queueState(dir);
+        if(!ticket || nowHead!==ticket.file) throw new Error("Scheduler ticket lost its turn");
+        ticket.stop();
+        const old=turns.get(hash);
+        if(old!==undefined) remove(path.join(dir,`${old}.${hash}.turn`));
+        if(backlog.has(hash)) renameSync(ticket.file,path.join(dir,`${next}.${hash}.turn`));
+        else unlinkSync(ticket.file);
+        ticket=undefined;
+      });
+    } finally {
+      try { if(ticket) { ticket.stop(); remove(ticket.file); } }
+      finally { /* slot is released by run() */ }
+    }
+  }
   private async fairLease(job:Assignment,role:Pool,run:string,signal?:AbortSignal) {
     const slots=this.dir;
     if(!slots) return;
+    if(this.portable) return this.portableFairLease(job,role,run,signal);
     const dir=path.join(slots,role+"-queue");
     const hash=key(run);
     let ticket:string|undefined;
@@ -260,6 +386,7 @@ export class ResourceScheduler {
       job.closed=true;
       this.assignments.delete(job);
       try {
+        if (job.portableLock) job.portableLock.release();
         if (job.fd!==undefined) {
           try { ftruncateSync(job.fd,0); } finally { closeSync(job.fd); }
         }
@@ -268,7 +395,14 @@ export class ResourceScheduler {
   }
   async providerSlot(provider:string,limit:number,signal?:AbortSignal):Promise<Release> {
     if(!this.dir) return ()=>{};
-    prepare(this.dir);
+    prepare(this.dir,undefined,this.portable);
+    if(this.portable) {
+      const handle=await portableLease(this.dir,"stream-"+key(provider),limit,signal);
+      let closed=false;
+      const release=()=>{ if(!closed) { closed=true; handle.release(); } };
+      if(signal?.aborted) { release(); signal.throwIfAborted(); }
+      return release;
+    }
     const fd=await lease(this.dir,"stream-"+key(provider),limit,signal);
     let closed=false;
     const release=()=>{ if(!closed) { closed=true; closeSync(fd); } };
@@ -280,6 +414,15 @@ export class ResourceScheduler {
     const add=(k:string)=>counts.set(k,(counts.get(k)??0)+1);
     if (!this.dir) {
       for (const job of this.assignments) if (job.provider) add(job.provider);
+      return counts;
+    }
+    if (this.portable) {
+      for(const [role,pool] of Object.entries(this.pools)) for(let i=0;i<pool.limit;i++) {
+        const lockPath=path.join(this.dir,`${role}-${i}.lock`);
+        if(!isPortableLockHeld(lockPath,30_000)) continue;
+        const data=portableOwnerData(lockPath);
+        if(typeof data?.provider==="string") add(data.provider);
+      }
       return counts;
     }
     for(const [role,pool] of Object.entries(this.pools)) for(let i=0;i<pool.limit;i++) {
@@ -302,6 +445,11 @@ export class ResourceScheduler {
     if (!job || job.closed) return peers[0];
     // Serialize only the short load snapshot + reservation, never inference.
     if (!job.owner.dir) return this.reserve(job,peers);
+    if(job.owner.portable) {
+      const handle=acquirePortableLockSyncWait(path.join(job.owner.dir,"dispatch.lock"),1000,{staleMs:30_000,heartbeatMs:5000});
+      if(!handle) throw new Error("Scheduler dispatch lock unavailable");
+      try { return this.reserve(job,peers); } finally { handle.release(); }
+    }
     const fd=openSlot(path.join(job.owner.dir,"dispatch"));
     try {
       const result=spawnSync("flock",["-w","1","3"],{stdio:["ignore","ignore","ignore",fd]});
@@ -318,6 +466,8 @@ export class ResourceScheduler {
       const data=`${process.pid}:${job.provider}`;
       writeSync(job.fd,data,0,"ascii");
       ftruncateSync(job.fd,data.length);
+    } else if(job.portableLock) {
+      job.portableLock.update({provider:job.provider});
     }
     return selected;
   }

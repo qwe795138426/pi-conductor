@@ -2,14 +2,12 @@ import {
   closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readFileSync,
   realpathSync, unlinkSync, type BigIntStats,
 } from "node:fs";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
 import path from "node:path";
-import { DEFAULT_ARTIFACTS_CLEANUP } from "./config.ts";
+import { DEFAULT_ARTIFACTS_CLEANUP, MAX_ARTIFACTS_CLEANUP_BATCH } from "./config.ts";
 import { validateGoalState } from "./goal/store.ts";
 import { validateTeamState } from "./team/store.ts";
 import { atomicTarget } from "./intermediates.ts";
+import { cleanupLockPath, tryAcquirePortableLockSync } from "./core/portable-locks.ts";
 
 export interface ArtifactCleanupOptions {
   root: string;
@@ -31,9 +29,14 @@ export interface ArtifactCleanupResult {
 const stat = (file: string) => lstatSync(file, { bigint: true });
 const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
 const unchanged = (a: BigIntStats, b: BigIntStats) => same(a, b) && a.ctimeNs === b.ctimeNs;
-const owned = (st: BigIntStats) => Number(st.uid) === process.getuid?.();
+const owned = (st: BigIntStats) => !process.getuid || Number(st.uid) === process.getuid();
 const regular = (st: BigIntStats) => owned(st) && st.isFile() && st.nlink === 1n;
-const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const noFollow = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const windows = process.platform === "win32";
+const samePath = (a: string, b: string) => {
+  const left = path.resolve(a), right = path.resolve(b);
+  return windows ? left.toLowerCase() === right.toLowerCase() : left === right;
+};
 
 function requireSafe(ok: boolean, file: string, message: string) {
   if (!ok) throw Object.assign(new Error(message), { path: file, code: "EUNSAFE" });
@@ -41,18 +44,18 @@ function requireSafe(ok: boolean, file: string, message: string) {
 
 function directory(dir: string, before?: BigIntStats) {
   const st = stat(dir);
-  requireSafe(owned(st) && st.isDirectory() && realpathSync(dir) === dir && (!before || same(before, st)),
+  requireSafe(owned(st) && st.isDirectory() && samePath(realpathSync(dir), dir) && (!before || same(before, st)),
     dir, "unowned, redirected or replaced directory");
   return st;
 }
 
-/** The fd-only flock invocation locks the parent's shared open file description.
- * No helper stays alive; close (including process death) releases the lock. */
+/** Portable lock directory protects the full inspect/delete critical section. */
 export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactCleanupResult {
   const result: ArtifactCleanupResult = { inspected: 0, removed: [], skipped: [], errors: [], cancelled: false };
   const root = path.resolve(options.root);
-  const lock = path.join(tmpdir(), `pi-conductor-cleanup-${createHash("sha256").update(root).digest("hex").slice(0, 24)}.lock`);
-  const max = options.maxBatch ?? DEFAULT_ARTIFACTS_CLEANUP.maxBatch;
+  const lock = cleanupLockPath(root);
+  const configuredMax = options.maxBatch ?? DEFAULT_ARTIFACTS_CLEANUP.maxBatch;
+  const max = Math.min(configuredMax, MAX_ARTIFACTS_CLEANUP_BATCH);
   const age = options.minAgeMs ?? DEFAULT_ARTIFACTS_CLEANUP.minAgeMs;
   const now = options.now ?? Date.now();
   const cancelled = () => result.cancelled ||= !!options.signal?.aborted;
@@ -65,17 +68,13 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
     try { closeSync(fd); } catch (e) { error(file, e); }
   };
   if (cancelled()) return result;
-  if (process.platform !== "linux") {
-    result.errors.push({path: root, code: "ENOTSUP", message: "Linux flock is required"});
-    return result;
-  }
-  if (!Number.isSafeInteger(max) || max < 1 || !Number.isSafeInteger(age) || age < 0 || !Number.isFinite(now)) {
+  if (!Number.isSafeInteger(configuredMax) || configuredMax < 1 || !Number.isSafeInteger(age) || age < 0 || !Number.isFinite(now)) {
     result.errors.push({path: root, code: "EINVAL", message: "invalid cleanup limits"});
     return result;
   }
 
   // Bound non-candidates too, including unrelated root entries and invalid runs.
-  let remaining = max * 32;
+  let remaining = Math.min(max * 32, MAX_ARTIFACTS_CLEANUP_BATCH * 32);
   function scan(dir: string, visit: (name: string) => void) {
     if (cancelled() || !remaining || result.inspected >= max) return;
     try {
@@ -116,27 +115,12 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
     } catch (e) { error(file, e); }
   }
 
-  let fd: number | undefined;
+  let lockHandle: ReturnType<typeof tryAcquirePortableLockSync>;
   try {
     const base = directory(root);
-    fd = openSync(lock, constants.O_CREAT | constants.O_RDWR | noFollow, 0o600);
-    const held = fstatSync(fd, {bigint:true});
-    const verifyLock = () => {
-      directory(root, base);
-      const current = stat(lock);
-      requireSafe(regular(current) && same(current, held), lock, "unsafe or replaced lock");
-    };
-    verifyLock();
-    const probe = spawnSync("flock", ["-n", "-E", "75", "3"], {
-      stdio: ["ignore", "ignore", "pipe", fd], timeout: 5000, killSignal: "SIGKILL",
-    });
-    if (probe.error || (probe.status !== 0 && probe.status !== 75)) {
-      const probeError = probe.error as (NodeJS.ErrnoException | undefined);
-      result.errors.push({path: lock, code: probeError?.code ?? "EFLOCK",
-        message: probeError?.message ?? (probe.stderr?.toString().trim() || `flock exited ${probe.signal ?? probe.status}`)});
-      return result;
-    }
-    if (probe.status === 75) { result.locked = true; result.skipped.push(lock); return result; }
+    lockHandle = tryAcquirePortableLockSync(lock, { staleMs: 60_000, heartbeatMs: 5_000 });
+    if (!lockHandle) { result.locked = true; result.skipped.push(lock); return result; }
+    const verifyLock = () => { directory(root, base); };
     verifyLock();
     scan(root, id => {
       if (!/^(goal|team)-[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(id)) return;
@@ -153,7 +137,7 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
         if (!target || cancelled()) return;
         result.inspected++;
         const st = stat(file);
-        const eligible = (s: BigIntStats) => regular(s) && (s.mode & 0o777n) === 0o600n &&
+        const eligible = (s: BigIntStats) => regular(s) && (windows || (s.mode & 0o777n) === 0o600n) &&
           Number(s.mtimeNs) / 1e6 <= now - age && unchanged(st, s);
         if (!eligible(st)) { result.skipped.push(file); return; }
         // A name, uid and timestamp alone do not prove a Store write. Only
@@ -162,17 +146,27 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
         const saved = stat(original);
         if (!read(file, st).equals(read(original, saved))) { result.skipped.push(file); return; }
         if (cancelled()) return;
-        const pinned = openSync(parent, constants.O_DIRECTORY | noFollow);
-        try {
+        if (process.platform === "linux") {
+          const pinned = openSync(parent, constants.O_DIRECTORY | noFollow);
+          try {
+            verifyLock();
+            for (const [dir, identity] of parents) directory(dir, identity);
+            requireSafe(same(fstatSync(pinned, {bigint:true}), parents.at(-1)![1]), parent, "parent changed");
+            if (!completed(run, proof!.st) || cancelled()) { result.skipped.push(file); return; }
+            const entry = `/proc/self/fd/${pinned}/${name}`;
+            if (!unchanged(saved, stat(original)) || !eligible(stat(entry))) { result.skipped.push(file); return; }
+            unlinkSync(entry);
+            result.removed.push(file);
+          } finally { close(pinned, parent); }
+        } else {
           verifyLock();
           for (const [dir, identity] of parents) directory(dir, identity);
-          requireSafe(same(fstatSync(pinned, {bigint:true}), parents.at(-1)![1]), parent, "parent changed");
+          requireSafe(samePath(realpathSync(parent), parent), parent, "parent redirected");
           if (!completed(run, proof!.st) || cancelled()) { result.skipped.push(file); return; }
-          const entry = `/proc/self/fd/${pinned}/${name}`;
-          if (!unchanged(saved, stat(original)) || !eligible(stat(entry))) { result.skipped.push(file); return; }
-          unlinkSync(entry);
+          if (!unchanged(saved, stat(original)) || !eligible(stat(file))) { result.skipped.push(file); return; }
+          unlinkSync(file);
           result.removed.push(file);
-        } finally { close(pinned, parent); }
+        }
       }
       scan(run, name => {
         if (name !== "tasks") return inspect(run, name, [[run, runStat]]);
@@ -187,6 +181,6 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
       });
     });
   } catch (e) { error(lock, e); }
-  finally { if (fd !== undefined) close(fd, lock); }
+  finally { lockHandle?.release(); }
   return result;
 }

@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, statSync, unlinkSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { createServer, Socket, type Server } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { isPortableLockHeld, tryAcquirePortableLockSync } from "./portable-locks.ts";
 
 export interface ControlTarget { agentDir: string; cwd: string; runId: string }
 export type ControlCommand =
@@ -10,6 +12,8 @@ export type ControlCommand =
   | { action: "steer"; message: string }
   | { action: "reply"; messageId: string; message: string };
 export interface ControlState { mode: "goal" | "team"; paused: boolean; cancelled: boolean }
+export type ControlTransport = "auto" | "unix" | "tcp";
+export interface ControlOptions { transport?: ControlTransport }
 
 const limit = 64 * 1024;
 const timeout = 3000;
@@ -164,7 +168,11 @@ function stale(file: string): Promise<boolean> {
   });
 }
 
-export async function listenControl(target: ControlTarget, apply: (command: ControlCommand) => ControlState) {
+export async function listenControl(target: ControlTarget, apply: (command: ControlCommand) => ControlState, options: ControlOptions = {}) {
+  const transport = options.transport ?? "auto";
+  if (transport === "tcp" || (transport === "auto" && process.platform !== "linux")) {
+    return listenTcpControl(target, apply);
+  }
   if (process.platform !== "linux") return async () => {};
   const ep = endpoint(target, true);
   // A kernel-owned abstract bind serializes same-target startups, including
@@ -222,8 +230,12 @@ export async function listenControl(target: ControlTarget, apply: (command: Cont
   } catch (error) { await close(); throw error; }
 }
 
-export async function sendControl(target: ControlTarget, command: ControlCommand, signal?: AbortSignal, timeoutMs = timeout): Promise<ControlState> {
-  if (process.platform !== "linux") throw new Error("Cross-process control requires Linux");
+export async function sendControl(target: ControlTarget, command: ControlCommand, signal?: AbortSignal, timeoutMs = timeout, options: ControlOptions = {}): Promise<ControlState> {
+  const transport = options.transport ?? "auto";
+  if (transport === "tcp" || (transport === "auto" && process.platform !== "linux")) {
+    return sendTcpControl(target, command, signal, timeoutMs);
+  }
+  if (process.platform !== "linux") throw new Error("Cross-process Unix control requires Linux");
   if (signal?.aborted) throw new Error("Control request cancelled");
   let ep;
   try { ep = endpoint(target, false); }
@@ -264,5 +276,189 @@ export async function sendControl(target: ControlTarget, command: ControlCommand
     signal?.removeEventListener("abort", abort);
     socket.destroy();
     ep.close();
+  }
+}
+
+function validateControlRunId(runId: string): void {
+  if (!runId || runId.trim() !== runId || runId === "." || runId === ".." || /[/\\\x00-\x1f\x7f]/.test(runId)) {
+    throw new Error("Invalid control runId");
+  }
+}
+
+function ensurePortableDir(dir: string, create: boolean): void {
+  const resolved = path.resolve(dir);
+  const parsed = path.parse(resolved);
+  let current = parsed.root;
+  for (const part of resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    let st = lstatSync(current, { throwIfNoEntry: false });
+    if (!st) {
+      if (!create) return;
+      try { mkdirSync(current, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      st = lstatSync(current);
+    }
+    if (st.isSymbolicLink()) {
+      // macOS uses root-owned system symlinks such as /var -> /private/var.
+      // Never accept a user-controlled alias in an endpoint path.
+      if (process.platform === "win32" || st.uid !== 0) throw new Error(unsafe);
+      try {
+        const target = lstatSync(realpathSync(current));
+        if (!target.isDirectory()) throw new Error(unsafe);
+      } catch { throw new Error(unsafe); }
+      continue;
+    }
+    if (!st.isDirectory()) throw new Error(unsafe);
+    if (process.platform !== "win32" && process.getuid) {
+      if (st.uid !== process.getuid() && st.uid !== 0) throw new Error(unsafe);
+      if ((st.mode & 0o022) && !(st.mode & 0o1000)) throw new Error(unsafe);
+    }
+  }
+}
+
+function portableEndpointInfo(target: ControlTarget, create: boolean) {
+  validateControlRunId(target.runId);
+  const workspace = captureWorkspaceIdentity(target.cwd);
+  const agent = path.resolve(target.agentDir);
+  ensurePortableDir(agent, create);
+  const identity = { uid: process.getuid?.() ?? 0, agent, cwd: workspace.cwd, runId: target.runId };
+  const key = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const inside = agent === workspace.cwd || agent.startsWith(workspace.cwd + path.sep);
+  const base = inside ? path.join(tmpdir(), `pi-conductor-control-${key.slice(0, 24)}`) : path.join(agent, ".pi-conductor-control");
+  if (create) ensurePortableDir(base, true);
+  const short = key.slice(0, 32);
+  return {
+    workspace, agent, key, base,
+    file: path.join(base, `${short}.json`),
+    lock: path.join(base, `${short}.lock`),
+  };
+}
+
+function readTcpEndpoint(info: ReturnType<typeof portableEndpointInfo>) {
+  const st = lstatSync(info.file, { throwIfNoEntry: false });
+  if (!st) throw Object.assign(new Error(unavailable), { code: "ENOENT" });
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error(unsafe);
+  if (process.platform !== "win32" && process.getuid) {
+    if (st.uid !== process.getuid() || (st.mode & 0o777) !== 0o600) throw new Error(unsafe);
+  }
+  const value = JSON.parse(readFileSync(info.file, "utf8")) as Record<string, unknown>;
+  if (value.key !== info.key || typeof value.token !== "string" || !value.token ||
+      typeof value.port !== "number" || !Number.isInteger(value.port) || value.port <= 0 || value.port > 65535) {
+    throw new Error(unsafe);
+  }
+  return value as { key: string; token: string; port: number; pid?: number };
+}
+
+async function listenTcpControl(target: ControlTarget, apply: (command: ControlCommand) => ControlState) {
+  const info = portableEndpointInfo(target, true);
+  const lock = tryAcquirePortableLockSync(info.lock, { staleMs: 30_000, heartbeatMs: 5_000 });
+  if (!lock) throw new Error("Control target already active or unavailable");
+  let closed = false;
+  const clients = new Set<Socket>();
+  const token = randomUUID();
+  const server = createServer(socket => {
+    clients.add(socket);
+    const timer = setTimeout(() => socket.destroy(), timeout);
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => { clearTimeout(timer); clients.delete(socket); });
+    readFrame(socket, value => {
+      try {
+        const { key, token: clientToken, command } = value as Record<string, unknown>;
+        if (Object.keys(value as object).length !== 3 || key !== info.key || clientToken !== token ||
+            !matchesWorkspaceIdentity(info.workspace, target.cwd)) throw new Error();
+        const { mode, paused, cancelled } = apply(parseCommand(command));
+        socket.end(JSON.stringify({ key, mode, paused, cancelled }) + "\n");
+      } catch { socket.end('{"error":"rejected"}\n'); }
+    });
+  });
+  server.maxConnections = 32;
+  async function close() {
+    if (closed) return;
+    closed = true;
+    try {
+      try {
+        const current = JSON.parse(readFileSync(info.file, "utf8")) as { token?: string };
+        if (current.token === token) unlinkSync(info.file);
+      } catch { /* replaced or already removed */ }
+    } finally {
+      for (const socket of clients) socket.destroy();
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+      lock!.release();
+    }
+  }
+  try {
+    const existing = lstatSync(info.file, { throwIfNoEntry: false });
+    if (existing) {
+      if (!existing.isFile() || existing.isSymbolicLink()) throw new Error(unsafe);
+      unlinkSync(info.file);
+    }
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, () => {
+        server.off("error", reject);
+        server.on("error", () => { /* An accept error must not crash the host. */ });
+        resolve();
+      });
+    });
+    const address = server.address();
+    if (!address || typeof address === "string" || address.port <= 0) throw new Error("Control endpoint unavailable");
+    const temp = `${info.file}.tmp-${randomUUID()}`;
+    try {
+      writeFileSync(temp, JSON.stringify({ version: 1, key: info.key, token, port: address.port, pid: process.pid }), { encoding: "utf8", mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") chmodSync(temp, 0o600);
+      renameSync(temp, info.file);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* best effort */ }
+      throw error;
+    }
+    return close;
+  } catch (error) { await close(); throw error; }
+}
+
+async function sendTcpControl(target: ControlTarget, command: ControlCommand, signal?: AbortSignal, timeoutMs = timeout): Promise<ControlState> {
+  if (signal?.aborted) throw new Error("Control request cancelled");
+  let info;
+  try { info = portableEndpointInfo(target, false); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(unavailable);
+    throw error;
+  }
+  let endpoint;
+  try { endpoint = readTcpEndpoint(info); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(unavailable);
+    throw error;
+  }
+  if (!isPortableLockHeld(info.lock, 30_000)) throw new Error(unavailable);
+  const frame = JSON.stringify({ key: info.key, token: endpoint.token, command: parseCommand(command) }) + "\n";
+  if (Buffer.byteLength(frame) > limit) throw new Error("Control request too large");
+  const socket = new Socket();
+  const abort = () => socket.destroy(new Error("Control request cancelled"));
+  const timer = setTimeout(() => socket.destroy(new Error("Control response timeout")), timeoutMs);
+  try {
+    return await new Promise<ControlState>((resolve, reject) => {
+      socket.once("error", error => {
+        const code = (error as NodeJS.ErrnoException).code;
+        reject(code ? new Error(code === "ECONNREFUSED" || code === "ENOENT" ? unavailable : "Control connection failed") : error);
+      });
+      socket.once("close", () => reject(new Error("Control endpoint disconnected without response")));
+      signal?.addEventListener("abort", abort, { once: true });
+      socket.connect({ host: "127.0.0.1", port: endpoint.port }, () => {
+        try {
+          if (!isPortableLockHeld(info.lock, 30_000)) throw new Error(unavailable);
+          socket.write(frame);
+        } catch (error) { reject(error); }
+      });
+      readFrame(socket, value => {
+        const { key, mode, paused, cancelled } = (value ?? {}) as Record<string, unknown>;
+        if (key !== info.key || (mode !== "goal" && mode !== "team") || typeof paused !== "boolean" || typeof cancelled !== "boolean") {
+          reject(new Error("Control request rejected or invalid response"));
+        } else resolve({ mode, paused, cancelled });
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+    socket.destroy();
   }
 }

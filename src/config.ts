@@ -210,6 +210,8 @@ export const DEFAULT_RATE_LIMITS: RateLimitsConfig = {
   models: {},
 };
 
+export const MAX_ARTIFACTS_CLEANUP_BATCH = 500;
+
 export const DEFAULT_ARTIFACTS_CLEANUP: Readonly<ResolvedArtifactsCleanupConfig> = Object.freeze({
   enabled: true,
   maxBatch: 50,
@@ -659,7 +661,12 @@ export function validateConfigObject(
         } else {
           checkKnownKeys(cleanup, ARTIFACT_CLEANUP_KEYS, "artifacts.cleanup", issues);
           if ("enabled" in cleanup) checkBoolean(cleanup.enabled, "artifacts.cleanup.enabled", issues);
-          if ("maxBatch" in cleanup) checkSafeIntegerAtLeast(cleanup.maxBatch, "artifacts.cleanup.maxBatch", issues, 1);
+          if ("maxBatch" in cleanup) {
+            checkSafeIntegerAtLeast(cleanup.maxBatch, "artifacts.cleanup.maxBatch", issues, 1);
+            if (typeof cleanup.maxBatch === "number" && cleanup.maxBatch > MAX_ARTIFACTS_CLEANUP_BATCH) {
+              issues.push(`artifacts.cleanup.maxBatch: maximum ${MAX_ARTIFACTS_CLEANUP_BATCH}`);
+            }
+          }
           if ("minAgeMs" in cleanup) checkSafeIntegerAtLeast(cleanup.minAgeMs, "artifacts.cleanup.minAgeMs", issues, 0);
         }
       }

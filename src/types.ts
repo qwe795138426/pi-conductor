@@ -145,7 +145,7 @@ export interface RoutingConfig {
 export interface ArtifactsCleanupConfig {
   /** Run bounded cleanup at run boundaries. Defaults to true; explicit false disables it. */
   enabled?: boolean;
-  /** Maximum candidates inspected per cleanup pass. Positive safe integer; defaults to 50. */
+  /** Maximum candidates inspected per cleanup pass. Positive safe integer up to 500; defaults to 50. */
   maxBatch?: number;
   /** Minimum age before an orphaned temporary file is eligible. Non-negative safe integer; defaults to one hour and preserves explicit 0. */
   minAgeMs?: number;

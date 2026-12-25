@@ -321,3 +321,34 @@ test("listener shutdown drops partial requests and refuses a replaced workspace"
   assert.equal(calls, 0);
   assert.equal(existsSync(file), false);
 });
+
+test("portable TCP control starts, rejects a competing listener, sends commands and cleans up", async t => {
+  const { target, dir } = fixture(t);
+  const close = await listenControl(target, () => state, { transport: "tcp" });
+  assert.deepEqual(await sendControl(target, pause, undefined, undefined, { transport: "tcp" }), state);
+  await assert.rejects(listenControl(target, () => state, { transport: "tcp" }), /already active/);
+  await close();
+  assert.deepEqual(readdirSync(dir), []);
+  await assert.rejects(sendControl(target, pause, undefined, undefined, { transport: "tcp" }), /No active/);
+});
+
+test("portable TCP control recovers after a listener is killed", async t => {
+  const { target, dir } = fixture(t);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { listenControl } from ${JSON.stringify(ipc)};
+    const close = await listenControl(JSON.parse(process.argv[1]), () => (${JSON.stringify(state)}), { transport: "tcp" });
+    process.send("ready");
+    process.once("message", async () => { await close(); process.disconnect(); });
+  `, JSON.stringify(target)], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(child, "exit");
+  t.after(async () => { if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL"); await exited; });
+  assert.equal(await once(child, "message").then(([message]) => message), "ready");
+  assert.deepEqual(await sendControl(target, pause, undefined, undefined, { transport: "tcp" }), state);
+  child.kill("SIGKILL");
+  await exited;
+  await assert.rejects(sendControl(target, pause, undefined, undefined, { transport: "tcp" }), /No active/);
+  const next = await listenControl(target, () => state, { transport: "tcp" });
+  assert.deepEqual(await sendControl(target, pause, undefined, undefined, { transport: "tcp" }), state);
+  await next();
+  assert.deepEqual(readdirSync(dir), []);
+});
