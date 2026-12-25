@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once, getEventListeners } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -20,7 +20,9 @@ const pause = { action: "pause" } as const;
 const state = { mode: "goal", paused: true, cancelled: false } as const;
 const ipc = new URL("../src/core/control.ts", import.meta.url).href;
 function fixture(t: TestContext) {
-  const temp = makeTempDir("i");
+  // Raw test clients connect by absolute path (Linux sockaddr_un: 108 bytes).
+  const short = process.platform === "linux" ? mkdtempSync("/tmp/i") : undefined;
+  const temp = short ? {dir:short,cleanup:()=>rmSync(short,{recursive:true,force:true})} : makeTempDir("i");
   t.after(temp.cleanup);
   const target = { cwd: path.join(temp.dir, "w"), agentDir: temp.dir, runId: "run-1" };
   mkdirSync(target.cwd);

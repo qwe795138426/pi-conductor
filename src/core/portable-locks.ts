@@ -34,9 +34,10 @@ export interface PortableLockOptions {
 export interface PortableLockHandle {
   readonly path: string;
   readonly token: string;
-  release(): void;
+  release(relocated?: string): void;
   update(data: Record<string, unknown>): void;
   refresh(): void;
+  assertOwned(): void;
 }
 
 const DEFAULT_STALE_MS = 60_000;
@@ -80,13 +81,12 @@ export function readPortableOwner(dir: string): PortableOwner | undefined {
 function staleReason(dir: string, now: number, staleMs: number): boolean {
   let st;
   try { st = lstatSync(dir); } catch { return true; }
-  if (!st.isDirectory()) return true;
+  if (!st.isDirectory()) return false;
   const owner = readPortableOwner(dir);
-  if (!owner) return now - st.mtimeMs > staleMs;
-  if (!isProcessAlive(owner.pid)) return true;
-  const heartbeat = Number.isFinite(owner.heartbeatAt) && owner.heartbeatAt > 0
-    ? owner.heartbeatAt : st.mtimeMs;
-  return now - heartbeat > staleMs;
+  // A suspended process is not a dead process. Fail closed on an unreadable
+  // owner; only an empty, abandoned initialization directory can expire.
+  if (!owner) return !existsSync(ownerFile(dir)) && now - st.mtimeMs > staleMs;
+  return !isProcessAlive(owner.pid);
 }
 
 export function isPortableLockHeld(dir: string, staleMs = DEFAULT_STALE_MS): boolean {
@@ -99,7 +99,10 @@ export function isPortableLockHeld(dir: string, staleMs = DEFAULT_STALE_MS): boo
 }
 
 function writeOwner(dir: string, owner: PortableOwner): void {
-  writeFileSync(ownerFile(dir), JSON.stringify(owner), { encoding: "utf8", mode: 0o600 });
+  const tmp = path.join(dir, ".owner-" + randomUUID());
+  writeFileSync(tmp, JSON.stringify(owner), { flag:"wx", encoding:"utf8", mode:0o600 });
+  try { renameSync(tmp, ownerFile(dir)); }
+  finally { try { unlinkSync(tmp); } catch {} }
 }
 
 function takeoverGuard(dir: string, now: number): boolean {
@@ -150,8 +153,12 @@ function makeHandle(dir: string, owner: PortableOwner, heartbeatMs: number): Por
       } catch { /* A replaced or removed lock is no longer ours. */ }
     },
     refresh() { touch(); },
-    release() {
+    assertOwned() {
+      if (!timer || readPortableOwner(dir)?.token !== owner.token) throw new Error("Portable lock ownership lost");
+    },
+    release(relocated?: string) {
       stop();
+      if (relocated) dir = relocated;
       try {
         const current = readPortableOwner(dir);
         if (!current || current.token !== owner.token) return;

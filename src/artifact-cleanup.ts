@@ -1,14 +1,15 @@
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readFileSync,
-  readdirSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats,
+  renameSync, realpathSync, unlinkSync, type BigIntStats,
 } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { lockCheckpoint } from "./checkout-lock.ts";
 import path from "node:path";
 import { DEFAULT_ARTIFACTS_CLEANUP, MAX_ARTIFACTS_CLEANUP_BATCH } from "./config.ts";
 import { validateGoalState } from "./goal/store.ts";
 import { validateTeamState } from "./team/store.ts";
 import { atomicTarget } from "./intermediates.ts";
-import { cleanupLockPath, isPortableLockHeld, tryAcquirePortableLockSync } from "./core/portable-locks.ts";
+import { cleanupLockPath, tryAcquirePortableLockSync } from "./core/portable-locks.ts";
 import type { ArtifactsRetentionConfig } from "./types.ts";
 
 export interface ArtifactCleanupOptions {
@@ -28,6 +29,7 @@ export interface ArtifactCleanupResult {
   cancelled: boolean;
   locked?: boolean;
   removedRuns?: string[];
+  quarantined?: string[];
 }
 
 const stat = (file: string) => lstatSync(file, { bigint: true });
@@ -41,7 +43,7 @@ const RETENTION_TOP_FILES = new Set([
   "state.json", "TASKS.json", "TODO.md", "events.jsonl", "report.md", "work.log",
   "orchestrator.json", "usage.json", "intermediates.json.gz", "routing.jsonl", "messages.jsonl", ".recovery.lock",
 ]);
-const RETENTION_TOP_DIRS = new Set(["tasks", "handoffs", "sessions", ".recovery.lock"]);
+
 const samePath = (a: string, b: string) => {
   const left = path.resolve(a), right = path.resolve(b);
   return windows ? left.toLowerCase() === right.toLowerCase() : left === right;
@@ -61,49 +63,26 @@ function directory(dir: string, before?: BigIntStats) {
   return st;
 }
 
-function checkpointLockHeld(run: string): boolean {
-  const file = path.join(run, ".recovery.lock");
+// Never recursively delete a history tree. Only rotate flat, compacted runs;
+// nested files have no independently verifiable ownership manifest.
+function compactTree(run: string, spend: () => boolean): boolean {
+  const stream = opendirSync(run, {bufferSize:1});
   try {
-    const st = lstatSync(file, { throwIfNoEntry: false });
-    if (!st) return false;
-    if (st.isDirectory()) return isPortableLockHeld(file, 120_000);
-    if (process.platform !== "linux") return false;
-    const fd = openSync(file, constants.O_RDONLY);
-    try {
-      const probe = spawnSync("flock", ["-n", "-E", "75", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
-      return probe.status === 75;
-    } finally { closeSync(fd); }
-  } catch { return true; }
-}
-
-function safeRunTree(run: string): { files: string[]; dirs: string[] } | undefined {
-  const files: string[] = [];
-  const dirs: string[] = [];
-  function walk(dir: string, depth: number): boolean {
-    if (depth > 32) return false;
-    let names: string[];
-    try { names = readdirSync(dir); } catch { return false; }
-    for (const name of names) {
-      const entry = path.join(dir, name);
-      let st;
-      try { st = lstatSync(entry); } catch { return false; }
-      if (st.isSymbolicLink() || !owned(stat(entry))) return false;
-      if (st.isDirectory()) {
-        if (dir === run && !RETENTION_TOP_DIRS.has(name)) return false;
-        dirs.push(entry);
-        if (!walk(entry, depth + 1)) return false;
-      } else if (st.isFile()) {
-        if (dir === run && !RETENTION_TOP_FILES.has(name)) return false;
-        files.push(entry);
-      } else return false;
+    for (;;) {
+      if (!spend()) return false;
+      const item = stream.readSync();
+      if (!item) return true;
+      if (!RETENTION_TOP_FILES.has(item.name)) return false;
+      const file = path.join(run,item.name);
+      if (item.name === ".recovery.lock" && process.platform !== "linux") {
+        directory(file);
+        continue;
+      }
+      if (!regular(stat(file))) return false;
     }
-    return true;
-  }
-  if (!walk(run, 0)) return undefined;
-  return { files, dirs };
+  } finally { stream.closeSync(); }
 }
 
-/** Portable lock directory protects the full inspect/delete critical section. */
 export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactCleanupResult {
   const result: ArtifactCleanupResult = { inspected: 0, removed: [], skipped: [], errors: [], cancelled: false, removedRuns: [] };
   const configuredRoot = path.resolve(options.root);
@@ -131,6 +110,7 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
   // Bound non-candidates too, including unrelated root entries and invalid runs.
   let remaining = Math.min(max * 32, MAX_ARTIFACTS_CLEANUP_BATCH * 32);
   let refreshAt = 100;
+  let bytes = 64n * 1024n * 1024n;
   let lockHandle: ReturnType<typeof tryAcquirePortableLockSync> | undefined;
   const completedRuns: Array<{ run: string; completedAt: number }> = [];
   function scan(dir: string, visit: (name: string) => void) {
@@ -152,6 +132,8 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
 
   function read(file: string, before = stat(file)) {
     requireSafe(regular(before) && before.size <= 32n * 1024n * 1024n, file, "unsafe or oversized artifact");
+    requireSafe(before.size <= bytes, file, "cleanup byte budget exhausted");
+    bytes -= before.size;
     const fd = openSync(file, constants.O_RDONLY | noFollow);
     try {
       requireSafe(unchanged(before, fstatSync(fd, {bigint:true})), file, "artifact changed before read");
@@ -168,9 +150,10 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
       requireSafe(!before || unchanged(before, st), file, "checkpoint changed");
       const value = JSON.parse(read(file, st).toString());
       const id = path.basename(run);
-      const state = id.startsWith("goal-") ? validateGoalState(value) : validateTeamState(value);
+      const mode = typeof value.goal === "string" ? "goal" as const : "team" as const;
+      const state = mode === "goal" ? validateGoalState(value) : validateTeamState(value);
       requireSafe(state.runId === id && samePath(canonicalPath(state.runDir), run), file, "checkpoint ownership mismatch");
-      if (state.status === "complete" && state.phase === "complete" && !value.paused) return {st, state};
+      if (state.status === "complete" && state.phase === "complete" && !value.paused) return {st, state, mode};
     } catch (e) { error(file, e); }
   }
 
@@ -182,18 +165,19 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
     const base = directory(root);
     lockHandle = tryAcquirePortableLockSync(lock, { staleMs: 120_000, heartbeatMs: 5_000 });
     if (!lockHandle) { result.locked = true; result.skipped.push(lock); return result; }
-    const verifyLock = () => { directory(root, base); };
+    const verifyLock = () => { lockHandle!.assertOwned(); directory(root, base); };
     verifyLock();
     scan(root, id => {
-      if (!/^(goal|team)-[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(id)) return;
+      if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(id)) return;
       const run = path.join(root, id);
       if (options.excludeRunDir && samePath(run, canonicalPath(options.excludeRunDir))) return;
       const runStat = directory(run);
+      if (!lstatSync(path.join(run,"state.json"), {throwIfNoEntry:false})) return;
       const proof = completed(run);
       if (!proof || cancelled()) return;
       const completedAt = Date.parse(String(proof.state.updatedAt ?? "")) || Number(proof.st.mtimeMs);
       completedRuns.push({ run, completedAt });
-      const mode = id.startsWith("goal-") ? "goal" : "team";
+      const mode = proof.mode;
       const tasks = path.join(run, "tasks");
       function inspect(parent: string, name: string, parents: [string, BigIntStats][]) {
         const file = path.join(parent, name);
@@ -254,33 +238,31 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
       for (let index = 0; index < completedRuns.length && removed < max && !cancelled(); index++) {
         const { run, completedAt } = completedRuns[index];
         if (options.excludeRunDir && samePath(run, canonicalPath(options.excludeRunDir))) continue;
-        const overCount = index >= maxRuns;
-        const overAge = maxAge > 0 && now - completedAt > maxAge;
-        if (!overCount && !overAge) continue;
-        if (checkpointLockHeld(run)) { result.skipped.push(run); continue; }
-        const proof = completed(run);
-        if (!proof || cancelled()) { result.skipped.push(run); continue; }
-        const tree = safeRunTree(run);
-        if (!tree) { result.skipped.push(run); continue; }
+        // A partial scan cannot establish global recency. Count is a floor.
+        if (index < maxRuns || (maxAge && now - completedAt <= maxAge)) continue;
+        if (!remaining || !bytes || result.inspected >= max) break;
+        let release: ReturnType<typeof lockCheckpoint> | undefined;
+        let relocated: string | undefined;
         try {
+          const identity = directory(run);
+          release = lockCheckpoint(run);
+          const proof = completed(run);
+          if (!proof || proof.state.tasks.some(t => t.status !== "completed" || t.published === false) ||
+              !compactTree(run, () => !cancelled() && remaining > 0 && !!remaining--)) {
+            result.skipped.push(run); continue;
+          }
           verifyLock();
-          if (!completed(run, proof.st)) throw new Error("run state changed before retention");
-          for (const file of tree.files) {
-            if (cancelled()) break;
-            const st = lstatSync(file);
-            requireSafe(st.isFile() && !st.isSymbolicLink() && owned(stat(file)), file, "unsafe retained artifact");
-            unlinkSync(file);
-          }
-          for (const dir of tree.dirs.reverse()) {
-            if (cancelled()) break;
-            const st = lstatSync(dir);
-            requireSafe(st.isDirectory() && !st.isSymbolicLink(), dir, "unsafe retained directory");
-            rmdirSync(dir);
-          }
-          rmdirSync(run);
+          directory(run, identity);
+          if (!completed(run, proof.st) || cancelled()) continue;
+          const dest = path.join(root, ".retained-" + randomUUID() + "-" + path.basename(run));
+          // On portable backends the checkpoint lease travels with the rename.
+          renameSync(run, dest);
+          relocated = path.join(dest, ".recovery.lock");
           result.removedRuns!.push(run);
+          (result.quarantined ??= []).push(dest);
           removed++;
         } catch (e) { error(run, e); }
+        finally { release?.(relocated); }
       }
     }
   } catch (e) { error(lock, e); }

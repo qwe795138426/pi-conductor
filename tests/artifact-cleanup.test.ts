@@ -127,17 +127,22 @@ test("retention removes only old completed runs and preserves user files and fai
   const recent = makeRun("goal-recent-1", "complete", "complete", "2026-01-01T00:00:00.000Z");
   const failed = makeRun("goal-failed-1", "failed", "failed", "2020-01-01T00:00:00.000Z");
   const protectedRun = makeRun("goal-protected-1", "complete", "complete", "2020-01-01T00:00:00.000Z");
+  const nested = makeRun("custom-id", "complete", "complete", "2020-01-01T00:00:00.000Z");
+  mkdirSync(path.join(nested,"tasks"));
+  writeFileSync(path.join(nested,"tasks","notes.txt"),"never delete");
   writeFileSync(path.join(protectedRun, "user-notes.txt"), "keep");
   const result = cleanupArtifacts({
     root, minAgeMs: 0, now: Date.parse("2026-02-01T00:00:00.000Z"),
     retention: { enabled: true, maxCompletedRuns: 1, maxAgeMs: 0 },
   });
+  assert.ok(existsSync(path.join(nested,"tasks","notes.txt")));
   assert.equal(existsSync(old), false);
   assert.equal(existsSync(recent), true);
   assert.equal(existsSync(failed), true);
   assert.equal(existsSync(protectedRun), true);
   assert.equal(readFileSync(path.join(protectedRun, "user-notes.txt"), "utf8"), "keep");
   assert.deepEqual(result.removedRuns, [old]);
+  assert.equal(readFileSync(path.join(result.quarantined![0], "report.md"), "utf8"), "report");
   const disabled = cleanupArtifacts({ root, minAgeMs: 0, retention: { enabled: false, maxCompletedRuns: 1, maxAgeMs: 0 } });
   assert.equal(existsSync(recent), true);
   assert.deepEqual(disabled.removedRuns, []);

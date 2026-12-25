@@ -69,7 +69,7 @@ export function beginIntermediates(dir: string) {
     close() { if (active.get(root) === files) active.delete(root); },
     compact() {
       if (!files.size || active.get(root) !== files) return;
-      const lock = tryAcquirePortableLockSync(cleanupLockPath(root), { staleMs: 120_000, heartbeatMs: 5_000 });
+      const lock = tryAcquirePortableLockSync(cleanupLockPath(path.dirname(root)), { staleMs: 120_000, heartbeatMs: 5_000 });
       if (!lock) return;
       try {
         let touched = 0;
@@ -105,6 +105,7 @@ export function beginIntermediates(dir: string) {
           if (++touched % 100 === 0) lock.refresh();
           if (eligible(file, record) === undefined) continue;
           if (!unchanged(saved, stat(archive))) return;
+          lock.assertOwned();
           unlinkSync(file);
           if (path.dirname(file) !== root) empty.add(path.dirname(file));
         } catch { /* Changed files stay in place. */ }

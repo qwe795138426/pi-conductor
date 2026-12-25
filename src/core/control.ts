@@ -363,6 +363,7 @@ async function listenTcpControl(target: ControlTarget, apply: (command: ControlC
     socket.once("close", () => { clearTimeout(timer); clients.delete(socket); });
     readFrame(socket, value => {
       try {
+        lock.assertOwned();
         lock.refresh();
         const { key, token: clientToken, command } = value as Record<string, unknown>;
         if (Object.keys(value as object).length !== 3 || key !== info.key || clientToken !== token ||
