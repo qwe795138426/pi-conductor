@@ -99,7 +99,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
         const wait=gate.until-this.now();
         if(wait>0) { await sleepWithAbort(Math.min(wait,60000),signal); continue; }
         const cap=gate.limit;
-        global=await this.resources.providerSlot(provider,cap,signal);
+        global=await this.resources.providerSlot(provider,cap,signal,this.config.maxConcurrentPerProvider ?? 3);
         try { signal?.throwIfAborted(); this.syncGate(provider,gate); }
         catch(error) { global(); throw error; }
         if(gate.limit>=cap && gate.until<=this.now()) break;

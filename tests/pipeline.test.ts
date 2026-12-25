@@ -63,6 +63,32 @@ test("repeated tool failures steer once, stop without replay, never report argum
   assert.doesNotMatch(JSON.stringify(events),/private-/);
 });
 
+for (const backend of ["auto","portable"] as const) test("shrink counts high-numbered streams across processes: "+backend,{timeout:12000},async t=>{
+  const temp=makeTempDir(); t.after(temp.cleanup);
+  const pool=new ResourceScheduler(temp.dir,{}, {backend});
+  const releases=[];
+  const probe=async(expected:string)=>{
+    const script=`
+      import {ResourceScheduler} from "${new URL("../src/resources.ts",import.meta.url).href}";
+      import {AdaptiveRateLimiter} from "${new URL("../src/rate-limit.ts",import.meta.url).href}";
+      const limiter=new AdaptiveRateLimiter({},()=>20000,new ResourceScheduler(process.argv[1],{},{backend:process.argv[2]}));
+      const signal=AbortSignal.timeout(250);
+      try { const leave=await limiter.enterProvider("p",signal); leave(); console.log("granted"); }
+      catch(e){if(!signal.aborted)throw e;console.log("waiting");}
+    `;
+    const result=await promisify(execFile)(process.execPath,["--input-type=module","-e",script,temp.dir,backend],{timeout:3500});
+    assert.equal(result.stdout.trim(),expected);
+  };
+  try {
+    const owner=new AdaptiveRateLimiter({},()=>1000,pool);
+    for(let i=0;i<3;i++) releases.push(await owner.enterProvider("p"));
+    owner.onConcurrencyLimit("p",1000);
+    releases[0]();await probe("waiting");
+    releases[1]();await probe("waiting");
+    releases[2]();await probe("granted");
+  } finally {for(const leave of releases)leave();}
+});
+
 const task=(id:string,...dependencies:string[])=>({id,dependencies,status:'pending',published:false});
 test('prioritize critical path without releasing dependents of unpublished results',()=>{
   const graph=[task('solo'),task('start'),task('mid','start'),task('end','mid')];

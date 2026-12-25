@@ -409,21 +409,49 @@ export class ResourceScheduler {
       return initial;
     } finally { lock?.release(); }
   }
-  async providerSlot(provider:string,limit:number,signal?:AbortSignal):Promise<Release> {
-    if(!this.dir) return ()=>{};
+  async providerSlot(provider:string,limit:number,signal?:AbortSignal,width=limit):Promise<Release> {
+    if (!this.dir) return ()=>{};
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(limit) || limit<1 || width<limit)
+      throw new Error("Invalid stream capacity");
     prepare(this.dir,undefined,this.portable);
-    if(this.portable) {
-      const handle=await portableLease(this.dir,"stream-"+key(provider),limit,signal);
-      let closed=false;
-      const release=()=>{ if(!closed) { closed=true; handle.release(); } };
-      if(signal?.aborted) { release(); signal.throwIfAborted(); }
-      return release;
+    const base=path.join(this.dir,"stream-"+key(provider));
+    // A smaller index range is not a smaller occupancy: old streams can live
+    // in any slot. Reserve width-limit+1 free slots atomically, keep one.
+    // There is no sleep for capacity inside the per-source admission mutex.
+    for (;;) {
+      signal?.throwIfAborted();
+      const guard=tryAcquirePortableLockSync(base+".admit");
+      if (guard) {
+        const free:Release[]=[];
+        try {
+          for (let i=0;i<width && free.length<=width-limit;i++) {
+            signal?.throwIfAborted();
+            const name=base+"-"+i;
+            if (this.portable) {
+              const handle=tryAcquirePortableLockSync(name+".lock");
+              if (handle) free.push(()=>handle.release());
+            } else {
+              const fd=openSlot(name);
+              let held=false;
+              try {
+                held=await lock(fd);
+                if (held) free.push(()=>closeSync(fd));
+              } finally { if (!held) closeSync(fd); }
+            }
+          }
+          signal?.throwIfAborted();
+          guard.assertOwned();
+          if (free.length>width-limit) {
+            const leave=free.shift()!;
+            let closed=false;
+            return ()=>{ if (!closed) { closed=true; leave(); } };
+          }
+        } finally {
+          try { for (const release of free) release(); } finally { guard.release(); }
+        }
+      }
+      await delay(35,undefined,{signal});
     }
-    const fd=await lease(this.dir,"stream-"+key(provider),limit,signal);
-    let closed=false;
-    const release=()=>{ if(!closed) { closed=true; closeSync(fd); } };
-    if(signal?.aborted) { release(); signal.throwIfAborted(); }
-    return release;
   }
   private loads():Map<string,number> {
     const counts=new Map<string,number>();
