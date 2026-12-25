@@ -1,3 +1,4 @@
+import { criticalOrder } from "./pipeline.ts";
 import type { ResourceScheduler } from "../resources.ts";
 import { roles, type Role } from "./roles.ts";
 
@@ -5,22 +6,29 @@ type Runner<Request, Result> = (request: Request) => Promise<Result>;
 
 // One binding per run. Acquire per attempt, never for approval, sleep or merge IO.
 export class RunExecution {
+  private readonly observe?: (id:string,event:string)=>void;
   private readonly runId: string;
   private readonly resources: Pick<ResourceScheduler,"run">;
 
-  constructor(runId: string, resources: Pick<ResourceScheduler,"run">) {
+  constructor(runId: string, resources: Pick<ResourceScheduler,"run">, observe?: (id:string,event:string)=>void) {
+    this.observe = observe;
     this.runId = runId;
     this.resources = resources;
   }
 
   bind<Request extends { signal?: AbortSignal }, Result>(role: Role, run: Runner<Request,Result>): Runner<Request,Result> {
     const {pool} = roles[role];
-    return request => this.resources.run(pool, this.runId, request.signal, async () => {
+    return request => {
+      const id=(request as {task?:{id?:string}}).task?.id ?? "@"+role;
+      this.observe?.(id,"queued");
+      return this.resources.run(pool, this.runId, request.signal, async () => {
+      this.observe?.(id,role);
       request.signal?.throwIfAborted();
       const result = await run(request);
       request.signal?.throwIfAborted();
       return result;
-    });
+    }).finally(()=>{ if (id.startsWith("@")) this.observe?.(id,"task_completed"); });
+    };
   }
 }
 
@@ -53,7 +61,7 @@ export function frontier<T extends Checkpoint>(tasks: readonly T[]) {
   const failed = new Set(tasks.filter(t => ["blocked", "failed", "escalated", "cancelled"].includes(t.status)).map(t => t.id));
   const pending = tasks.filter(t => t.status === "pending" || t.status === "rework");
   return {
-    ready: pending.filter(t => t.dependencies.every(id => available.has(id))),
+    ready: criticalOrder(pending, pending.filter(t => t.dependencies.every(id => available.has(id)))),
     blocked: failed.size ? descendants(pending, failed) : [],
   };
 }
@@ -67,11 +75,13 @@ export async function dispatch<T extends Node>(options: {
   ready: () => T[];
   execute: (task: T, reviewing: () => void) => Promise<void>;
   settle?: (task: T) => Promise<boolean>;
+  overlapPublication?: boolean;
 }): Promise<void> {
   const admitted = new Set<string>();
   const reviewing = new Set<string>();
   const active = new Map<string, Promise<{task:T; error?:unknown}>>();
   let wake: (() => void) | undefined;
+  let publication: Promise<{published:boolean;error?:unknown}> | undefined;
   try {
     while (await options.checkpoint()) {
       for (const task of options.ready()) {
@@ -83,7 +93,16 @@ export async function dispatch<T extends Node>(options: {
           wake?.();
         }).then(() => ({task}), error => ({task,error})));
       }
-      if (!active.size) break;
+      if (!active.size && !publication) break;
+      // Only one publisher mutates the checkout. At most one extra prepared
+      // result is in flight; independent work can start while publication waits.
+      if (publication) {
+        const done = await publication;
+        publication = undefined;
+        if ("error" in done) throw done.error;
+        if (!done.published) break;
+        continue;
+      }
       const shift = new Promise<undefined>(resolve => { wake = () => resolve(undefined); });
       const next = await Promise.race([...active.values(), shift]);
       wake = undefined;
@@ -91,10 +110,16 @@ export async function dispatch<T extends Node>(options: {
       active.delete(next.task.id);
       reviewing.delete(next.task.id);
       if ("error" in next) throw next.error;
-      if (options.settle && (!await options.checkpoint() || !await options.settle(next.task))) break;
+      if (options.settle) {
+        if (!await options.checkpoint()) break;
+        if (options.overlapPublication) {
+          publication=options.settle(next.task).then(published=>({published}),error=>({published:false,error}));
+        } else if (!await options.settle(next.task)) break;
+      }
     }
   } finally {
     await Promise.allSettled(active.values());
+    if (publication) await publication;
   }
 }
 

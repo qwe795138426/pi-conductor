@@ -718,6 +718,9 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
         if (!(error instanceof TeamTimeoutError || error instanceof TeamAbortedError)) throw error;
         review=failed(error.message);
       }
+      if (result.model && !isCancelled() && (review.decision==="pass" || review.decision==="reject")) {
+        options.onOutcome?.({modelRef:result.model,taskKind:taskCategory(task),reviewPass:review.decision==="pass",reviewFail:review.decision==="reject"});
+      }
       charge(review.turns);
       store.writeTaskArtifact(task.id,"review.json",review);
       if (review.decision !== "pass" || isCancelled() || taskState.turns > state.limits.maxTurnsPerTask) {
@@ -1143,6 +1146,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       try {
         await dispatch({
           limit: effectiveConcurrency,
+          overlapPublication: worktreesEnabled && effectiveConcurrency > 1,
           reviewers: worktreesEnabled || options.readOnly ? config.rateLimits.maxReviewers ?? 2 : 0,
           checkpoint: async () => {
             await waitForPause();

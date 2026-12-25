@@ -819,6 +819,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             content: [{ type: "text", text: lines.join("\n") }],
             details: {
               recentWork,
+              pipeline: active ? orchestrator.pipeline(active.runId) : [],
               activeRuns: orchestrator.listActiveRuns().map((run) => ({ runId: run.runId, mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() })),
               cwd, recentRuns: orchestrator.listRuns(8, {cwd}).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
               usage: orchestrator.getUsage().summary(),

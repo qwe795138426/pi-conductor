@@ -47,7 +47,22 @@ import { phaseFor } from "../core/roles.ts";
 import { listenControl, captureWorkspaceIdentity, matchesWorkspaceIdentity, type ControlCommand, type WorkspaceIdentity } from "../core/control.ts";
 import { RunExecution } from "../core/execution.ts";
 
+import { Supervisor } from "../core/pipeline.ts";
+
 export class Orchestrator {
+  private readonly supervisors = new Map<string,Supervisor>();
+
+  private execution(runId:string) {
+    return new RunExecution(runId,this.resources,(id,event)=>this.observe(runId,id,event));
+  }
+
+  private observe(runId:string,id:string,event:string) {
+    this.supervisors.get(runId)?.observe(id,event,this.now().getTime());
+  }
+
+  pipeline(runId:string) {
+    return this.supervisors.get(runId)?.snapshot(this.now().getTime()) ?? [];
+  }
   private config: ConductorConfig;
   cwd: string;
   readonly agentDir: string;
@@ -240,6 +255,7 @@ export class Orchestrator {
       throw new Error("Active run workspace identity changed or cannot be verified");
     }
     const entry: ActiveRunInfo = { ...info, ...(identity ? { cwd: identity.cwd } : {}), startedAt: info.startedAt ?? this.now().toISOString() };
+    this.supervisors.set(entry.runId,new Supervisor());
     this.activeRuns.set(entry.runId, entry);
     if (identity) this.runWorkspaceIdentities.set(entry.runId, identity);
     this.runActivity.set(entry.runId, { runId: entry.runId, startedAt: entry.startedAt, lastActivityAt: entry.startedAt });
@@ -256,6 +272,7 @@ export class Orchestrator {
   untrackRun(runId: string): void {
     const entry = this.activeRuns.get(runId);
     if (!entry) return;
+    this.supervisors.delete(runId);
     this.activeRuns.delete(runId);
     this.runWorkspaceIdentities.delete(runId);
     this.runActivity.delete(runId);
@@ -269,6 +286,7 @@ export class Orchestrator {
     if (!current) return;
     const at = event.at ?? this.now().toISOString();
     current.lastActivityAt = at;
+    if (event.taskId && event.kind !== "progress") this.observe(runId,event.taskId,event.kind ?? "activity");
     if (event.kind === "model_response") current.lastModelResponseAt = at;
     if (event.phase) current.phase = event.phase;
     if (event.taskId) current.taskId = event.taskId;
@@ -354,6 +372,7 @@ export class Orchestrator {
     });
     return (update: RunProgressUpdate) => {
       this.recordActivity(runId,{kind:"progress",phase:update.phase,taskId:update.taskId,message:update.message});
+      if (update.taskId) this.observe(runId,update.taskId, mode==="goal" && update.type==="task_review_passed" ? "goal_task_passed" : update.type);
       latest = update;
       publish(update);
     };
@@ -404,6 +423,7 @@ export class Orchestrator {
     this.runBuses.set(runId, bus);
     const disconnect = ["orchestrator", "user"].map(name => bus.subscribe(name, message => {
       if (message.to !== name || !progress) return false;
+      if (message.taskId && message.requiresReply) this.observe(runId,message.taskId,"help_requested");
       progress({ runId, mode, type: message.requiresReply ? "help_requested" : "agent_message",
         taskId: message.taskId, message: `[${message.priority}] ${message.from} (${message.id}) ${message.body}` });
       return true;
@@ -425,6 +445,7 @@ export class Orchestrator {
       throw new Error("Unknown or already answered request");
     }
     if (!bus.reply(parent.id, {from:"user", to:parent.from, body})) throw new Error("Reply unavailable");
+    if (parent.taskId) this.observe(runId,parent.taskId,"reply");
     return run;
   }
 
@@ -523,7 +544,7 @@ export class Orchestrator {
     if (runConfig.artifacts.cleanup?.enabled !== false) {
       await cleanupArtifacts({ root: path.resolve(cwd, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs, retention: runConfig.artifacts.retention });
     }
-    const execution = new RunExecution(runId,this.resources);
+    const execution = this.execution(runId);
     const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
@@ -722,7 +743,7 @@ export class Orchestrator {
     if (runConfig.artifacts.cleanup?.enabled !== false) {
       await cleanupArtifacts({ root: path.resolve(repoRoot, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs, retention: runConfig.artifacts.retention });
     }
-    const execution = new RunExecution(runId,this.resources);
+    const execution = this.execution(runId);
     const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);
     const runners = createSessionTeamRunners(session);
     const worker = options.worker ?? runners.worker;
@@ -926,7 +947,8 @@ export class Orchestrator {
       `roles: ${Object.keys(this.config.roles).join(", ")}`,
       `gates: required=[${this.gates.requiredKindsList().join(", ") || "none"}] autoApprove=${this.config.orchestrator.gates.autoApprove}`,
       `active runs: ${active.length}`,
-      ...active.map((run) => `- ${run.runId} [${run.mode}] paused=${run.controller.isPaused()} cancelled=${run.controller.isCancelled()}`),
+      ...active.flatMap(run=>[`- ${run.runId} [${run.mode}] paused=${run.controller.isPaused()} cancelled=${run.controller.isCancelled()}`,
+        ...this.pipeline(run.runId).map(l=>`  ${l.id} ${l.stage} idle=${Math.floor(l.idleMs/1000)}s${l.stalled && !run.controller.isPaused() ? " stalled" : ""}`)]),
       `usage: turns=${usage.turns} requests=${usage.requests} tokens=${usage.totalTokens}`,
       `routing log: ${this.routingLogPath}`,
       ...formatRoutingEntries(decisions, options.routingLimit ?? 5).map((line) => `routing: ${line}`),

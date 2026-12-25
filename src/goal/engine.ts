@@ -83,6 +83,8 @@ class RunAbortedError extends Error {
   }
 }
 
+import { rejection } from "../core/pipeline.ts";
+
 interface EngineContext {
   options: GoalRunOptions;
   config: ConductorConfig;
@@ -331,6 +333,13 @@ async function handlePlanning(ctx: EngineContext, isReplan: boolean): Promise<vo
     .filter((task) => task.status === "blocked" || task.status === "failed")
     .map((task) => `${task.id} (${task.status}): ${task.error ?? task.blockedReason ?? "failed"}`);
   const replanFeedback = isReplan ? [...(ctx.state.goalReview?.remainingWork ?? []), ...failedTaskFeedback] : [];
+  if (scope === "targeted" && failedTaskFeedback.length) {
+    const stable = ctx.state.tasks.filter(t=>t.status==="completed" && t.published!==false);
+    const affected = ctx.state.tasks.filter(t=>t.status==="failed" || t.status==="blocked");
+    replanFeedback.unshift("Preserve published IDs as dependencies; do not redo them: "+stable.map(t=>t.id).join(", ")+
+      ". Replace only affected tasks and their dependency edges: "+affected.map(t=>t.id).join(", ")+
+      ". For repeated rejection change approach; do not retry an identical plan.");
+  }
   if (isReplan && ctx.state.goalReview?.needsVerification) {
     replanFeedback.unshift("Evidence gap only. Plan a NEW task ID for a verification worker to collect the missing Git/test evidence on the integrated checkout. No source changes, no commit or publishing. Respect the original scope and restrictions. Use only authorized checks; no readOnly:true for checks requiring bash. Do not replay completed work.");
   }
@@ -868,6 +877,14 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   });
   persist(ctx);
 
+  const trace = rejection(task.rejectionTrace, task.lastWorkerSummary ?? "", review.requiredChanges);
+  task.rejectionTrace = {key:trace.key,count:trace.count};
+  if (trace.stalled) {
+    transition(ctx,{type:"task_blocked",taskId,reason:"Repeated identical worker and reviewer results; targeted replan required"});
+    recordEvent(ctx,{type:"task_blocked",taskId,message:"No progress in three independent reviews"});
+    persist(ctx);
+    return;
+  }
   if (task.reworkCount <= ctx.state.limits.maxReworks) {
     if (ctx.config.routing.escalateOnReviewReject) applyEscalation(ctx, taskId, "reviewer rejection");
     transition(ctx, { type: "escalate_task", taskId });

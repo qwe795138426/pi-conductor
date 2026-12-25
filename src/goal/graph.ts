@@ -278,7 +278,9 @@ export function mergeReplannedTasks(
     if (prior && prior.status === "completed") {
       result.push(prior);
     } else {
-      result.push(createTaskState(task, config));
+      const replacement = createTaskState(task, config);
+      if (prior?.rejectionTrace) replacement.rejectionTrace = prior.rejectionTrace;
+      result.push(replacement);
     }
     seen.add(task.id);
   }

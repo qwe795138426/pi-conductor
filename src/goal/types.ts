@@ -103,6 +103,7 @@ export interface GoalTaskState extends GoalTask {
   turns: number;
   reviewerFeedback: string[];
   lastWorkerSummary?: string;
+  rejectionTrace?: {key:string;count:number};
   checkReceipts?: CheckReceipt[];
   lastWorkerStatus?: string;
   lastReview?: ReviewResult;
