@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
 import {
   constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync,
-  renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+  renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -78,10 +78,21 @@ export function readPortableOwner(dir: string): PortableOwner | undefined {
   }
 }
 
+function retire(dir:string):void {
+  const moved = dir+".stale."+randomUUID();
+  renameSync(dir,moved);
+  // Never recursively remove unknown entries in a shared temporary directory.
+  try {
+    const owner=readPortableOwner(moved);
+    if(owner && !isProcessAlive(owner.pid)) unlinkSync(ownerFile(moved));
+    rmdirSync(moved);
+  } catch { /* leave unknown files quarantined */ }
+}
+
 function staleReason(dir: string, now: number, staleMs: number): boolean {
   let st;
   try { st = lstatSync(dir); } catch { return true; }
-  if (!st.isDirectory()) return false;
+  if (!st.isDirectory() || (process.getuid && st.uid!==process.getuid())) return false;
   const owner = readPortableOwner(dir);
   // A suspended process is not a dead process. Fail closed on an unreadable
   // owner; only an empty, abandoned initialization directory can expire.
@@ -205,14 +216,13 @@ export function tryAcquirePortableLockSync(
         // Re-check under the takeover guard. A holder may have released and
         // another process may already have published a fresh lock.
         if (!staleReason(dir, Date.now(), staleMs)) return undefined;
-        const moved = `${dir}.stale.${randomUUID()}`;
         try {
-          renameSync(dir, moved);
+          retire(dir);
         } catch (renameError) {
           if ((renameError as NodeJS.ErrnoException).code === "ENOENT") continue;
           throw renameError;
         }
-        try { rmSync(moved, { recursive: true, force: true }); } catch { /* best effort */ }
+
       } finally {
         try { rmdirSync(guard); } catch { /* best effort */ }
       }
@@ -269,11 +279,12 @@ export function cleanupLockPath(root: string): string {
 /** Remove an old lock directory only when it is clearly stale. */
 export function removeStalePortableLock(dir: string, staleMs = DEFAULT_STALE_MS): boolean {
   try {
-    if (!staleReason(dir, Date.now(), staleMs)) return false;
-    const moved = `${dir}.stale.${randomUUID()}`;
-    renameSync(dir, moved);
-    rmSync(moved, { recursive: true, force: true });
-    return true;
+    if (!staleReason(dir, Date.now(), staleMs) || !takeoverGuard(dir,Date.now())) return false;
+    try {
+      if (!staleReason(dir,Date.now(),staleMs)) return false;
+      retire(dir);
+      return true;
+    } finally { rmdirSync(dir+".takeover"); }
   } catch {
     return false;
   }

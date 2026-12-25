@@ -156,21 +156,11 @@ function portableQueueTicket(dir:string, next:bigint, hash:string) {
   const owner={pid:process.pid,token,heartbeatAt:Date.now()};
   const fd=openSync(file,constants.O_CREAT|constants.O_EXCL|constants.O_RDWR,0o600);
   try { writeSync(fd,JSON.stringify(owner)); } finally { closeSync(fd); }
-  const timer=setInterval(()=>{
-    try {
-      const st=lstatSync(file,{throwIfNoEntry:false});
-      if(!st?.isFile()) return;
-      const value=JSON.parse(readFileSync(file,"utf8"));
-      if(value.token!==token) return;
-      value.heartbeatAt=Date.now();
-      writeFileSync(file,JSON.stringify(value),{mode:0o600});
-    } catch { /* Removed or replaced ticket is no longer ours. */ }
-  },5000);
-  timer.unref?.();
-  return {file,token,stop(){clearInterval(timer);}};
+  // Immutable tickets: waiting on another run or a suspended process isn't death.
+  return {file,token};
 }
 
-function ticketStale(file:string, staleMs=60_000):boolean {
+function ticketStale(file:string):boolean {
   try {
     const st=lstatSync(file); if(!st.isFile()) return true;
     const owner=JSON.parse(readFileSync(file,"utf8")) as {pid?:number;heartbeatAt?:number};
@@ -178,8 +168,7 @@ function ticketStale(file:string, staleMs=60_000):boolean {
     if(owner.pid!==process.pid) {
       try { process.kill(owner.pid,0); } catch(e) { if((e as NodeJS.ErrnoException).code==="ESRCH") return true; }
     }
-    const hb=typeof owner.heartbeatAt==="number"?owner.heartbeatAt:st.mtimeMs;
-    return Date.now()-hb>staleMs;
+    return false;
   } catch { return true; }
 }
 
@@ -199,9 +188,9 @@ async function portableWaitForHead(dir:string,file:string,signal?:AbortSignal) {
     signal?.throwIfAborted();
     const st=lstatSync(file,{throwIfNoEntry:false});
     if(!st) return;
-    if(ticketStale(file,60_000)) {
+    if(ticketStale(file)) {
       await portableCoordinate(dir,signal,async()=>{
-        if(ticketStale(file,60_000)) remove(file);
+        if(ticketStale(file)) remove(file);
       });
       return;
     }
@@ -315,7 +304,7 @@ export class ResourceScheduler {
       await portableCoordinate(dir,signal,async()=>{
         const {head:nowHead,next,turns,backlog}=queueState(dir);
         if(!ticket || nowHead!==ticket.file) throw new Error("Scheduler ticket lost its turn");
-        ticket.stop();
+        slot.assertOwned();
         const old=turns.get(hash);
         if(old!==undefined) remove(path.join(dir,`${old}.${hash}.turn`));
         if(backlog.has(hash)) renameSync(ticket.file,path.join(dir,`${next}.${hash}.turn`));
@@ -323,8 +312,7 @@ export class ResourceScheduler {
         ticket=undefined;
       });
     } finally {
-      try { if(ticket) { ticket.stop(); remove(ticket.file); } }
-      finally { /* slot is released by run() */ }
+      if(ticket) remove(ticket.file);
     }
   }
   private async fairLease(job:Assignment,role:Pool,run:string,signal?:AbortSignal) {

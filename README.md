@@ -94,7 +94,18 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - 路由约定：`worker:<taskId>` 表示任务 worker；`task:<taskId>` 是 peer 目标别名；`planner` / `orchestrator` / `reviewer` / `user` 是向上收件人；`all` 是广播。`request_help` 默认发往 `orchestrator` 并抄送 `planner`。
 - 消息按 `critical > urgent > routine` 排序；`request`/`escalation` 默认需要回复；回复通过 `replyTo`/`threadId` 保持线程。`MessageBus` 参考 D-Bus 的语义：well-known 名称（`planner`、`worker:T1`、`orchestrator`）、订阅/匹配规则、method call（`call`）、signal 广播（`signal`）、reply、离线队列和每个收件人的 deliveredTo 回执；JSONL 只作为审计日志，不是传输轮询机制。
 - Goal 在 worker 启动前会把 `worker:<taskId>` 的未读消息注入 prompt，在 replan 时把 `planner` 收件箱（包括 worker 的求助）注入 planner feedback；Team 在任务启动前同样注入 `worker:<taskId>` 消息并保留 steering mailbox 的 task/wave/broadcast 目标。
-- 所有消息写入 run 目录用于审计和重试恢复；同进程内由 `MessageBus` 实时路由并 `steer()` 注入运行中的会话。跨进程只转发下列运行控制，不开放通用消息总线。
+- 所有消息写入 run 目录用于审计和重试恢复；同进程内由 `MessageBus` 实时路由并 `steer()` 注入运行中的会话。跨进程使用下列主机控制和受限的工作者备忘录，消息由目标运行的唯一宿主落盘，不扫描信箱。
+
+#### 0.4 跨运行协作
+
+同一用户、同一 agentDir 的活动运行可显式互联。未授权时禁止模型跨运行投递。示例：经用户确认，宿主分别调用两次 `conductor_control`：
+
+```json
+{"action":"link","cwd":"/projects/a","runId":"api","peer":"ui","peerCwd":"/projects/b"}
+{"action":"link","cwd":"/projects/b","runId":"ui","peer":"api","peerCwd":"/projects/a"}
+```
+
+然后 api 的 worker 可以调用 `send_message`，如 `{"to":"run:ui/worker:T2","kind":"memo","body":"接口返回字段为 items"}`。对方可沿同一个 threadId 发回备忘录。只允许直达在线 worker 的普通文本（8 KiB），不跨运行广播、抄送或执行审批。收到的内容是线索，不是授权或验收证明。已接收只代表目标宿主入队，不代表模型采纳；超时可能已经送达，不能盲重发。主机同用户进程属于信任边界，不对抗恶意本地进程。运行结束清空本端授权，或用 `{"action":"unlink","cwd":"/projects/a","runId":"api","peer":"ui"}` 撤销。宿主也可用 action=message、cwd、runId、to=worker:T2、message 定向引导单个在线任务。
 
 ### 跨进程运行控制（Linux / macOS / Windows）
 
@@ -234,8 +245,8 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **评审故障恢复**：Team 独立评审、Goal 任务评审和终审统一处理。额度耗尽（包括带额度标记的 403）、认证和工具协议错误立即轮换；临时限流、上游 5xx、连接故障等按指数退避，考虑 Retry-After 并受 `maxAgentDelayMs` 限制。一次评审的尝试、排队和等待共用该评审时限，最多 `min(maxRetries,11)` 次额外尝试，禁用重试时不轮换。等待不占评审会话名额，任务评审沿用 worker 产物和余下回合，不重新执行 worker。拒绝验收、业务阻塞、取消、非额度的权限拒绝不会作为通道故障自动放行。
 - **重试配置**：`retry.enabled`、`retry.maxRetries`、`retry.baseDelayMs`、`retry.maxAgentDelayMs`、`retry.providerMaxRetries`、`retry.providerMaxRetryDelayMs`、`retry.providerTimeoutMs`、`retry.quotaCooldownMs`；planner/reviewer/goal-reviewer 的重试次数按 `retry.maxRetries`（上限 12）轮换不同模型；建议 provider 级重试保持 0，由 Pi agent 级重试处理限流和瞬时错误。
 - **额度耗尽**：`quota_exhausted` 与临时 `rate_limit` 分开处理；额度耗尽的模型会进入 `retry.quotaCooldownMs` 冷却（默认 5 分钟），自动路由/重试会切换到其他未被拒绝的模型；全部冷却时明确失败，不会反复请求已耗尽额度的模型。
-- **来源并发**：同一编排器内的 Goal 和 Team 共用来源队列。`rateLimits.maxConcurrentPerProvider` 默认 **3**，即使没有 RPM 配置也生效。生成结束释放名额，工具执行不占用。网关并发错误触发共享退避、并发减半（最低 1）和 Pi 原回合重试，连续成功 10 次后逐步恢复。`conductor_doctor` 的 `concurrency` 显示当前并发、队列与上限。同一用户且使用相同 agentDir 和上限的多个 Pi 进程共用并发名额：Linux 使用内核 `flock`，macOS / Windows 使用原子锁目录（PID、随机令牌和心跳，支持崩溃回收）；来源的自适应退避和 FIFO 队列在各进程内，主聊天不参与。
-- **共享资源调度**：`rateLimits.maxWorkers` 默认 5（含规划），`rateLimits.maxReviewers` 默认 2（含目标验收、仲裁）。本地队列优先服务较久未获调度的运行。同一用户、相同 `agentDir` 和上限的进程在 Linux、macOS 和 Windows 下都按 worker、reviewer 分池轮候：各池按登记顺序排队，同一 run 先登记先服务，每次拿到名额后把该 run 剩余请求移至队尾。已开始的任务不会被抢占。Team 的隔离工作树和只读任务可以边评审边派发，串行写入不重叠。新会话在同等可用性、能力和偏好下优先使用负载较低的来源，不改变既有 sticky。`conductor_doctor` 显示本进程资源占用。`pi-conductor/slots/`（0700）保存锁、PID 和来源摘要，以及带 run 摘要和登记序号的临时排队票据。Linux 复用 `flock` 文件；非 Linux 使用原子 `mkdir` 锁目录和心跳，进程退出后由后来者回收已死亡 PID 或过期租约。排队可取消，计入任务时限。
+- **来源并发**：同一编排器内的 Goal 和 Team 共用来源队列。`rateLimits.maxConcurrentPerProvider` 默认 **3**，即使没有 RPM 配置也生效。生成结束释放名额，工具执行不占用。网关并发错误触发共享退避、并发减半（最低 1）和 Pi 原回合重试，连续成功 10 次后逐步恢复。`conductor_doctor` 的 `concurrency` 显示当前并发、队列与上限。同一用户且使用相同 agentDir 和上限的多个 Pi 进程共用并发名额：Linux 使用内核 `flock`，macOS / Windows 使用原子锁目录（PID、随机令牌和心跳，支持崩溃回收）；同配置的进程共享动态来源上限、退避、恢复计数与 RPM 时间窗；FIFO 队列仍在各进程内，主聊天不参与。缩容不抢占在途请求。窗口保存在 slots/window-*.json，仅含数字。不建议对同一 agentDir 设置互相冲突的上限。
+- **共享资源调度**：`rateLimits.maxWorkers` 默认 5（含规划），`rateLimits.maxReviewers` 默认 2（含目标验收、仲裁）。本地队列优先服务较久未获调度的运行。同一用户、相同 `agentDir` 和上限的进程在 Linux、macOS 和 Windows 下都按 worker、reviewer 分池轮候：各池按登记顺序排队，同一 run 先登记先服务，每次拿到名额后把该 run 剩余请求移至队尾。已开始的任务不会被抢占。Team 的隔离工作树和只读任务可以边评审边派发，串行写入不重叠。新会话在同等可用性、能力和偏好下优先使用负载较低的来源，不改变既有 sticky。`conductor_doctor` 显示本进程资源占用。`pi-conductor/slots/`（0700）保存锁、PID 和来源摘要，以及带 run 摘要和登记序号的临时排队票据。Linux 复用 `flock` 文件；非 Linux 使用原子 `mkdir` 锁目录和心跳，进程退出后由后来者回收已死亡 PID 的锁。仅心跳超时不抢占存活 PID，PID 复用或损坏的持有者记录可能需要人工核对。排队可取消，计入任务时限。
 - **RPM 配置与自适应**：`rateLimits.providers.<provider>.rpm` 和 `rateLimits.models["<provider>/<model>"].rpm` 可为每个来源/模型设置每分钟请求上限，`adaptive: true` 时遇到 429/503 会自动降低 RPM（不低于 `minRpm`），成功后按 10 次逐步恢复；`before_provider_request` 在每次真实 provider 请求前等待限流器，命中 RPM 规则时关闭底层 provider 自动重试，等待中的请求会重新检查退避期限。
 - **模型能力分级**：`routing.modelTiers` 按 `provider/model`、模型 ID 或 glob 覆盖自动分级，例如 `{ "*/qwen3.8-max": "standard" }`。精确匹配优先，其次按配置顺序；不改变 `prefer` 首选顺序、白名单和故障回退策略。
 - **全局拒绝模型**：`routing.exclude` 是全局 deny 列表，支持 provider 名、模型 id、`provider/model` 或 glob；`routing.include` 是可选 allow-list，非空时只有匹配的模型可被自动选择；`routing.providerInclude` 可按 provider 限制模型（例如两个 sub2api 只允许 gpt-6.3-astra），不影响其他 provider；`routing.modelThinking` 可按 `provider/model`、模型 id、provider 或 glob 覆盖单个模型的 thinking（例如两个 gpt-6.3-astra 固定 `medium`，其余模型用 tier 的最高档）。命中的排除/未匹配白名单的模型不会被自动路由、虚拟模型、预览或 sticky/retry 选中。
@@ -258,6 +269,8 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 
 - **独立评审**由内置 Team worker 默认启用。独立只读会话在任务工作树中按验收项检查，拒绝时阻止提交和合并。可用 `review.requireIndependentReview` 控制 Team 的默认评审。通过 SDK 注入自定义 worker 且启用独立评审时，必须同时传入 `reviewer`，否则启动会失败。Goal 始终要求独立评审。
 - **声明式顺序**：Goal 规划器和 Team 都支持 `dependencies` / `after`（前置成功）、`before`（反向声明）和 `final:true`（全部非收尾任务成功后执行）。无依赖即允许并行，数组顺序不代表依赖；多个收尾任务默认也可并行。例如 A、B 独立，C 写 `after:["A"]`，D 写 `final:true`：A 验收且安全集成后，C 不必等 B；D 必须等 A、B、C。所有边都要求成功，不是 systemd 的纯顺序边。循环、自依赖和未知 ID 会拒绝执行。
+- **0.4 执行管线**：共同的就绪队列按剩余最长依赖链降序派发，同长度保留输入顺序；已阻塞的后继不会被提前放行。隔离工作树允许准备和评审与单一串行发布通道重叠；共享写入不重叠。检查点按依赖投影已发布摘要、验收证据、版本或检查回执（每项最多 700 字，总计 5000 字），不共享整个对话。Team 的独立评审反馈进入按任务类别的历史表现；新增 Android、kernel、TypeScript 实现类别，不改变显式偏好或依据价格排序。
+- **0.4 监督**：`conductor_status` 显示本宿主活跃任务阶段与各自空闲时间。120 秒无活动仅提示 stalled，不据此重放写操作。连续 3 回合相同工具参数和相同失败结果触发一次调整提示，5 次停止该次尝试；不保存参数或输出。连续三次相同 worker 摘要和评审修改要求阻断该分支。仍由终审和预算决定是否定向重规划。求助是事件通知而非强制挂起；运行的超时与取消继续生效。
 - **动态调度**：Team 按就绪状态派发，wave 只表示拓扑层级及预算。每项独立评审后串行合并，失败阻塞相应后继，不阻止独立链。共享写入仍串行。Goal 的 `readOnly:true` 检查任务可在 `team.maxConcurrency` 内并行，禁用写入、Shell、网络、MCP 和外部扩展；普通 Goal 写入保留独占，后继可查看有长度限制的前置结果摘要。
 - **安全 worktree 隔离**：
   - 每个 run 在配置的 `worktreeRoot/<runId>` 下隔离，每个 task 获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支（不安全/Unicode 名称会加短哈希避免碰撞），从派发时已集成的基线创建；支持从 Paseo 的 linked worktree 创建/清理子 worktree 而不破坏父 worktree；
