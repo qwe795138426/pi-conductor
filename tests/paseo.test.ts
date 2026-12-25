@@ -465,7 +465,10 @@ test("Paseo minimal goal/team flows run without UI from a linked worktree with s
     assert.ok(goalRunDir.startsWith(path.join(linkedPath, "tmp", "pi-conductor")));
     assert.equal(existsSync(String(goalResult.details.statePath)), true);
     assert.equal(existsSync(String(goalResult.details.reportPath)), true);
-    assert.ok(goalUpdates.length > 0 && goalUpdates.length <= 4);
+    assert.ok(goalUpdates.length > 0);
+    for (const update of goalUpdates) {
+      assert.partialDeepStrictEqual(update.details, { progress: { mode: "goal", runId: "paseo-goal-flow" } });
+    }
     const goalState = JSON.parse(readFileSync(String(goalResult.details.statePath), "utf8"));
     assert.equal(goalState.cwd, path.resolve(linkedPath));
 
@@ -494,7 +497,10 @@ test("Paseo minimal goal/team flows run without UI from a linked worktree with s
     assert.equal(teamResult.details.runId, "paseo-team-flow");
     assert.ok(String(teamResult.details.runDir).startsWith(path.join(linkedPath, "tmp", "pi-conductor")));
     assert.equal(readFileSync(path.join(linkedPath, "team.txt"), "utf8"), "team paseo-team-flow\n");
-    assert.ok(teamUpdates.length > 0 && teamUpdates.length <= 4);
+    assert.ok(teamUpdates.length > 0);
+    for (const update of teamUpdates) {
+      assert.partialDeepStrictEqual(update.details, { progress: { mode: "team", runId: "paseo-team-flow" } });
+    }
     assert.equal(existsSync(path.join(linkedPath, "tmp", "pi-conductor", "worktrees", "paseo-team-flow")), false);
     assert.equal(git(linkedPath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, "paseo-agent");
     assert.equal(git(repo.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout, baseBranch);

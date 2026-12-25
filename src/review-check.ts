@@ -84,8 +84,10 @@ export async function runReviewCheck(cwd:string, check:Check, signal?:AbortSigna
   if (["/","/home","/tmp","/proc","/sys","/dev","/run",process.env.HOME].includes(root)) throw new Error("Select a project checkout, not a system or home directory");
   const {git,argv}=command(check);
   const dir=check.directory ? relative(check.directory) : ".";
+  // Some merged-/usr systems keep the ELF interpreter in /usr/lib64.
+  const lib64Target = existsSync("/lib64") && realpathSync("/lib64") === "/usr/lib64" ? "usr/lib64" : "usr/lib";
   const args=["--unshare-all","--unshare-user","--disable-userns","--new-session","--die-with-parent","--clearenv",
-    "--ro-bind","/usr","/usr", "--symlink","usr/bin","/bin", "--symlink","usr/lib","/lib", "--symlink","usr/lib","/lib64",
+    "--ro-bind","/usr","/usr", "--symlink","usr/bin","/bin", "--symlink","usr/lib","/lib", "--symlink",lib64Target,"/lib64",
     "--proc","/proc","--dev","/dev","--tmpfs","/tmp","--ro-bind",root,"/work",
     "--setenv","HOME","/tmp","--setenv","PATH","/usr/bin:/bin","--setenv","CI","true","--setenv","LANG","C.UTF-8",
     "--setenv","npm_config_offline","true","--setenv","npm_config_update_notifier","false","--setenv","GIT_OPTIONAL_LOCKS","0",
