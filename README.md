@@ -105,7 +105,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 {"action":"link","cwd":"/projects/b","runId":"ui","peer":"api","peerCwd":"/projects/a"}
 ```
 
-然后 api 的 worker 可以调用 `send_message`，如 `{"to":"run:ui/worker:T2","kind":"memo","body":"接口返回字段为 items"}`。对方可沿同一个 threadId 发回备忘录。只允许直达在线 worker 的普通文本（8 KiB），不跨运行广播、抄送或执行审批。收到的内容是线索，不是授权或验收证明。已接收只代表目标宿主入队，不代表模型采纳；超时可能已经送达，不能盲重发。主机同用户进程属于信任边界，不对抗恶意本地进程。运行结束清空本端授权，或用 `{"action":"unlink","cwd":"/projects/a","runId":"api","peer":"ui"}` 撤销。宿主也可用 action=message、cwd、runId、to=worker:T2、message 定向引导单个在线任务。
+然后 api 的 worker 可以调用 `send_message`，如 `{"to":"run:ui/worker:T2","kind":"memo","body":"接口返回字段为 items"}`。对方可沿同一个 threadId 发回备忘录。允许直达在线 worker 的 memo、request、response（8 KiB），不跨运行广播、抄送或执行审批。请求用 kind=request，回复用 kind=response、原 threadId 和原发件地址。仅匹配的双端、线程接收一次回复；超时（60 秒）转请本运行 orchestrator，不阻占执行名额，不自动启动额外模型。只在运行活跃期间计时，结束会取消定时器，重启不恢复计时。收到的内容是线索，不是授权或验收证明。已接收只代表目标宿主入队，不代表模型采纳；超时可能已经送达，不能盲重发。主机同用户进程属于信任边界，不对抗恶意本地进程。运行结束清空本端授权，或用 `{"action":"unlink","cwd":"/projects/a","runId":"api","peer":"ui"}` 撤销。宿主也可用 action=message、cwd、runId、to=worker:T2、message 定向引导单个在线任务。
 
 ### 跨进程运行控制（Linux / macOS / Windows）
 
@@ -269,8 +269,8 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 
 - **独立评审**由内置 Team worker 默认启用。独立只读会话在任务工作树中按验收项检查，拒绝时阻止提交和合并。可用 `review.requireIndependentReview` 控制 Team 的默认评审。通过 SDK 注入自定义 worker 且启用独立评审时，必须同时传入 `reviewer`，否则启动会失败。Goal 始终要求独立评审。
 - **声明式顺序**：Goal 规划器和 Team 都支持 `dependencies` / `after`（前置成功）、`before`（反向声明）和 `final:true`（全部非收尾任务成功后执行）。无依赖即允许并行，数组顺序不代表依赖；多个收尾任务默认也可并行。例如 A、B 独立，C 写 `after:["A"]`，D 写 `final:true`：A 验收且安全集成后，C 不必等 B；D 必须等 A、B、C。所有边都要求成功，不是 systemd 的纯顺序边。循环、自依赖和未知 ID 会拒绝执行。
-- **0.4 执行管线**：共同的就绪队列按剩余最长依赖链降序派发，同长度保留输入顺序；已阻塞的后继不会被提前放行。隔离工作树允许准备和评审与单一串行发布通道重叠；共享写入不重叠。检查点按依赖投影已发布摘要、验收证据、版本或检查回执（每项最多 700 字，总计 5000 字），不共享整个对话。Team 的独立评审反馈进入按任务类别的历史表现；新增 Android、kernel、TypeScript 实现类别，不改变显式偏好或依据价格排序。
-- **0.4 监督**：`conductor_status` 显示本宿主活跃任务阶段与各自空闲时间。120 秒无活动仅提示 stalled，不据此重放写操作。连续 3 回合相同工具参数和相同失败结果触发一次调整提示，5 次停止该次尝试；不保存参数或输出。连续三次相同 worker 摘要和评审修改要求阻断该分支。仍由终审和预算决定是否定向重规划。求助是事件通知而非强制挂起；运行的超时与取消继续生效。
+- **0.4 执行管线**：共同的就绪队列按剩余最长预计耗时降序派发，同权重保留输入顺序。开启 routing.recordDecisions 时，仅记录成功任务的分类耗时聚合（包括评审与发布，三条样本起生效；新类别默认 60 秒），不使用价格；已阻塞的后继不会被提前放行。隔离工作树使用有界执行、FIFO 评审交接和单写者发布队列，发布等待时独立分支可继续执行和评审，达到积压上限暂停派发；共享写入不重叠。检查点按依赖投影已发布摘要、验收证据、版本或检查回执（每项最多 700 字，总计 5000 字），不共享整个对话。Team 的独立评审反馈进入按任务类别的历史表现；新增 Android、kernel、TypeScript 实现类别，不改变显式偏好或依据价格排序。
+- **0.4 监督**：`conductor_status` 显示本宿主活跃任务阶段与各自空闲时间。120 秒无活动仅提示 stalled，不据此重放写操作。连续 3 回合相同工具参数和相同失败结果触发一次调整提示，5 次停止该次尝试；不保存参数或输出。连续三次相同 worker 摘要和评审修改要求阻断该分支。仍由终审和预算决定是否定向重规划。求助是事件通知而非强制挂起；阶段、模型活动与待答问题分别记录。按消息 ID 解除等待，终止事件清除对应任务。运行的超时与取消继续生效。`rateLimits.queueBudgetMs`（默认 30000，允许 0–300000）为每次 runner 外层时限额外补偿实际角色资源排队时间，不延长 Goal 总期限，也不补偿模型生成、审批、来源限流或退避时间。
 - **动态调度**：Team 按就绪状态派发，wave 只表示拓扑层级及预算。每项独立评审后串行合并，失败阻塞相应后继，不阻止独立链。共享写入仍串行。Goal 的 `readOnly:true` 检查任务可在 `team.maxConcurrency` 内并行，禁用写入、Shell、网络、MCP 和外部扩展；普通 Goal 写入保留独占，后继可查看有长度限制的前置结果摘要。
 - **安全 worktree 隔离**：
   - 每个 run 在配置的 `worktreeRoot/<runId>` 下隔离，每个 task 获得独立 git worktree 与 `conductor/<run>/w<wave>/<task>` 分支（不安全/Unicode 名称会加短哈希避免碰撞），从派发时已集成的基线创建；支持从 Paseo 的 linked worktree 创建/清理子 worktree 而不破坏父 worktree；
@@ -301,7 +301,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **观测命令**：`/conductor status|routing|runs|gates|capabilities` 以及 `conductor_status`/`conductor_runs`/`conductor_control` 工具。
 - **Run 发现**：扫描 artifact root（默认 `<cwd>/tmp/pi-conductor`）下的 `state.json` / `orchestrator.json`，列出 goal/team run 状态与产物位置。
 - **临时文件清理**：默认启用 `artifacts.cleanup`。每次新建 Goal/Team 时对 Conductor 自己的、超过 1 小时且属于已完成 run 的原子写临时文件做有界清理（每次最多 50 个，硬上限 500 个）；成功结束仍会立即归档并释放可证明未修改的中间散文件。失败、暂停、取消、未完成 run、用户文件、恢复证据和未合并成果保留。可用 `artifacts.cleanup.enabled: false` 关闭，或调整 `maxBatch`（1–500）/ `minAgeMs`；清理失败不会阻断任务，也不会递归扫描工作区其他临时文件。清理与归档共用跨平台根锁，扫描期间会刷新心跳；清理器会解析祖先符号链接但拒绝符号链接根目录。
-- **旧运行保留**：`artifacts.retention` 默认关闭。启用后至少保留最近 `maxCompletedRuns`（默认 100）次；更旧的还需超过 `maxAgeMs`（默认 30 天，0 表示仅按数量）。仅将无嵌套产物、无未知文件、可独占的已完成目录原子移到同根 `.retained-<UUID>-<runId>`，不递归删除，不自动释放历史占用。需要时停用相关运行并核对原路径空闲后手动改回原名。
+- **旧运行保留**：`artifacts.retention` 默认关闭。启用后至少保留最近 `maxCompletedRuns`（默认 100）次；更旧的还需超过 `maxAgeMs`（默认 30 天，0 表示仅按数量）。仅将无未知文件、可独占的已完成目录原子移到同根 `.retained-<UUID>-<runId>`，不递归删除，不自动释放历史占用。隔离目录不再参与历史查询。仅允许通过索引、文件内容与宿主元数据验证的 handoffs 子目录；其它嵌套目录保留。需要时停用相关运行并核对原路径空闲后手动改回原名。
 
 ## Worker 会话隔离与能力授权
 

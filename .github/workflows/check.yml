@@ -7,22 +7,49 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         node: [22, 24, 26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
       - run: npm install --ignore-scripts
       - run: npm run typecheck
-      - run: node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts
-      - if: runner.os != 'Linux'
-        run: node --test --test-timeout=30000 --test-name-pattern="portable" tests/control.test.ts tests/resources.test.ts
+      - if: runner.os == 'Windows'
+        run: |
+          node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-timeout=30000 --test-name-pattern="portable" tests/control.test.ts tests/resources.test.ts
       - if: runner.os == 'Linux'
         run: |
           git config --global user.name CI
           git config --global user.email ci@example.invalid
           npm test
+  macos:
+    # Acquire a single native runner for all three versions, without dropping coverage.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Check Node 22
+        run: &portable |
+          npm install --ignore-scripts
+          npm run typecheck
+          node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts
+          node --test --test-timeout=30000 --test-name-pattern="portable" tests/control.test.ts tests/resources.test.ts
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check Node 24
+        run: *portable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+      - name: Check Node 26
+        run: *portable
