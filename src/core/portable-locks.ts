@@ -36,6 +36,7 @@ export interface PortableLockHandle {
   readonly token: string;
   release(): void;
   update(data: Record<string, unknown>): void;
+  refresh(): void;
 }
 
 const DEFAULT_STALE_MS = 60_000;
@@ -148,6 +149,7 @@ function makeHandle(dir: string, owner: PortableOwner, heartbeatMs: number): Por
         writeOwner(dir, current);
       } catch { /* A replaced or removed lock is no longer ours. */ }
     },
+    refresh() { touch(); },
     release() {
       stop();
       try {

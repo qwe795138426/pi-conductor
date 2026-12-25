@@ -154,10 +154,20 @@ export interface ArtifactsCleanupConfig {
 /** Effective cleanup settings after defaults have been applied. */
 export type ResolvedArtifactsCleanupConfig = Required<ArtifactsCleanupConfig>;
 
+export interface ArtifactsRetentionConfig {
+  /** Remove old completed run directories. Disabled unless explicitly true. */
+  enabled?: boolean;
+  /** Keep the newest N completed runs. Defaults to 100 when enabled. */
+  maxCompletedRuns?: number;
+  /** Remove completed runs older than this age in milliseconds. Defaults to 30 days. */
+  maxAgeMs?: number;
+}
+
 export interface ArtifactsConfig {
   root: string;
   persistSessions: boolean;
   cleanup?: ArtifactsCleanupConfig;
+  retention?: ArtifactsRetentionConfig;
 }
 
 /** Effective artifacts settings safe for lifecycle callers to consume directly. */

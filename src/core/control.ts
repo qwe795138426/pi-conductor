@@ -351,7 +351,7 @@ function readTcpEndpoint(info: ReturnType<typeof portableEndpointInfo>) {
 
 async function listenTcpControl(target: ControlTarget, apply: (command: ControlCommand) => ControlState) {
   const info = portableEndpointInfo(target, true);
-  const lock = tryAcquirePortableLockSync(info.lock, { staleMs: 30_000, heartbeatMs: 5_000 });
+  const lock = tryAcquirePortableLockSync(info.lock, { staleMs: 60_000, heartbeatMs: 5_000 });
   if (!lock) throw new Error("Control target already active or unavailable");
   let closed = false;
   const clients = new Set<Socket>();
@@ -363,6 +363,7 @@ async function listenTcpControl(target: ControlTarget, apply: (command: ControlC
     socket.once("close", () => { clearTimeout(timer); clients.delete(socket); });
     readFrame(socket, value => {
       try {
+        lock.refresh();
         const { key, token: clientToken, command } = value as Record<string, unknown>;
         if (Object.keys(value as object).length !== 3 || key !== info.key || clientToken !== token ||
             !matchesWorkspaceIdentity(info.workspace, target.cwd)) throw new Error();
@@ -429,7 +430,7 @@ async function sendTcpControl(target: ControlTarget, command: ControlCommand, si
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(unavailable);
     throw error;
   }
-  if (!isPortableLockHeld(info.lock, 30_000)) throw new Error(unavailable);
+  if (!isPortableLockHeld(info.lock, 60_000)) throw new Error(unavailable);
   const frame = JSON.stringify({ key: info.key, token: endpoint.token, command: parseCommand(command) }) + "\n";
   if (Buffer.byteLength(frame) > limit) throw new Error("Control request too large");
   const socket = new Socket();
@@ -445,7 +446,7 @@ async function sendTcpControl(target: ControlTarget, command: ControlCommand, si
       signal?.addEventListener("abort", abort, { once: true });
       socket.connect({ host: "127.0.0.1", port: endpoint.port }, () => {
         try {
-          if (!isPortableLockHeld(info.lock, 30_000)) throw new Error(unavailable);
+          if (!isPortableLockHeld(info.lock, 60_000)) throw new Error(unavailable);
           socket.write(frame);
         } catch (error) { reject(error); }
       });

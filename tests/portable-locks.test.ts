@@ -17,6 +17,10 @@ test("portable lock is exclusive, heartbeat-aware and releases cleanly", () => {
   assert.equal(tryAcquirePortableLockSync(lock, { staleMs: 1000 }), undefined);
   first!.update({ provider: "abc" });
   assert.deepEqual(readPortableOwner(lock)?.data, { provider: "abc" });
+  const old = readPortableOwner(lock)!;
+  writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ ...old, heartbeatAt: 1 }));
+  first!.refresh();
+  assert.ok((readPortableOwner(lock)?.heartbeatAt ?? 0) > 1);
   first!.release();
   assert.equal(existsSync(lock), false);
   const second = tryAcquirePortableLockSync(lock, { staleMs: 1000 });

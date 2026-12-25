@@ -507,3 +507,18 @@ test("invalid cleanup files fail closed and other artifacts validation is unchan
     temp.cleanup();
   }
 });
+
+test("retention config validates limits and remains opt-in", () => {
+  assert.doesNotThrow(() => validateConfigObject({ artifacts: { retention: { enabled: true, maxCompletedRuns: 10, maxAgeMs: 0 } } }, { source: "test", partial: true }));
+  assert.doesNotThrow(() => validateConfigObject({ artifacts: { retention: { enabled: false } } }, { source: "test", partial: true }));
+  for (const [retention, pattern] of [
+    [null, /artifacts\.retention: expected an object/],
+    [{ enabled: "yes" }, /artifacts\.retention\.enabled/],
+    [{ maxCompletedRuns: 0 }, /artifacts\.retention\.maxCompletedRuns/],
+    [{ maxCompletedRuns: 10001 }, /artifacts\.retention\.maxCompletedRuns: maximum 10000/],
+    [{ maxAgeMs: -1 }, /artifacts\.retention\.maxAgeMs/],
+    [{ unknown: true }, /artifacts\.retention.*unknown/],
+  ] as const) {
+    assert.throws(() => validateConfigObject({ artifacts: { retention } }, { source: "test", partial: true }), pattern);
+  }
+});

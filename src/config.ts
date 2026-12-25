@@ -83,8 +83,9 @@ const ROUTING_KEYS = [
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
 const RATE_LIMIT_KEYS = ["default", "providers", "models", "maxConcurrentPerProvider", "maxWorkers", "maxReviewers"] as const;
 const RATE_LIMIT_RULE_KEYS = ["rpm", "adaptive", "minRpm"] as const;
-const ARTIFACT_KEYS = ["root", "persistSessions", "cleanup"] as const;
+const ARTIFACT_KEYS = ["root", "persistSessions", "cleanup", "retention"] as const;
 const ARTIFACT_CLEANUP_KEYS = ["enabled", "maxBatch", "minAgeMs"] as const;
+const ARTIFACT_RETENTION_KEYS = ["enabled", "maxCompletedRuns", "maxAgeMs"] as const;
 const ORCHESTRATOR_KEYS = ["gates", "roleOverrides", "modeOverrides", "phaseOverrides"] as const;
 const GATE_KEYS = ["beforeExecution", "beforeMerge", "requiredKinds", "autoApprove"] as const;
 
@@ -653,6 +654,22 @@ export function validateConfigObject(
       }
       if ("persistSessions" in value.artifacts) {
         checkBoolean(value.artifacts.persistSessions, "artifacts.persistSessions", issues);
+      }
+      if ("retention" in value.artifacts) {
+        const retention = value.artifacts.retention;
+        if (!isPlainObject(retention)) {
+          issues.push("artifacts.retention: expected an object");
+        } else {
+          checkKnownKeys(retention, ARTIFACT_RETENTION_KEYS, "artifacts.retention", issues);
+          if ("enabled" in retention) checkBoolean(retention.enabled, "artifacts.retention.enabled", issues);
+          if ("maxCompletedRuns" in retention) {
+            checkSafeIntegerAtLeast(retention.maxCompletedRuns, "artifacts.retention.maxCompletedRuns", issues, 1);
+            if (typeof retention.maxCompletedRuns === "number" && retention.maxCompletedRuns > 10_000) {
+              issues.push("artifacts.retention.maxCompletedRuns: maximum 10000");
+            }
+          }
+          if ("maxAgeMs" in retention) checkSafeIntegerAtLeast(retention.maxAgeMs, "artifacts.retention.maxAgeMs", issues, 0);
+        }
       }
       if ("cleanup" in value.artifacts) {
         const cleanup = value.artifacts.cleanup;

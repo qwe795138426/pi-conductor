@@ -521,7 +521,7 @@ export class Orchestrator {
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(cwd);
     if (runConfig.artifacts.cleanup?.enabled !== false) {
-      await cleanupArtifacts({ root: path.resolve(cwd, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs });
+      await cleanupArtifacts({ root: path.resolve(cwd, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs, retention: runConfig.artifacts.retention });
     }
     const execution = new RunExecution(runId,this.resources);
     const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
@@ -720,7 +720,7 @@ export class Orchestrator {
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(repoRoot);
     if (runConfig.artifacts.cleanup?.enabled !== false) {
-      await cleanupArtifacts({ root: path.resolve(repoRoot, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs });
+      await cleanupArtifacts({ root: path.resolve(repoRoot, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs, retention: runConfig.artifacts.retention });
     }
     const execution = new RunExecution(runId,this.resources);
     const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);

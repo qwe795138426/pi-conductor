@@ -20,7 +20,7 @@
 - P1–P2：角色注册、尝试租约、故障分类和重放策略在 src/core 中。业务返工、Git 集成与最终目标判断仍由领域适配器处理。虚拟模型流沿用宿主语义，不由通用尝试循环重播。
 - P3–P5：共用 frontier、dispatch、published、withDeadline 和工作区身份。Team 的集成阶段区分评审通过与实际发布；Goal 与 Team 保留不同的证据结构。恢复限制见 README，不能将运行中每次进度写入视作可恢复点。
 - P6：同一用户和 agentDir 的独立进程共享角色名额、轮候、来源流名额和运行控制。Linux 使用 `flock` 与 Unix socket；macOS/Windows 使用原子锁目录、心跳和回环 TCP 端点。跨进程不提供通用代理总线；普通消息与实时回复仍由所属进程路由。来源并发窗口和动态退避仍在进程内调整。
-- P7–P8：先运行 npm run check，再重复 tests/control.test.ts、tests/resources.test.ts、tests/checkout-lock.test.ts 检查竞争与退出恢复。用 npm_config_offline=true npm run check:install 复核独立包和 Pi RPC。0.2.3/0.2.4 发布包含跨平台资源调度、清理/checkout 锁和 TCP 控制；回退基线为 0.2.0 的 821ba98，先隔离任务目录，不跨版本双写。
+- P7–P8：先运行 npm run check，再重复 tests/control.test.ts、tests/resources.test.ts、tests/checkout-lock.test.ts 检查竞争与退出恢复。用 npm_config_offline=true npm run check:install 复核独立包和 Pi RPC。0.2.3–0.2.5 发布包含跨平台资源调度、清理/checkout 锁、TCP 控制、符号链接根目录修复、扫描心跳刷新和可选旧已完成运行 retention；回退基线为 0.2.0 的 821ba98，先隔离任务目录，不跨版本双写。
 
 ## 自定义 runner 迁移
 

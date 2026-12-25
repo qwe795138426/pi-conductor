@@ -287,7 +287,8 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **运行注册与控制**：`Orchestrator` 跟踪活跃 run 的 `GoalController`，支持 pause/resume/cancel/steer，并暴露事件供 TUI widget 刷新。
 - **观测命令**：`/conductor status|routing|runs|gates|capabilities` 以及 `conductor_status`/`conductor_runs`/`conductor_control` 工具。
 - **Run 发现**：扫描 artifact root（默认 `<cwd>/tmp/pi-conductor`）下的 `state.json` / `orchestrator.json`，列出 goal/team run 状态与产物位置。
-- **临时文件清理**：默认启用 `artifacts.cleanup`。每次新建 Goal/Team 时对 Conductor 自己的、超过 1 小时且属于已完成 run 的原子写临时文件做有界清理（每次最多 50 个，硬上限 500 个）；成功结束仍会立即归档并释放可证明未修改的中间散文件。失败、暂停、取消、未完成 run、用户文件、恢复证据和未合并成果保留。可用 `artifacts.cleanup.enabled: false` 关闭，或调整 `maxBatch`（1–500）/ `minAgeMs`；清理失败不会阻断任务，也不会递归扫描工作区其他临时文件。
+- **临时文件清理**：默认启用 `artifacts.cleanup`。每次新建 Goal/Team 时对 Conductor 自己的、超过 1 小时且属于已完成 run 的原子写临时文件做有界清理（每次最多 50 个，硬上限 500 个）；成功结束仍会立即归档并释放可证明未修改的中间散文件。失败、暂停、取消、未完成 run、用户文件、恢复证据和未合并成果保留。可用 `artifacts.cleanup.enabled: false` 关闭，或调整 `maxBatch`（1–500）/ `minAgeMs`；清理失败不会阻断任务，也不会递归扫描工作区其他临时文件。清理与归档共用跨平台根锁，扫描期间会刷新心跳；清理器会解析祖先符号链接但拒绝符号链接根目录。
+- **旧运行保留**：可选 `artifacts.retention` 默认关闭，只有显式设置 `enabled: true` 才会清理旧**已完成**运行目录。默认保留最新 100 次、超过 30 天可删除；仅删除只包含 Conductor 已知产物且无符号链接/未知用户文件的目录，失败、暂停、取消、恢复锁被占用和含用户文件的运行始终保留。可配置 `maxCompletedRuns`（1–10000）和 `maxAgeMs`；例如 `{"artifacts":{"retention":{"enabled":true,"maxCompletedRuns":100,"maxAgeMs":2592000000}}}`。
 
 ## Worker 会话隔离与能力授权
 
@@ -307,7 +308,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - MCP 配置在 worker 启动前按角色授权过滤：未授权服务器不会被连接或启动，只有授权工具会以 `direct` 暴露给模型；`hidden` 配置和未授权工具仍不可见。该过滤读取用户级 `mcp.json`，项目级配置仅在显式 `projectTrusted` 时读取。
 - Team 的独立工作树模式要求有提交的 git 仓库；`worktrees: false` 时共享 repo 根目录并强制单 writer（跨平台跨进程共享工作区锁）；合并要求被跟踪工作区干净。生成文件重新生成和 semantic arbiter 通过回调/runner 注入，默认 session arbiter 的真实模型路径未经实时测试。
 - Goal/team 的 pause/resume/steer 依赖控制器在安全 checkpoint/worker 轮次读取；`AbortSignal` 取消会中断默认 session runner 的 prompt 并 dispose 会话，但对完全不配合 signal 的自定义 runner 无法强制终止。
-- Linux Git 仓库优先使用 `flock` 命令，非 Linux 使用跨平台原子锁目录。非 Git 目录以及没有使用相同锁的外部写入者仍需自行协调。macOS / Windows 尚未在真实桌面系统上做长期压力测试，已通过 Linux 上强制 TCP / portable 后端的跨进程回归。
+- Linux Git 仓库优先使用 `flock` 命令，非 Linux 使用跨平台原子锁目录。非 Git 目录以及没有使用相同锁的外部写入者仍需自行协调。macOS / Windows 尚未在真实桌面系统上做长期压力测试，已通过 Linux 上强制 TCP / portable 后端的跨进程回归；清理器还覆盖祖先符号链接根目录和扫描期间心跳刷新。
 - 审批 gate 在没有交互式 UI 且未启用 `autoApprove` 时会安全拒绝并阻塞 run。
 - `/conductor team` 需要任务图 JSON 或文件路径；自然语言目标可先通过 planner（或 `conductor_goal`）生成任务图。
 

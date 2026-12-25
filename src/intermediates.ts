@@ -69,9 +69,10 @@ export function beginIntermediates(dir: string) {
     close() { if (active.get(root) === files) active.delete(root); },
     compact() {
       if (!files.size || active.get(root) !== files) return;
-      const lock = tryAcquirePortableLockSync(cleanupLockPath(root), { staleMs: 60_000, heartbeatMs: 5_000 });
+      const lock = tryAcquirePortableLockSync(cleanupLockPath(root), { staleMs: 120_000, heartbeatMs: 5_000 });
       if (!lock) return;
       try {
+        let touched = 0;
       const archive = path.join(root, "intermediates.json.gz");
       const entries: Record<string, string> = Object.create(null);
       const originals = new Map<string, Tracked>();
@@ -79,6 +80,7 @@ export function beginIntermediates(dir: string) {
       let saved: BigIntStats;
       try {
         for (const [file, record] of files) {
+          if (++touched % 100 === 0) lock.refresh();
           const text = eligible(file, record);
           if (text === undefined) continue;
           total += Buffer.byteLength(text);
@@ -100,6 +102,7 @@ export function beginIntermediates(dir: string) {
       const empty = new Set<string>();
       for (const [file, record] of originals) {
         try {
+          if (++touched % 100 === 0) lock.refresh();
           if (eligible(file, record) === undefined) continue;
           if (!unchanged(saved, stat(archive))) return;
           unlinkSync(file);
