@@ -56,8 +56,8 @@ export class Orchestrator {
     return new RunExecution(runId,this.resources,(id,event)=>this.observe(runId,id,event));
   }
 
-  private observe(runId:string,id:string,event:string) {
-    this.supervisors.get(runId)?.observe(id,event,this.now().getTime());
+  private observe(runId:string,id:string,event:string,messageId?:string) {
+    this.supervisors.get(runId)?.observe(id,event,this.now().getTime(),messageId);
   }
 
   pipeline(runId:string) {
@@ -467,8 +467,9 @@ export class Orchestrator {
         {action:"relay",peer:runId,peerCwd:cwd,to,from:memo.from,thread:memo.threadId,message:memo.body},abort.signal);
     });
     const disconnect = ["orchestrator", "user"].map(name => bus.subscribe(name, message => {
-      if (message.to !== name || !progress) return false;
-      if (message.taskId && message.requiresReply) this.observe(runId,message.taskId,"help_requested");
+      if (message.to !== name) return false;
+      if (message.taskId && message.requiresReply) this.observe(runId,message.taskId,"help_requested",message.id);
+      if (!progress) return false;
       progress({ runId, mode, type: message.requiresReply ? "help_requested" : "agent_message",
         taskId: message.taskId, message: `[${message.priority}] ${message.from} (${message.id}) ${message.body}` });
       return true;
@@ -493,7 +494,7 @@ export class Orchestrator {
       throw new Error("Unknown or already answered request");
     }
     if (!bus.reply(parent.id, {from:"user", to:parent.from, body})) throw new Error("Reply unavailable");
-    if (parent.taskId) this.observe(runId,parent.taskId,"reply");
+    if (parent.taskId) this.observe(runId,parent.taskId,"reply",parent.id);
     return run;
   }
 

@@ -76,57 +76,82 @@ export async function dispatch<T extends Node>(options: {
   reviewers?: number;
   checkpoint: () => boolean | Promise<boolean>;
   ready: () => T[];
-  execute: (task: T, reviewing: () => void) => Promise<void>;
+  execute: (task: T, reviewing: () => Promise<boolean>) => Promise<void>;
   settle?: (task: T) => Promise<boolean>;
   overlapPublication?: boolean;
 }): Promise<void> {
   const admitted = new Set<string>();
-  const reviewing = new Set<string>();
-  const active = new Map<string, Promise<{task:T; error?:unknown}>>();
-  let wake: (() => void) | undefined;
-  let publication: Promise<{published:boolean;error?:unknown}> | undefined;
+  const active = new Set<Promise<void>>();
+  const reviews: Array<(grant:boolean)=>void> = [];
+  const prepared: T[] = [];
+  const slots = options.reviewers ?? 0;
+  const overlap = options.overlapPublication && !!options.settle;
+  const highWater = overlap ? options.limit + slots : 0;
+  let workers = 0, reviewers = 0, publishing = false, stopped = false;
+  let failure: {error:unknown}|undefined;
+  let wake: (()=>void)|undefined;
+  const notify = () => wake?.();
+  const fail = (error:unknown) => { failure ??= {error}; stopped=true; };
+  function track(job:Promise<void>) {
+    const pending=job.catch(fail).finally(()=>{ active.delete(pending); notify(); });
+    active.add(pending);
+  }
+  async function execute(task:T) {
+    let entered=false, granted=false;
+    try {
+      await options.execute(task,async()=>{
+        if (entered) throw new Error("Duplicate review handoff");
+        entered=true;
+        if (!slots || stopped) return !stopped;
+        workers--;
+        return new Promise<boolean>(resolve=>{
+          reviews.push(ok=>{ granted=ok; resolve(ok); });
+          notify();
+        });
+      });
+      if (options.settle && !stopped) prepared.push(task);
+    } finally {
+      if (!entered || !slots) workers--;
+      if (granted) reviewers--;
+    }
+  }
+  async function publish(task:T) {
+    try { if (!await options.settle!(task)) stopped=true; }
+    finally { publishing=false; }
+  }
   try {
-    while (await options.checkpoint()) {
-      for (const task of options.ready()) {
-        if (active.size - Math.min(reviewing.size, options.reviewers ?? 0) >= options.limit) break;
-        if (admitted.has(task.id)) continue;
-        admitted.add(task.id);
-        active.set(task.id, options.execute(task, () => {
-          reviewing.add(task.id);
-          wake?.();
-        }).then(() => ({task}), error => ({task,error})));
+    while (!stopped && await options.checkpoint() && !stopped) {
+      // A single event pump owns admission. Completion of any stage wakes it;
+      // no repeated Promise.race subscriptions to long-lived jobs.
+      if (!publishing && prepared.length) {
+        publishing=true;
+        track(publish(prepared.shift()!));
       }
-      if (!active.size && !publication) break;
-      // Only one publisher mutates the checkout. At most one extra prepared
-      // result is in flight; independent work can start while publication waits.
-      if (publication) {
-        const shift = new Promise<undefined>(resolve => { wake = () => resolve(undefined); });
-        const done = await Promise.race([publication, shift]);
-        wake = undefined;
-        if (!done) continue;
-        publication = undefined;
-        if ("error" in done) throw done.error;
-        if (!done.published) break;
-        continue;
+      while (reviews.length && reviewers<slots && (!overlap || prepared.length<highWater)) {
+        reviewers++;
+        reviews.shift()!(true);
       }
-      const shift = new Promise<undefined>(resolve => { wake = () => resolve(undefined); });
-      const next = await Promise.race([...active.values(), shift]);
-      wake = undefined;
-      if (!next) continue;
-      active.delete(next.task.id);
-      reviewing.delete(next.task.id);
-      if ("error" in next) throw next.error;
-      if (options.settle) {
-        if (!await options.checkpoint()) break;
-        if (options.overlapPublication) {
-          publication=options.settle(next.task).then(published=>({published}),error=>({published:false,error}));
-        } else if (!await options.settle(next.task)) break;
+      if ((overlap || (!publishing && !prepared.length)) && !stopped) {
+        for (const task of options.ready()) {
+          if (workers>=options.limit || reviews.length>=options.limit ||
+              (overlap && prepared.length+workers+reviews.length+reviewers>=highWater+options.limit)) break;
+          if (admitted.has(task.id)) continue;
+          admitted.add(task.id);
+          workers++;
+          track(execute(task));
+        }
       }
+      if (!active.size || stopped) break;
+      if (reviews.length && reviewers<slots && (!overlap || prepared.length<highWater)) continue;
+      await new Promise<void>(resolve=>{ wake=resolve; });
+      wake=undefined;
     }
   } finally {
-    await Promise.allSettled(active.values());
-    if (publication) await publication;
+    stopped=true;
+    for (const grant of reviews.splice(0)) grant(false);
+    await Promise.allSettled(active);
   }
+  if (failure) throw failure.error;
 }
 
 // Install cancellation before invoking user code, including synchronous hooks.

@@ -110,6 +110,42 @@ test('independent execution overlaps serialized publication; dependencies wait f
   assert.deepEqual(trace,['a','b','publish:a','publish:b','child','publish:child']);
 });
 
+test("a slow publisher does not stall the worker/review pipeline or allow unbounded preparation",{timeout:3000},async()=>{
+  const graph=Array.from({length:24},(_,i)=>task(String(i)));
+  let started=0,reviewing=0,publishing=0,done=0;
+  let unblock!:()=>void;
+  const latch=new Promise<void>(r=>unblock=r);
+  await dispatch({limit:2,reviewers:1,overlapPublication:true,checkpoint:()=>true,ready:()=>frontier(graph).ready,
+    execute:async(t,review)=>{
+      started++;
+      if (started===5) unblock();
+      assert.ok(await review());
+      assert.equal(++reviewing,1);
+      await new Promise(r=>setImmediate(r));
+      reviewing--;t.status="completed";
+    },
+    settle:async t=>{
+      assert.equal(++publishing,1);
+      if(!done){await latch;await new Promise(r=>setImmediate(r));assert.ok(started<=6);}
+      publishing--;done++;t.published=true;return true;
+    }});
+  assert.equal(done,graph.length);
+});
+
+test("unanswered questions survive model events independently; terminal events remove the lane",()=>{
+  for(const end of ["task_commit_failed","task_worktree_failed","task_timeout","task_budget_exceeded"]){
+    const s=new Supervisor();
+    s.observe("a","reviewer",0);
+    for(const id of ["x","y"])s.observe("a","help_requested",1,id);
+    s.observe("a","turn_start",2);s.observe("a","model_activity",3);s.observe("a","reply",4,"x");
+    assert.equal(s.snapshot(999999)[0].stage,"waiting_input");
+    assert.equal(s.snapshot(999999)[0].pendingInput,1);
+    s.observe("a","reply",5,"y");assert.equal(s.snapshot(6)[0].stage,"reviewing");
+    s.observe("a",end,7);s.observe("a","model_response",8);
+    assert.deepEqual(s.snapshot(999999),[]);
+  }
+});
+
 test('supervisor isolates sibling liveness, resource waits and human questions',()=>{
   const s=new Supervisor();s.observe('a','worker',1);s.observe('b','queued',2);s.observe('c','reviewer',2);
   s.observe('c','model_activity',150000);s.observe('d','help_requested',1);

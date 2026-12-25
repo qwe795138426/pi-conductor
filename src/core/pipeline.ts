@@ -57,28 +57,45 @@ export function evidenceFor(ids:readonly string[], tasks:readonly Evidence[]):st
   return notes;
 }
 
-type Stage = "waiting_model"|"tool"|"waiting_resource"|"running"|"reviewing"|"publishing"|"recovering"|"replanning"|"waiting_input";
-interface Lane { stage:Stage; since:number; last:number }
-// One finite map per active run. Progress on one branch must not hide a stalled sibling.
+type Stage = "waiting_resource"|"running"|"reviewing"|"publishing"|"recovering"|"replanning";
+interface Lane {
+  phase:Stage; since:number; last:number; activity?: "waiting_model"|"tool";
+  pending:Set<string>;
+}
+const terminal=new Set(["task_completed","task_failed","task_blocked","task_review_blocked",
+  "goal_task_passed","plan_completed","replan_completed","task_commit_failed","task_worktree_failed",
+  "task_timeout","task_budget_exceeded","task_cancelled"]);
+const stages:Record<string,Stage> = {
+  queued:"waiting_resource", worker:"running", task_started:"running", planner:"running",
+  replan_started:"replanning",task_prepared:"publishing",task_worker_done:"reviewing",
+  reviewer:"reviewing","goal-reviewer":"reviewing",task_rework_scheduled:"recovering",task_retry_scheduled:"recovering"
+};
+
 export class Supervisor {
   private lanes=new Map<string,Lane>();
-  observe(id:string, event:string, now:number) {
+  observe(id:string,event:string,now:number,messageId="default") {
+    if (terminal.has(event)) { this.lanes.delete(id); return; }
     const prior=this.lanes.get(id);
-    if (["task_completed","task_failed","task_blocked","task_review_blocked","goal_task_passed","plan_completed","replan_completed"].includes(event)) {
-      this.lanes.delete(id); return;
+    const phase=event.endsWith("retry") ? "recovering" : Object.hasOwn(stages,event) ? stages[event] : undefined;
+    if (!prior && !phase && event!=="help_requested") return;
+    const lane:Lane=prior ?? {phase:phase ?? "running",since:now,last:now,pending:new Set()};
+    if (phase && phase!==lane.phase) {
+      lane.phase=phase; lane.since=now; lane.activity=undefined;
     }
-    const stage:Stage|undefined = event==="queued" ? "waiting_resource" : event==="help_requested" ? "waiting_input" :
-      event==="replan_started" || (event==="planner" && prior?.stage==="replanning") ? "replanning" : event==="task_prepared" ? "publishing" :
-      event==="turn_start" ? "waiting_model" : event==="tool_start" ? "tool" :
-      ["model_response","tool_end","tool_failed","model_activity"].includes(event) && prior?.stage==="waiting_model" ? "running" :
-      ["tool_end","tool_failed"].includes(event) && prior?.stage==="tool" ? "running" :
-      event.endsWith("retry") || event==="task_rework_scheduled" ? "recovering" :
-      event==="reviewer" || event==="goal-reviewer" || event==="task_worker_done" ? "reviewing" :
-      ["task_started","worker","planner","reply"].includes(event) ? "running" : prior?.stage;
-    if (stage) this.lanes.set(id,{stage,last:now,since:prior?.stage===stage ? prior.since : now});
+    if (event==="help_requested") lane.pending.add(messageId);
+    if (event==="reply") lane.pending.delete(messageId);
+    if (event==="turn_start") lane.activity="waiting_model";
+    if (event==="tool_start") lane.activity="tool";
+    if (["tool_end","tool_failed","model_response","model_error","model_activity"].includes(event)) lane.activity=undefined;
+    lane.last=now;
+    this.lanes.set(id,lane);
   }
-  snapshot(now:number, idleMs=120_000) {
-    return [...this.lanes].map(([id,l])=>({id,stage:l.stage,elapsedMs:Math.max(0,now-l.since),
-      idleMs:Math.max(0,now-l.last),stalled:!["waiting_resource","waiting_input"].includes(l.stage) && now-l.last>=idleMs}));
+  snapshot(now:number,idleMs=120_000) {
+    return [...this.lanes].map(([id,l])=>({
+      id,phase:l.phase,activity:l.activity,pendingInput:l.pending.size,
+      stage:l.pending.size ? "waiting_input" : l.activity ?? l.phase,
+      elapsedMs:Math.max(0,now-l.since),idleMs:Math.max(0,now-l.last),
+      stalled:!l.pending.size && l.phase!=="waiting_resource" && now-l.last>=idleMs
+    }));
   }
 }

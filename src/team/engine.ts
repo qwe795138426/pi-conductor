@@ -499,7 +499,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     task: TeamTask,
     waveIndex: number,
     waveBaseRef: string | undefined,
-    onReview: () => void,
+    onReview: () => Promise<boolean>,
   ): Promise<void> => {
     const taskState = taskStateById.get(task.id);
     if (!taskState) return;
@@ -692,7 +692,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       return;
     }
     if (reviewer) {
-      onReview();
+      if (!await onReview()) return;
       const artifact = store.writeTaskArtifact(task.id,"worker-result.json",result);
       const remaining = () => state.limits.maxTurnsPerTask-taskState.turns;
       const charge = (turns?:number) => { taskState.turns += chargedTurns(turns); };

@@ -572,7 +572,7 @@ async function approveExecution(ctx: EngineContext, taskId: string): Promise<voi
   }
 }
 
-async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () => void): Promise<void> {
+async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () => Promise<boolean>): Promise<void> {
   let task = getTask(ctx.state, taskId);
   if (task.turns >= ctx.state.limits.maxTurnsPerTask) {
     stopWith(ctx,"budget_exhausted","turn budget exhausted before worker for " + taskId);
@@ -757,7 +757,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     return;
   }
 
-  reviewing();
+  if (!await reviewing()) return;
   await reviewWorkerResult(ctx, taskId, workerResult, workerArtifact);
 }
 
