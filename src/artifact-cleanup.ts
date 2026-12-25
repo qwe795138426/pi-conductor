@@ -63,15 +63,50 @@ function directory(dir: string, before?: BigIntStats) {
   return st;
 }
 
-// Never recursively delete a history tree. Only rotate flat, compacted runs;
-// nested files have no independently verifiable ownership manifest.
-function compactTree(run: string, spend: () => boolean): boolean {
+type ReadArtifact = (file:string)=>Buffer;
+
+// Only the handoff store has a complete index. Check both membership and
+// contents; an extra note or modified handoff protects the entire run.
+function managedHandoffs(run:string,spend:()=>boolean,read:ReadArtifact):boolean {
+  const dir=path.join(run,"handoffs");
+  const before=directory(dir);
+  const index=JSON.parse(read(path.join(dir,"index.json")).toString());
+  const metadata=JSON.parse(read(path.join(run,"orchestrator.json")).toString());
+  if (metadata.runId!==path.basename(run) || metadata.status!=="complete" ||
+      !Array.isArray(index) || !index.length || index.length>512 ||
+      !Array.isArray(metadata.handoffs) || !metadata.handoffs.length) return false;
+  const files=new Map<string,string>();
+  for (const record of index) {
+    if (record?.runId!==metadata.runId || !/^handoff-[1-9]\d*-[\w.-]+-to-[\w.-]+$/.test(record.id)) return false;
+    const name=record.id+".json";
+    if (files.has(name) || !samePath(path.join(dir,name),record.path)) return false;
+    files.set(name,JSON.stringify(record));
+  }
+  for (const record of metadata.handoffs) if (files.get(record.id+".json")!==JSON.stringify(record)) return false;
+  const stream=opendirSync(dir,{bufferSize:1});
+  try {
+    while (spend()) {
+      const item=stream.readSync();
+      if (!item) return !files.size && unchanged(before,directory(dir));
+      if (item.name==="index.json") continue;
+      if (!files.has(item.name) || JSON.stringify(JSON.parse(read(path.join(dir,item.name)).toString()))!==files.get(item.name)) return false;
+      files.delete(item.name);
+    }
+    return false;
+  } finally {stream.closeSync();}
+}
+
+function compactTree(run: string, spend: () => boolean, read:ReadArtifact): boolean {
   const stream = opendirSync(run, {bufferSize:1});
   try {
     for (;;) {
       if (!spend()) return false;
       const item = stream.readSync();
       if (!item) return true;
+      if (item.name==="handoffs") {
+        if (!managedHandoffs(run,spend,read)) return false;
+        continue;
+      }
       if (!RETENTION_TOP_FILES.has(item.name)) return false;
       const file = path.join(run,item.name);
       if (item.name === ".recovery.lock" && process.platform !== "linux") {
@@ -246,14 +281,14 @@ export function cleanupArtifacts(options: ArtifactCleanupOptions): ArtifactClean
         try {
           const identity = directory(run);
           release = lockCheckpoint(run);
+          const locked = directory(run,identity);
           const proof = completed(run);
           if (!proof || proof.state.tasks.some(t => t.status !== "completed" || t.published === false) ||
-              !compactTree(run, () => !cancelled() && remaining > 0 && !!remaining--)) {
+              !compactTree(run, () => !cancelled() && remaining > 0 && !!remaining--, read)) {
             result.skipped.push(run); continue;
           }
           verifyLock();
-          directory(run, identity);
-          if (!completed(run, proof.st) || cancelled()) continue;
+          if (!completed(run, proof.st) || cancelled() || !unchanged(locked,directory(run,identity))) continue;
           const dest = path.join(root, ".retained-" + randomUUID() + "-" + path.basename(run));
           // On portable backends the checkpoint lease travels with the rename.
           renameSync(run, dest);

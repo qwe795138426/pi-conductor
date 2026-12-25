@@ -448,6 +448,25 @@ test("observability resolves routing logs, reads entries, and lists runs", () =>
   }
 });
 
+test("real completed handoffs rotate atomically, protect extra files and disappear from run history", async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const config=defaultConfig();
+  const owner=createOrchestrator({config,cwd:temp.dir,agentDir:path.join(temp.dir,"agent")});
+  const {cleanupArtifacts}=await import("../src/artifact-cleanup.ts");
+  for(const id of ["old","protected","current"]) {
+    const result=await owner.runGoal({goal:"inspect",runId:id,runners:fakeGoalRunners({plannerCalls:0,workerCalls:0})});
+    assert.equal(result.state.status,"complete");
+    if(id==="protected") writeFileSync(path.join(result.runDir,"handoffs","notes.txt"),"private");
+  }
+  const root=path.join(temp.dir,"tmp/pi-conductor");
+  const result=cleanupArtifacts({root,retention:{enabled:true,maxCompletedRuns:1,maxAgeMs:0}});
+  assert.deepEqual(result.errors,[]);
+  assert.deepEqual(result.removedRuns,[path.join(root,"old")]);
+  assert.ok(existsSync(path.join(result.quarantined![0],"handoffs/index.json")));
+  assert.equal(readFileSync(path.join(root,"protected/handoffs/notes.txt"),"utf8"),"private");
+  assert.deepEqual(owner.listRuns(10).map(r=>r.runId).sort(),["current","protected"]);
+});
+
 test("Orchestrator runs goal mode with approval gate, metadata, handoffs, usage, and routing log", async () => {
   const temp = makeTempDir();
   try {

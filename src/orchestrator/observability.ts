@@ -94,7 +94,7 @@ export function listRuns(options: ListRunsOptions = {}): RunSummary[] {
   let entries: string[];
   try {
     entries = readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith(".retained-"))
       .map((entry) => entry.name);
   } catch {
     return [];
