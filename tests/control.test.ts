@@ -134,6 +134,13 @@ test("two workspaces exchange worker memos only with reciprocal live consent", {
     assert.equal(memo.status,"delivered");
     assert.deepEqual(received,["second:observed"]);
     assert.equal(b.bus.list()[0].threadId,memo.threadId);
+    const question=await a.bus.sendPeer({from:"worker:T1",to:"run:second/worker:T1",body:"advice",kind:"request"});
+    const answer={from:"worker:T1",to:"run:first/worker:T1",body:"observations",threadId:question.threadId,kind:"response" as const};
+    await assert.rejects(b.bus.sendPeer({...answer,from:"worker:T2"}));
+    await b.bus.sendPeer(answer);
+    await assert.rejects(b.bus.sendPeer(answer));
+    assert.equal(a.bus.list().find(m=>m.kind==="response")?.replyTo,question.id);
+    assert.deepEqual(received,["second:observed","second:advice","first:observations"]);
     b.owner.controlRun(b.runId,{action:"unlink",peer:a.runId});
     await assert.rejects(send());
   } finally {

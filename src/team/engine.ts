@@ -407,6 +407,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     return withDeadline({
       signal: mergeSignal,
       timeoutMs: taskTimeoutMs,
+      queueBudgetMs:config.rateLimits.queueBudgetMs ?? 30000,
       timeout: () => new TeamTimeoutError(`${label} timed out after ${taskTimeoutMs}ms`),
       cancelled: () => new TeamAbortedError(cancellationReason()),
     }, start);
@@ -1155,7 +1156,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
           },
           ready: () => {
             state.phase = "waves";
-            const {ready, blocked} = frontier(state.tasks);
+            const {ready, blocked} = frontier(state.tasks,options.estimateMs);
             for (const item of blocked) {
               item.status = "blocked";
               item.error = "Required predecessor was not published";

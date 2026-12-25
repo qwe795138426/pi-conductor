@@ -243,8 +243,8 @@ export function escalateTaskTier(task: GoalTaskState, config: Config): boolean {
   return changed;
 }
 
-export function eligibleTasks(tasks: readonly GoalTaskState[]): GoalTaskState[] {
-  return frontier(tasks).ready;
+export function eligibleTasks(tasks: readonly GoalTaskState[], estimate?:(t:GoalTaskState)=>number): GoalTaskState[] {
+  return frontier(tasks,estimate).ready;
 }
 
 export function allTasksCompleted(tasks: readonly GoalTaskState[]): boolean {

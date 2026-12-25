@@ -10,7 +10,7 @@ export type ControlCommand =
   | { action: "pause" | "resume" }
   | { action: "link" | "unlink"; peer:string; peerCwd?:string }
   | { action: "message"; to:string; message:string }
-  | { action: "relay"; peer:string; peerCwd:string; to:string; from:string; thread:string; message:string }
+  | { action: "relay"; peer:string; peerCwd:string; to:string; from:string; thread:string; message:string; intent?:"memo"|"request"|"response" }
   | { action: "cancel"; message?: string }
   | { action: "steer"; message: string }
   | { action: "reply"; messageId: string; message: string };
@@ -56,8 +56,11 @@ export function parseCommand(value: unknown): ControlCommand {
   if (action==="link" && keys.length===3 && identifier(peer) && explicit) return {action,peer,peerCwd};
   if (worker(to) && typeof message==="string" && message.trim() && Buffer.byteLength(message)<=8192) {
     if(action==="message" && keys.length===3) return {action,to,message:message.trim()};
-    if(action==="relay" && keys.length===7 && explicit && identifier(peer) && worker(from) && identifier(thread)) {
-      return {action,peer,peerCwd,to,from,thread,message:message.trim()};
+    const {intent}=value as Record<string,unknown>;
+    if(action==="relay" && explicit && identifier(peer) && worker(from) && identifier(thread)) {
+      if(keys.length===7) return {action,peer,peerCwd,to,from,thread,message:message.trim()};
+      if(keys.length===8 && (intent==="request" || intent==="response" || intent==="memo"))
+        return {action,peer,peerCwd,to,from,thread,intent,message:message.trim()};
     }
   }
   if (keys.some(k => !["action", "message", "messageId"].includes(k))) throw invalid;

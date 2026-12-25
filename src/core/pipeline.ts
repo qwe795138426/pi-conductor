@@ -3,18 +3,19 @@ import { createHash } from "node:crypto";
 interface Vertex { id:string; dependencies:readonly string[] }
 
 // Reverse Kahn pass: longest unfinished path first, no recursive stack or edge expansion.
-export function criticalOrder<T extends Vertex>(pending: readonly T[], ready:T[]):T[] {
+export function criticalOrder<T extends Vertex>(pending: readonly T[], ready:T[], estimate?:(t:T)=>number):T[] {
   if (ready.length < 2) return ready;
   const nodes = new Map(pending.map(t=>[t.id, t]));
   const out = new Map<string,number>();
-  const depth = new Map<string,number>();
+  const weights=new Map(pending.map(t=>[t.id,estimate?.(t) ?? 1]));
+  const depth = new Map(weights);
   for (const t of pending) for (const id of t.dependencies) if (nodes.has(id)) out.set(id,(out.get(id) ?? 0)+1);
   const queue = pending.filter(t=>!out.has(t.id));
   for (const t of queue) {
     for (const id of t.dependencies) {
       const parent=nodes.get(id);
       if (!parent) continue;
-      depth.set(id,Math.max(depth.get(id) ?? 0,1+(depth.get(t.id) ?? 0)));
+      depth.set(id,Math.max(depth.get(id)!,weights.get(id)!+depth.get(t.id)!));
       out.set(id,out.get(id)!-1);
       if (!out.get(id)) queue.push(parent);
     }

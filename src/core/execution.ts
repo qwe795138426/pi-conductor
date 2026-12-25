@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { criticalOrder } from "./pipeline.ts";
 import type { ResourceScheduler } from "../resources.ts";
 import { roles, type Role } from "./roles.ts";
@@ -22,13 +23,16 @@ export class RunExecution {
       const req=request as {task?:{id?:string};taskId?:string;replanScope?:string};
       const id=req.task?.id ?? req.taskId ?? "@"+role;
       this.observe?.(id,"queued");
+      const resume=queueClock.getStore()?.();
       return this.resources.run(pool, this.runId, request.signal, async () => {
+        resume?.();
         this.observe?.(id,role==="planner" && req.replanScope ? "replan_started" : role);
         request.signal?.throwIfAborted();
         const result = await run(request);
         request.signal?.throwIfAborted();
         return result;
       }).finally(()=>{
+        resume?.();
         if (id.startsWith("@") || role==="arbiter") this.observe?.(id,"task_completed");
       });
     };
@@ -59,12 +63,12 @@ export function descendants<T extends Node>(tasks: readonly T[], failed: Readonl
   return tasks.filter(task => blocked.has(task.id) && !failed.has(task.id));
 }
 
-export function frontier<T extends Checkpoint>(tasks: readonly T[]) {
+export function frontier<T extends Checkpoint>(tasks: readonly T[], estimate?:(t:T)=>number) {
   const available = new Set(tasks.filter(published).map(t => t.id));
   const failed = new Set(tasks.filter(t => ["blocked", "failed", "escalated", "cancelled"].includes(t.status)).map(t => t.id));
   const pending = tasks.filter(t => t.status === "pending" || t.status === "rework");
   return {
-    ready: criticalOrder(pending, pending.filter(t => t.dependencies.every(id => available.has(id)))),
+    ready: criticalOrder(pending, pending.filter(t => t.dependencies.every(id => available.has(id))), estimate),
     blocked: failed.size ? descendants(pending, failed) : [],
   };
 }
@@ -154,10 +158,15 @@ export async function dispatch<T extends Node>(options: {
   if (failure) throw failure.error;
 }
 
+// The outer deadline remains authoritative. Only the role admission interval
+// earns bounded credit. Never credit model runtime, backoff, or approval time.
+const queueClock=new AsyncLocalStorage<()=>()=>void>();
+
 // Install cancellation before invoking user code, including synchronous hooks.
 export async function withDeadline<T>(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
+  queueBudgetMs?:number;
   timeout: () => Error;
   cancelled: () => Error;
   subscribe?: (cancel: () => void) => (() => void) | undefined;
@@ -167,6 +176,28 @@ export async function withDeadline<T>(options: {
   if (signal?.aborted) throw options.cancelled();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribe: (() => void) | undefined;
+  let credit=Math.max(0,options.queueBudgetMs ?? 0);
+  let expires=performance.now()+(timeoutMs ?? 0);
+  let closed=false;
+  const arm=(until:number)=>{
+    if (timer) clearTimeout(timer);
+    if(!closed && !controller.signal.aborted)
+      timer=setTimeout(()=>controller.abort(options.timeout()),Math.max(1,Math.ceil(until-performance.now())));
+  };
+  const waiting=()=>{
+    if (!credit || !timeoutMs || closed) return ()=>{};
+    const entered=performance.now();
+    arm(expires+credit);
+    let used=false;
+    return ()=>{
+      if(used || closed) return;
+      used=true;
+      const elapsed=Math.min(credit,performance.now()-entered);
+      credit-=elapsed; expires+=elapsed;
+      if (performance.now()>=expires) controller.abort(options.timeout());
+      else arm(expires);
+    };
+  };
   const cancel = () => controller.abort(signal?.reason ?? options.cancelled());
   try {
     const interrupted = new Promise<never>((_, reject) => {
@@ -179,7 +210,7 @@ export async function withDeadline<T>(options: {
     }
     const result = await Promise.race([interrupted, Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
-      return start(controller.signal);
+      return queueClock.run(waiting,()=>start(controller.signal));
     })]);
     controller.signal.throwIfAborted();
     return result;
@@ -187,6 +218,7 @@ export async function withDeadline<T>(options: {
     if (signal?.aborted) throw options.cancelled();
     throw error;
   } finally {
+    closed=true;
     if (timer) clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
     unsubscribe?.();

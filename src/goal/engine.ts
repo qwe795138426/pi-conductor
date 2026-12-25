@@ -253,6 +253,7 @@ async function runWithTimeout<T>(ctx: EngineContext, start: (signal: AbortSignal
   const remaining = Date.parse(ctx.state.deadlineAt) - ctx.now().getTime();
   return withDeadline({
     timeoutMs: Math.max(1, Math.min(ctx.state.limits.taskTimeoutMs || Infinity, remaining)),
+    queueBudgetMs: Math.max(0,Math.min(ctx.config.rateLimits.queueBudgetMs ?? 30000, remaining-(ctx.state.limits.taskTimeoutMs || Infinity))),
     signal: ctx.options.signal,
     timeout: () => new RunnerTimeoutError(label),
     cancelled: () => new RunAbortedError(cancellationReason(ctx)),
@@ -1026,7 +1027,7 @@ async function runBatch(ctx: EngineContext, first: GoalTaskState): Promise<void>
     limit: first.readOnly ? ctx.config.team.maxConcurrency : 1,
     reviewers: first.readOnly ? ctx.config.rateLimits.maxReviewers ?? 2 : 0,
     checkpoint: () => ctx.state.status === "running" && !ctx.controller?.isPaused() && !checkAbort(ctx,"execution"),
-    ready: () => first.readOnly ? eligibleTasks(ctx.state.tasks).filter(task => task.readOnly) : [first],
+    ready: () => first.readOnly ? eligibleTasks(ctx.state.tasks,ctx.options.estimateMs).filter(task => task.readOnly) : [first],
     execute: (task, reviewing) => executeOneTask(ctx,task.id,reviewing),
   });
 }
@@ -1101,7 +1102,7 @@ async function runLoop(ctx: EngineContext): Promise<void> {
         }
         persist(ctx);
       }
-      const eligible = eligibleTasks(ctx.state.tasks);
+      const eligible = eligibleTasks(ctx.state.tasks,ctx.options.estimateMs);
       if (eligible.length === 0) {
         if (allTasksSettled(ctx.state.tasks)) {
           transition(ctx, { type: "all_tasks_settled" });

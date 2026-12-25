@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dispatch, frontier } from '../src/core/execution.ts';
+import { dispatch, frontier, RunExecution, withDeadline } from '../src/core/execution.ts';
 import { Supervisor, rejection, evidenceFor } from '../src/core/pipeline.ts';
 import { AdaptiveRateLimiter } from "../src/rate-limit.ts";
 import { ResourceScheduler } from "../src/resources.ts";
@@ -90,6 +90,38 @@ for (const backend of ["auto","portable"] as const) test("shrink counts high-num
 });
 
 const task=(id:string,...dependencies:string[])=>({id,dependencies,status:'pending',published:false});
+test("weighted duration can prioritize a short but expensive chain",()=>{
+  const graph=[task("a"),task("b","a"),task("c","b"),task("long")];
+  assert.deepEqual(frontier(graph,t=>t.id==="long"?5000:500).ready.map(t=>t.id),["long","a"]);
+});
+
+test("bounded queue credit protects execution but does not extend a busy runner",{timeout:3000},async()=>{
+  const pool={run:async<T>(_role:unknown,_run:string,_signal:unknown,start:()=>Promise<T>)=>{
+    await new Promise(r=>setTimeout(r,140));return start();
+  }};
+  const execution=new RunExecution("test",pool);
+  const attempt=(duration:number,queueBudgetMs:number)=>withDeadline({timeoutMs:100,queueBudgetMs,
+    timeout:()=>new Error("deadline"),cancelled:()=>new Error("cancelled")},signal=>
+    execution.bind("worker",async()=>{await new Promise(r=>setTimeout(r,duration));return true;})({signal}));
+  assert.equal(await attempt(5,250),true);
+  await assert.rejects(attempt(5,0),/deadline/);
+  await assert.rejects(attempt(170,250),/deadline/);
+});
+
+test("unanswered expert consultation escalates once and closing cancels timers",async t=>{
+  const {MessageBus,releaseMessageBus}=await import("../src/messaging.ts");
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const bus=new MessageBus(temp.dir+"/messages.jsonl");
+  bus.setRelay(async()=>{});
+  const ask=()=>bus.sendPeer({from:"worker:T1",to:"run:peer/worker:T2",kind:"request",body:"advice"},15);
+  const first=await ask();
+  await new Promise(r=>setTimeout(r,45));
+  assert.equal(bus.list({kind:"escalation"})[0].threadId,first.threadId);
+  await ask();releaseMessageBus(bus);
+  await new Promise(r=>setTimeout(r,45));
+  assert.equal(bus.list({kind:"escalation"}).length,1);
+});
+
 test('prioritize critical path without releasing dependents of unpublished results',()=>{
   const graph=[task('solo'),task('start'),task('mid','start'),task('end','mid')];
   assert.deepEqual(frontier(graph).ready.map(t=>t.id),['start','solo']);

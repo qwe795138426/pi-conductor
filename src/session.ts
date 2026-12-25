@@ -522,7 +522,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
       label: "Send Agent Message",
       description: "Send a formal memo to a peer worker/task, planner, reviewer, or orchestrator. Messages are persisted in the run mailroom with thread/audit metadata.",
       parameters: Type.Object({
-        to: Type.String({ description: "Recipient: task:T2, worker:T2, planner, reviewer, orchestrator, all. Only after explicit mutual link: run:<runId>/worker:<id> for a peer memo (no CC)." }),
+        to: Type.String({ description: "Recipient: task:T2, worker:T2, planner, reviewer, orchestrator, all. Only after explicit mutual link: run:<runId>/worker:<id> for memo, request or response (reply using the original threadId, no CC). Unanswered expert requests escalate after 60s." }),
         body: Type.String({ description: "Message body" }),
         subject: Type.Optional(Type.String({ description: "Short subject" })),
         kind: Type.Optional(Type.String({ description: "memo | request | response | escalation | decision | broadcast" })),
@@ -540,9 +540,9 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
           ? params.kind as AgentMessageKind : replyTo ? "response" : "memo";
         const target=typeof params.to==="string" ? params.to.trim() : "";
         if (target.startsWith("run:")) {
-          if (kind!=="memo" || replyTo || (Array.isArray(params.cc) && params.cc.length)) throw new Error("Use a direct memo without CC or replyTo; correlate via threadId");
-          const memo=await bus.sendPeer({from:sender,to:target,body,taskId,threadId:typeof params.threadId==="string"?params.threadId:undefined});
-          return {content:[{type:"text",text:"Peer run accepted memo; thread "+memo.threadId}],details:{messageId:memo.id,threadId:memo.threadId}};
+          if (!["memo","request","response"].includes(kind) || replyTo || (Array.isArray(params.cc) && params.cc.length)) throw new Error("Use a direct memo/request/response without CC or replyTo; correlate via threadId");
+          const memo=await bus.sendPeer({from:sender,to:target,kind,body,taskId,threadId:typeof params.threadId==="string"?params.threadId:undefined});
+          return {content:[{type:"text",text:"Peer run accepted message; thread "+memo.threadId}],details:{messageId:memo.id,threadId:memo.threadId}};
         }
         const message = bus.send({
           from: sender,

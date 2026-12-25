@@ -97,6 +97,7 @@ export interface RateLimitsConfig {
   maxConcurrentPerProvider?: number;
   maxWorkers?: number;
   maxReviewers?: number;
+  queueBudgetMs?: number;
   default?: RateLimitRule;
   providers?: Record<string, RateLimitRule>;
   models?: Record<string, RateLimitRule>;

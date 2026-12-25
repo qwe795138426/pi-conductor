@@ -81,7 +81,7 @@ const ROUTING_KEYS = [
   "modelCooldownMs",
 ] as const;
 const RETRY_KEYS = ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs", "providerMaxRetries", "providerMaxRetryDelayMs", "providerTimeoutMs", "quotaCooldownMs"] as const;
-const RATE_LIMIT_KEYS = ["default", "providers", "models", "maxConcurrentPerProvider", "maxWorkers", "maxReviewers"] as const;
+const RATE_LIMIT_KEYS = ["default", "providers", "models", "maxConcurrentPerProvider", "maxWorkers", "maxReviewers", "queueBudgetMs"] as const;
 const RATE_LIMIT_RULE_KEYS = ["rpm", "adaptive", "minRpm"] as const;
 const ARTIFACT_KEYS = ["root", "persistSessions", "cleanup", "retention"] as const;
 const ARTIFACT_CLEANUP_KEYS = ["enabled", "maxBatch", "minAgeMs"] as const;
@@ -564,6 +564,11 @@ export function validateConfigObject(
       issues.push("rateLimits: expected an object");
     } else {
       checkKnownKeys(value.rateLimits, RATE_LIMIT_KEYS, "rateLimits", issues);
+      if ("queueBudgetMs" in value.rateLimits) {
+        const n=value.rateLimits.queueBudgetMs;
+        checkSafeIntegerAtLeast(n,"rateLimits.queueBudgetMs",issues,0);
+        if(typeof n==="number" && n>300000) issues.push("rateLimits.queueBudgetMs: maximum 300000");
+      }
       for (const field of ["maxConcurrentPerProvider","maxWorkers","maxReviewers"] as const) {
         if (!(field in value.rateLimits)) continue;
         const limit=value.rateLimits[field];

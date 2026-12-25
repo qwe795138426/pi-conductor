@@ -263,15 +263,56 @@ export class MessageBus {
 
   setRelay(relay?: (message:AgentMessage)=>Promise<void>) { this.relay=relay; }
 
-  async sendPeer(input: SendAgentMessageInput):Promise<AgentMessage> {
+  private readonly consultations=new Map<string,{request:AgentMessage;timer:ReturnType<typeof setTimeout>}>();
+
+  closeConsultations() {
+    for (const entry of this.consultations.values()) clearTimeout(entry.timer);
+    this.consultations.clear();
+  }
+
+  private trackRequest(request:AgentMessage, timeoutMs=60000) {
+    if (this.consultations.size>=64 || this.consultations.has(request.threadId)) throw new Error("Expert request capacity exceeded or duplicate thread");
+    const timer=setTimeout(()=>{
+      this.consultations.delete(request.threadId);
+      try {
+        this.store.deadLetter(request.id);
+        this.send({from:request.from,to:"orchestrator",kind:"escalation",priority:"urgent",
+          taskId:request.taskId,threadId:request.threadId,subject:"Expert reply overdue",
+          body:"No expert reply to "+request.id+". Please advise; original question: "+request.body.slice(0,2000)});
+      } catch { /* A storage failure must not crash the host. */ }
+    },Math.min(300000,Math.max(1,timeoutMs)));
+    timer.unref();
+    this.consultations.set(request.threadId,{request,timer});
+  }
+
+  private finishRequest(thread:string) {
+    const entry=this.consultations.get(thread);
+    if (entry) clearTimeout(entry.timer);
+    this.consultations.delete(thread);
+  }
+
+  receivePeer(input:SendAgentMessageInput & {threadId:string}):AgentMessage {
+    if (input.kind!=="response") return this.send(input);
+    const match=this.consultations.get(input.threadId)?.request;
+    if (!match || input.from!==match.to || input.to!==match.from) throw new Error("Unmatched expert response");
+    const response=this.reply(match.id,input);
+    if (!response) throw new Error("Missing request");
+    return response;
+  }
+
+  async sendPeer(input: SendAgentMessageInput, timeoutMs=60000):Promise<AgentMessage> {
     if (!this.relay || !/^run:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\/worker:[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$/.test(input.to) ||
         !input.from.startsWith("worker:") || input.cc?.length || Buffer.byteLength(input.body)>8192) throw new Error("Invalid peer memo");
-    const memo=this.store.send({...input,kind:"memo",requiresReply:false});
+    const kind=input.kind ?? "memo";
+    if (!["memo","request","response"].includes(kind) || (kind==="response" && !input.threadId)) throw new Error("Invalid expert message");
+    const memo=this.store.send({...input,threadId:kind==="request" ? undefined : input.threadId,kind,requiresReply:kind==="request"});
+    if (kind==="request") this.trackRequest(memo,timeoutMs);
     try {
       await this.relay(memo);
       this.store.markDelivered([memo.id],memo.to);
       return {...memo,status:"delivered"};
     } catch (error) {
+      if (kind==="request") this.finishRequest(memo.threadId);
       this.store.deadLetter(memo.id);
       throw error;
     }
@@ -289,8 +330,17 @@ export class MessageBus {
 
   send(input: SendAgentMessageInput): AgentMessage {
     const message = this.store.send(input);
+    if(message.kind==="request" && !message.from.startsWith("run:") && /^(worker|task):/.test(message.to)) this.trackRequest(message);
+    if(message.replyTo) this.correlate(message);
     void this.route(message);
     return message;
+  }
+
+  private correlate(m:AgentMessage) {
+    const parent=this.consultations.get(m.threadId)?.request;
+    if(parent && m.replyTo===parent.id && address(m.from)===address(parent.to) && address(m.to)===address(parent.from)) {
+      this.finishRequest(m.threadId);
+    }
   }
 
   /** Method-call semantics: a formal request expecting a correlated reply. */
@@ -307,7 +357,7 @@ export class MessageBus {
     const parent = this.store.list().find((message) => message.id === parentId);
     if (!parent) return undefined;
     const reply = this.store.reply(parentId, input);
-    if (reply) void this.route(reply);
+    if (reply) { this.correlate(reply); void this.route(reply); }
     return reply;
   }
 
@@ -420,9 +470,11 @@ export function getMessageBus(filePath: string, options: MessageStoreOptions = {
 }
 
 export function releaseMessageBus(bus: MessageBus): void {
+  bus.closeConsultations();
   if (liveBuses.get(bus.filePath) === bus) liveBuses.delete(bus.filePath);
 }
 
 export function resetMessageBusesForTests(): void {
+  for (const bus of liveBuses.values()) bus.closeConsultations();
   liveBuses.clear();
 }

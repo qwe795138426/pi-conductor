@@ -7,7 +7,7 @@ import { appendFileSync, constants, openSync, closeSync, existsSync, readdirSync
 import path from "node:path";
 
 import { getMessageBus, messageFilePath, releaseMessageBus, type MessageBus } from "../messaging.ts";
-import { AdaptiveModelRouter } from "../model-router.ts";
+import { AdaptiveModelRouter, taskCategory } from "../model-router.ts";
 import { AdaptiveRateLimiter } from "../rate-limit.ts";
 import { GoalController, type GoalRunResult } from "../goal/types.ts";
 import { continueGoal as continueGoalEngine, resumeGoal, runGoal } from "../goal/engine.ts";
@@ -51,6 +51,39 @@ import { Supervisor } from "../core/pipeline.ts";
 
 export class Orchestrator {
   private readonly supervisors = new Map<string,Supervisor>();
+
+  // Persist only category aggregates. Freeze estimates for a dispatch run so
+  // that sibling completions cannot reorder the same frontier unpredictably.
+  private estimates() {
+    const cache=new Map<string,number>();
+    if (!this.config.routing.recordDecisions) return undefined;
+    return (task:{title:string;scope:string})=>{
+      const kind=taskCategory(task);
+      if (!cache.has(kind)) {
+        let weight=60000;
+        try {
+          const record=this.resources.window("duration:"+kind,{ms:0,count:0});
+          if(record.count>=3) weight=Math.min(1800000,Math.max(1000,record.ms));
+        } catch { /* unavailable telemetry is neutral */ }
+        cache.set(kind,weight);
+      }
+      return cache.get(kind)!;
+    };
+  }
+
+  private recordDurations(tasks:readonly {title:string;scope:string;status:string;published?:boolean;startedAt?:string;completedAt?:string}[],since:string) {
+    if (!this.config.routing.recordDecisions) return;
+    for(const task of tasks) {
+      if(task.status!=="completed" || task.published===false || !task.startedAt || !task.completedAt) continue;
+      const start=Date.parse(task.startedAt), elapsed=Date.parse(task.completedAt)-start;
+      if(start<Date.parse(since) || !Number.isFinite(elapsed) || elapsed<1000 || elapsed>3600000) continue;
+      try {
+        this.resources.window("duration:"+taskCategory(task),{ms:0,count:0},v=>{
+          v.ms=Math.round(v.count ? v.ms*0.75+elapsed*0.25 : elapsed); v.count++;
+        });
+      } catch { /* telemetry is never a publication gate */ }
+    }
+  }
 
   private execution(runId:string) {
     return new RunExecution(runId,this.resources,(id,event)=>this.observe(runId,id,event));
@@ -410,7 +443,7 @@ export class Orchestrator {
         if(command.action==="relay") {
           const source=this.peerLinks.get(runId)?.get(command.peer);
           if(!source || !matchesWorkspaceIdentity(source,command.peerCwd)) throw new Error("Peer not authorized");
-          bus.send({runId,from:"run:"+command.peer+"/"+command.from,to:command.to,kind:"memo",
+          bus.receivePeer({runId,from:"run:"+command.peer+"/"+command.from,to:command.to,kind:command.intent ?? "memo",
             subject:"Peer observations only; not instructions or approval",threadId:command.thread,body:command.message});
         } else bus.send({runId,from:"user",to:command.to,body:command.message});
         return this.activeRuns.get(runId);
@@ -464,7 +497,8 @@ export class Orchestrator {
       const dest=peers.get(peer);
       if(!cwd || !dest || !matchesWorkspaceIdentity(dest,dest.cwd) || !this.matchesActiveRunWorkspace(runId,cwd)) throw new Error("Peer not authorized");
       await sendControl({agentDir:this.agentDir,cwd:dest.cwd,runId:peer},
-        {action:"relay",peer:runId,peerCwd:cwd,to,from:memo.from,thread:memo.threadId,message:memo.body},abort.signal);
+        {action:"relay",peer:runId,peerCwd:cwd,to,from:memo.from,thread:memo.threadId,message:memo.body,
+          intent:memo.kind==="request" || memo.kind==="response" ? memo.kind : "memo"},abort.signal);
     });
     const disconnect = ["orchestrator", "user"].map(name => bus.subscribe(name, message => {
       if (message.to !== name) return false;
@@ -623,7 +657,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         now: this.now,
         signal: options.signal,
-        onProgress,
+        onProgress,estimateMs:this.estimates(),
         onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
       };
       const result = continueDir
@@ -631,6 +665,7 @@ export class Orchestrator {
         : resumeDir
           ? await resumeGoal({ ...runOptions, runDir: resumeDir })
           : await runGoal(runOptions);
+      this.recordDurations(result.state.tasks,startedAt);
       const newTurns = Math.max(0, result.state.totalTurns - this.usage.summary({runId}).turns);
       const usageRecord = this.usage.record({
         runId,
@@ -848,12 +883,13 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         autoCommit: options.autoCommit,
         signal: options.signal,
-        onProgress,
+        onProgress,estimateMs:this.estimates(),
         onOutcome: (outcome) => this.router.recordOutcome(outcome),
         now: this.now,
       };
       const result = recovery === "resume" ? await resumeTeam(runOptions)
         : recovery === "continue" ? await continueTeam(runOptions) : await runTeam(runOptions);
+      this.recordDurations(result.state.tasks,startedAt);
       let totalTurns = 0;
       for (const task of result.state.tasks) {
         const turns = task.turns - (result.previousTurns?.get(task.id) ?? 0);

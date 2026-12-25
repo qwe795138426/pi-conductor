@@ -334,6 +334,7 @@ export interface TeamRunOptions {
   signal?: AbortSignal;
   /** Optional safe, bounded progress callback invoked on lifecycle events. */
   onProgress?: (update: RunProgressUpdate) => void;
+  estimateMs?: (task:{title:string;scope:string})=>number;
   onOutcome?: (outcome: import("../types.ts").RoutingOutcome) => void;
   now?: () => Date;
 }
