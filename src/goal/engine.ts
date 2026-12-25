@@ -83,7 +83,7 @@ class RunAbortedError extends Error {
   }
 }
 
-import { rejection } from "../core/pipeline.ts";
+import { rejection, evidenceFor } from "../core/pipeline.ts";
 
 interface EngineContext {
   options: GoalRunOptions;
@@ -613,7 +613,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "worker",
     task: stripTaskState(task),
-    predecessorNotes: task.dependencies.map(id => `${id}: ${getTask(ctx.state,id).lastWorkerSummary?.slice(0,700) ?? "completed"}`),
+    predecessorNotes: evidenceFor(task.dependencies,ctx.state.tasks),
     attempt: task.workerAttempts,
     workerAttempt: task.workerAttempts,
     reworkAttempt: task.reworkCount,

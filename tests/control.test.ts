@@ -99,6 +99,49 @@ test("local production control refuses a replaced workspace without changing its
   }
 });
 
+test("two workspaces exchange worker memos only with reciprocal live consent", {timeout:10000},async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const agentDir=path.join(temp.dir,"agent"),artifactRoot=path.join(temp.dir,"runs");
+  const received:string[]=[];
+  let release!:()=>void;
+  const end=new Promise<void>(r=>release=r);
+  function start(runId:string) {
+    const cwd=path.join(temp.dir,runId);
+    mkdirSync(cwd);
+    const owner=createOrchestrator({cwd,agentDir,artifactRoot,config:defaultConfig()});
+    let ready!:()=>void;
+    const started=new Promise<void>(r=>ready=r);
+    const bus=getMessageBus(messageFilePath(path.join(artifactRoot,runId)));
+    const task={id:"T1",scope:"inspect",title:"inspect",dependencies:[],acceptanceCriteria:["ok"],risk:"low" as const,blastRadius:"small" as const,suggestedTier:"auto" as const,checks:[],predictedFiles:[]};
+    const running=owner.runGoal({cwd,runId,goal:"inspect",runners:{
+      planner:async()=>({tasks:[task]}),reviewer:async()=>({}),goalReviewer:async()=>({}),
+      worker:async()=>{
+        const off=bus.subscribe("worker:T1",m=>{received.push(runId+":"+m.body);});
+        ready();await end;off();return {status:"done",summary:"done"};
+      }
+    }});
+    return {bus,owner,running,runId,cwd,started};
+  }
+  const a=start("first"),b=start("second");
+  try {
+    await Promise.all([a.started,b.started]);
+    const send=()=>a.bus.sendPeer({from:"worker:T1",to:"run:second/worker:T1",body:"observed"});
+    await assert.rejects(send());
+    a.owner.controlRun(a.runId,{action:"link",peer:b.runId,peerCwd:b.cwd});
+    await assert.rejects(send());
+    b.owner.controlRun(b.runId,{action:"link",peer:a.runId,peerCwd:a.cwd});
+    const memo=await send();
+    assert.equal(memo.status,"delivered");
+    assert.deepEqual(received,["second:observed"]);
+    assert.equal(b.bus.list()[0].threadId,memo.threadId);
+    b.owner.controlRun(b.runId,{action:"unlink",peer:a.runId});
+    await assert.rejects(send());
+  } finally {
+    for(const side of [a,b])side.owner.cancelRun(side.runId);
+    release();await Promise.all([a.running,b.running]);
+  }
+});
+
 // The child only invokes the extension's control tool. No nested runs, sessions or providers.
 for (const mode of ["goal", "team"] as const) test(`independent Pi client controls production ${mode}: pause, resume, steer, reply, cancel and release`, linux, async t => {
   const repo = createTempGitRepo();
@@ -130,6 +173,16 @@ for (const mode of ["goal", "team"] as const) test(`independent Pi client contro
         for(const extra of [{runId:'wrong'}, {cwd:process.cwd()}, {runId:'../escape'}]) {
           assert.ok((await call({action:'pause',...extra})).isError);
         }
+        assert.ok((await call({action:"message",to:"worker:T2",message:"wrong"})).isError);
+        assert.ok((await call({action:"message",to:"worker:T1",message:"direct"})).details.ok);
+        const {sendControl}=await import('${ipc}');
+        const dest={...target,agentDir:process.env.PI_CODING_AGENT_DIR};
+        const memo={action:"relay",peer:"other",peerCwd:target.cwd,from:"worker:T2",to:"worker:T1",thread:"thread-1",message:"peer observation"};
+        await assert.rejects(sendControl(dest,memo));
+        assert.ok((await call({action:"link",peer:"other"})).details.ok);
+        await sendControl(dest,memo);
+        assert.ok((await call({action:"unlink",peer:"other"})).details.ok);
+        await assert.rejects(sendControl(dest,memo));
         const reply = {action:'reply',messageId:process.argv[2],message:'answer'};
         for (const command of [{action:'pause'},{action:'resume'},{action:'steer',message:'guidance'},reply,{action:'cancel'}]) {
           if (command.action === "cancel") assert.ok((await call(reply)).isError);
@@ -153,7 +206,7 @@ for (const mode of ["goal", "team"] as const) test(`independent Pi client contro
   await checked;
   assert.ok(checked, JSON.stringify(result.state.error));
   assert.equal(result.state.status, "cancelled");
-  assert.deepEqual(received, ["guidance", "answer"]);
+  assert.deepEqual(received, ["direct","peer observation","guidance", "answer"]);
   assert.deepEqual(owner.listActiveRuns(), []);
   assert.deepEqual(readdirSync(path.join(agentDir, ".pi-conductor-control")), []);
   await assert.rejects(sendControl({ agentDir, cwd, runId }, pause), /No active/);

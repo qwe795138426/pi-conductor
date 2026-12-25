@@ -8,6 +8,9 @@ import { isPortableLockHeld, tryAcquirePortableLockSync } from "./portable-locks
 export interface ControlTarget { agentDir: string; cwd: string; runId: string }
 export type ControlCommand =
   | { action: "pause" | "resume" }
+  | { action: "link" | "unlink"; peer:string; peerCwd?:string }
+  | { action: "message"; to:string; message:string }
+  | { action: "relay"; peer:string; peerCwd:string; to:string; from:string; thread:string; message:string }
   | { action: "cancel"; message?: string }
   | { action: "steer"; message: string }
   | { action: "reply"; messageId: string; message: string };
@@ -45,6 +48,18 @@ export function parseCommand(value: unknown): ControlCommand {
   if (!value || typeof value !== "object") throw invalid;
   const { action, message, messageId } = value as Record<string, unknown>;
   const keys = Object.keys(value);
+  const {peer,peerCwd,to,from,thread}=value as Record<string,unknown>;
+  const identifier=(s:unknown):s is string=>typeof s==="string" && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(s);
+  const worker=(s:unknown):s is string=>typeof s==="string" && /^worker:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(s);
+  const explicit=typeof peerCwd==="string" && path.isAbsolute(peerCwd) && !peerCwd.includes("\0") && peerCwd.length<=4096;
+  if ((action==="link" || action==="unlink") && keys.length===2 && identifier(peer)) return {action,peer};
+  if (action==="link" && keys.length===3 && identifier(peer) && explicit) return {action,peer,peerCwd};
+  if (worker(to) && typeof message==="string" && message.trim() && Buffer.byteLength(message)<=8192) {
+    if(action==="message" && keys.length===3) return {action,to,message:message.trim()};
+    if(action==="relay" && keys.length===7 && explicit && identifier(peer) && worker(from) && identifier(thread)) {
+      return {action,peer,peerCwd,to,from,thread,message:message.trim()};
+    }
+  }
   if (keys.some(k => !["action", "message", "messageId"].includes(k))) throw invalid;
   if (action === "pause" || action === "resume") {
     if (keys.length === 1) return { action };

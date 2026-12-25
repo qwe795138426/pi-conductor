@@ -32,6 +32,25 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     return gate;
   }
 
+  private syncGate(provider:string,gate:ProviderGate,feedback?:"success"|number) {
+    if(!this.resources) return;
+    const cap=this.config.maxConcurrentPerProvider ?? 3;
+    const now=this.now();
+    const window=this.resources.window("stream:"+provider,{limit:cap,until:0,successes:0},feedback===undefined ? undefined : value=>{
+      value.limit=Math.min(cap,Math.max(1,Math.floor(value.limit)));
+      if(typeof feedback==="number") {
+        value.limit=Math.max(1,Math.floor(value.limit/2));
+        value.until=Math.max(value.until,now+Math.max(1000,feedback));
+        value.successes=0;
+      } else if(now>=value.until && ++value.successes>=10) {
+        value.successes=0; value.limit=Math.min(cap,value.limit+1);
+      }
+    });
+    gate.limit=Math.min(cap,Math.max(1,Math.floor(window.limit)));
+    gate.until=Math.max(gate.until,window.until);
+    gate.successes=window.successes;
+  }
+
   private drain(gate: ProviderGate): void {
     if (gate.timer) clearTimeout(gate.timer);
     gate.timer = undefined;
@@ -49,6 +68,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   async enterProvider(provider: string, signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted();
     const gate = this.gate(provider);
+    this.syncGate(provider,gate);
     const local = await new Promise<() => void>((resolve,reject) => {
       const cancel = () => {
         const i = gate.queue.indexOf(grant);
@@ -72,7 +92,19 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
       this.drain(gate);
     });
     try {
-      const global = await this.resources?.providerSlot(provider, this.config.maxConcurrentPerProvider ?? 3, signal);
+      let global: (()=>void)|undefined;
+      if(this.resources) for (;;) {
+        signal?.throwIfAborted();
+        this.syncGate(provider,gate);
+        const wait=gate.until-this.now();
+        if(wait>0) { await sleepWithAbort(Math.min(wait,60000),signal); continue; }
+        const cap=gate.limit;
+        global=await this.resources.providerSlot(provider,cap,signal);
+        try { signal?.throwIfAborted(); this.syncGate(provider,gate); }
+        catch(error) { global(); throw error; }
+        if(gate.limit>=cap && gate.until<=this.now()) break;
+        global(); global=undefined;
+      }
       if (signal?.aborted) { global?.(); signal.throwIfAborted(); }
       let released = false;
       return () => {
@@ -85,6 +117,10 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
 
   onConcurrencyLimit(provider: string, retryAfterMs = 0): void {
     const gate = this.gate(provider);
+    if(this.resources) {
+      try { this.syncGate(provider,gate,retryAfterMs); this.drain(gate); return; }
+      catch { /* Preserve local feedback when shared storage is unavailable. */ }
+    }
     gate.limit = Math.max(1, Math.floor(gate.limit / 2));
     gate.successes = 0;
     gate.until = Math.max(gate.until, this.now() + Math.max(1000, retryAfterMs));
@@ -93,6 +129,10 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
 
   onStreamSuccess(provider: string): void {
     const gate = this.gate(provider);
+    if(this.resources) {
+      try { this.syncGate(provider,gate,"success"); this.drain(gate); return; }
+      catch { /* A successful response must not be replayed for a storage failure. */ }
+    }
     if (this.now() >= gate.until && ++gate.successes >= 10) {
       gate.successes = 0;
       gate.limit = Math.min(this.config.maxConcurrentPerProvider ?? 3, gate.limit + 1);
@@ -152,39 +192,52 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     for (;;) {
       signal?.throwIfAborted();
       const now = this.now();
-      const wait = bucket.nextAllowedAt - now;
-      if (wait <= 0) {
-        bucket.nextAllowedAt = now + 60000 / Math.max(1, bucket.rpm);
-        return;
-      }
+      let wait = 0;
+      this.updateBucket(resolved,bucket,b=>{
+        wait=b.nextAllowedAt-now;
+        if(wait<=0) b.nextAllowedAt=now+60000/Math.max(1,b.rpm);
+      });
+      if(wait<=0) return;
       const ok = await sleepWithAbort(wait, signal);
       if (!ok) throw new Error("cancelled while waiting for provider RPM limit");
     }
+  }
+
+  private updateBucket(resolved:{key:string;rule:RateLimitRule},bucket:Bucket,fn:(b:Bucket)=>void) {
+    if(!this.resources) return fn(bucket);
+    const state=this.resources.window("rpm:"+resolved.key,{...bucket},b=>{
+      b.rpm=Math.max(1,Math.min(resolved.rule.rpm,b.rpm));
+      b.configuredRpm=resolved.rule.rpm;
+      fn(b);
+    });
+    Object.assign(bucket,state);
   }
 
   onRateLimit(provider: string, model: string, retryAfterMs?: number): void {
     const resolved = this.resolve(provider, model);
     if (!resolved) return;
     const bucket = this.bucket(resolved.key, resolved.rule);
-    if (resolved.rule.adaptive !== false) {
-      const minRpm = Math.max(1, resolved.rule.minRpm ?? 1);
-      bucket.rpm = Math.max(minRpm, Math.floor(bucket.rpm / 2));
-    }
-    const wait = Math.max(retryAfterMs ?? 0, 60000 / Math.max(1, bucket.rpm));
-    bucket.nextAllowedAt = Math.max(bucket.nextAllowedAt, this.now() + wait);
-    bucket.successes = 0;
+    const reduce=(b:Bucket)=>{
+      if(resolved.rule.adaptive!==false) b.rpm=Math.max(1,resolved.rule.minRpm ?? 1,Math.floor(b.rpm/2));
+      b.nextAllowedAt=Math.max(b.nextAllowedAt,this.now()+Math.max(retryAfterMs ?? 0,60000/Math.max(1,b.rpm)));
+      b.successes=0;
+    };
+    try { this.updateBucket(resolved,bucket,reduce); } catch { reduce(bucket); }
   }
 
   onSuccess(provider: string, model: string): void {
     const resolved = this.resolve(provider, model);
     if (!resolved) return;
     const bucket = this.bucket(resolved.key, resolved.rule);
-    if (resolved.rule.adaptive === false || bucket.rpm >= resolved.rule.rpm) return;
-    bucket.successes += 1;
-    if (bucket.successes >= 10) {
-      bucket.successes = 0;
-      bucket.rpm = Math.min(resolved.rule.rpm, bucket.rpm + Math.max(1, Math.ceil(resolved.rule.rpm * 0.1)));
-    }
+    if(resolved.rule.adaptive===false) return;
+    try {
+      this.updateBucket(resolved,bucket,b=>{
+        if(b.rpm<resolved.rule.rpm && ++b.successes>=10) {
+          b.successes=0;
+          b.rpm=Math.min(resolved.rule.rpm,b.rpm+Math.max(1,Math.ceil(resolved.rule.rpm*0.1)));
+        }
+      });
+    } catch { /* Never invalidate a successful response on a telemetry fault. */ }
   }
 
   snapshot(): Record<string, { rpm: number; configuredRpm: number; nextAllowedAt: number }> {

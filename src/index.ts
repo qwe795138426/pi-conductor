@@ -631,7 +631,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           concurrency: orchestrator.getRateLimiter().concurrencySnapshot(),
-          resources: orchestrator.resources.snapshot(),
+          resources: orchestrator.resources.snapshot(), maintenance: orchestrator.maintenance,
           providerConnectivity: "untested", mcpConnectivity: "untested",
         };
         return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };
@@ -879,7 +879,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       ],
       parameters: Type.Object({
         cwd: workspaceDirectory,
-        action: Type.String({ description: "pause | resume | continue | resume-team | continue-team | cancel | steer | reply" }),
+        action: Type.String({ description: "pause | resume | continue | resume-team | continue-team | cancel | steer | reply | message | link | unlink" }),
+        to: Type.Optional(Type.String({description:"message recipient worker:<taskId>"})),
+        peer: Type.Optional(Type.String({description:"Other run ID for explicit, mutual link/unlink. Only with user authorization."})),
+        peerCwd: Type.Optional(Type.String({description:"Absolute workspace of peer for link, defaults to current workspace"})),
         messageId: Type.Optional(Type.String({description:"Help request id for reply"})),
         runId: Type.Optional(Type.String({ description: "Target active run id (default latest), or saved run id (required for Team recovery)" })),
         commit: Type.Optional(Type.Boolean({ description: "Opt in to scoped commits when resuming a saved paused goal" })),
@@ -935,7 +938,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
               progress.dispose();
             }
           }
+          if (["relay","message","link","unlink"].includes(action) && (action==="relay" || !params.cwd || !runId)) return errorResult("Explicit cwd and runId required for messaging; relay is internal");
           const command = parseCommand({ action,
+            ...(params.to !== undefined ? {to:params.to} : {}),
+            ...(params.peer !== undefined ? {peer:params.peer} : {}),
+            ...(params.peerCwd !== undefined ? {peerCwd:params.peerCwd} : {}),
             ...(params.message !== undefined ? { message: params.message } : {}),
             ...(params.messageId !== undefined ? { messageId: params.messageId } : {}),
           });

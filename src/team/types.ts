@@ -88,6 +88,7 @@ export interface TeamTaskState extends TeamTask {
   summary?: string;
   error?: string;
   merge?: TaskMergeResult;
+  reviewEvidence?: string[];
   startedAt?: string;
   completedAt?: string;
 }

@@ -183,6 +183,8 @@ export class MessageStore {
     return changed;
   }
 
+  deadLetter(id:string) { this.update(id,message=>{message.status="dead_letter";}); }
+
   acknowledge(id: string, by: string): AgentMessage | undefined {
     return this.update(id, (message) => {
       message.status = "acknowledged";
@@ -256,6 +258,24 @@ export class MessageBus {
   private readonly now: () => Date;
   private connectionSeq = 0;
   private readonly inFlight = new Set<string>();
+
+  private relay?: (message:AgentMessage)=>Promise<void>;
+
+  setRelay(relay?: (message:AgentMessage)=>Promise<void>) { this.relay=relay; }
+
+  async sendPeer(input: SendAgentMessageInput):Promise<AgentMessage> {
+    if (!this.relay || !/^run:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\/worker:[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$/.test(input.to) ||
+        !input.from.startsWith("worker:") || input.cc?.length || Buffer.byteLength(input.body)>8192) throw new Error("Invalid peer memo");
+    const memo=this.store.send({...input,kind:"memo",requiresReply:false});
+    try {
+      await this.relay(memo);
+      this.store.markDelivered([memo.id],memo.to);
+      return {...memo,status:"delivered"};
+    } catch (error) {
+      this.store.deadLetter(memo.id);
+      throw error;
+    }
+  }
 
   activeWorkers(): string[] {
     return [...this.subscribers.keys()].filter(key => key.startsWith("worker:"));

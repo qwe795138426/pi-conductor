@@ -393,6 +393,34 @@ export class ResourceScheduler {
       } finally { release(); }
     }
   }
+  // Short read/modify/write transactions only. Never sleep for RPM or a stream
+  // slot while owning this lock. Persist numbers, not provider payloads.
+  window<T extends Record<string,number>>(scope:string,initial:T,change?:(value:T)=>void):T {
+    if (!this.dir) { change?.(initial); return initial; }
+    prepare(this.dir,undefined,this.portable);
+    const file=path.join(this.dir,"window-"+key(scope)+".json");
+    const lock=change && acquirePortableLockSyncWait(file+".lock",250);
+    if(change && !lock) throw new Error("Shared rate window busy");
+    try {
+      const st=lstatSync(file,{throwIfNoEntry:false});
+      if(st) {
+        if(!st.isFile() || st.nlink!==1 || st.size>4096) throw new Error("Unsafe rate window");
+        const raw=JSON.parse(readFileSync(file,"utf8"));
+        for(const k of Object.keys(initial)) {
+          if(!Number.isFinite(raw?.[k]) || raw[k]<0) throw new Error("Invalid rate window");
+          Object.assign(initial,{[k]:raw[k]});
+        }
+      }
+      if(change) {
+        change(initial);
+        const temp=file+"."+randomUUID();
+        writeFileSync(temp,JSON.stringify(initial),{flag:"wx",mode:0o600});
+        try { lock!.assertOwned(); renameSync(temp,file); }
+        finally { try { unlinkSync(temp); } catch {} }
+      }
+      return initial;
+    } finally { lock?.release(); }
+  }
   async providerSlot(provider:string,limit:number,signal?:AbortSignal):Promise<Release> {
     if(!this.dir) return ()=>{};
     prepare(this.dir,undefined,this.portable);

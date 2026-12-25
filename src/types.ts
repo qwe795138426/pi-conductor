@@ -20,6 +20,9 @@ export type RoleName = string;
 export type TaskKind =
   | "planning"
   | "implementation"
+  | "android"
+  | "kernel"
+  | "typescript"
   | "documentation"
   | "debugging"
   | "testing"

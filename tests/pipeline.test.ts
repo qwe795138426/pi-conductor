@@ -1,7 +1,67 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatch, frontier } from '../src/core/execution.ts';
-import { Supervisor, rejection } from '../src/core/pipeline.ts';
+import { Supervisor, rejection, evidenceFor } from '../src/core/pipeline.ts';
+import { AdaptiveRateLimiter } from "../src/rate-limit.ts";
+import { ResourceScheduler } from "../src/resources.ts";
+import { makeTempDir } from "./helpers/fakes.ts";
+import { promisify } from "node:util";
+import { execFile } from "node:child_process";
+
+test("shared RPM and gateway backoff survive a child process exit; unrelated provider remains runnable",async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const clock=100000;
+  const config={providers:{p:{rpm:60}}};
+  const script=`
+    import {ResourceScheduler} from "${new URL("../src/resources.ts",import.meta.url).href}";
+    import {AdaptiveRateLimiter} from "${new URL("../src/rate-limit.ts",import.meta.url).href}";
+    const limiter=new AdaptiveRateLimiter({providers:{p:{rpm:60}}},()=>100000,new ResourceScheduler(process.argv[1]));
+    await limiter.acquire("p","m");
+    limiter.onRateLimit("p","m",4000);
+    limiter.onConcurrencyLimit("p",4000);
+  `;
+  await promisify(execFile)(process.execPath,["--input-type=module","-e",script,temp.dir],{timeout:5000});
+  const limiter=new AdaptiveRateLimiter(config,()=>clock,new ResourceScheduler(temp.dir));
+  const stop=new AbortController();
+  const rpm=limiter.acquire("p","m",stop.signal);
+  const stream=limiter.enterProvider("p",stop.signal);
+  assert.equal(limiter.snapshot()["provider:p"].rpm,30);
+  assert.equal(limiter.snapshot()["provider:p"].nextAllowedAt,104000);
+  assert.equal(limiter.concurrencySnapshot().p.limit,1);
+  assert.equal(limiter.concurrencySnapshot().p.queued,1);
+  (await limiter.enterProvider("q"))();
+  stop.abort();
+  await Promise.all([assert.rejects(rpm),assert.rejects(stream)]);
+  const other=new AdaptiveRateLimiter(config,()=>105000,new ResourceScheduler(temp.dir));
+  for(let i=0;i<10;i++) other.onStreamSuccess("p");
+  assert.equal(other.concurrencySnapshot().p.limit,2);
+});
+
+test("dependency evidence is bounded and excludes unpublished and unrelated data",()=>{
+  const notes=evidenceFor(["a","b"],[
+    {id:"a",status:"completed",summary:"built",reviewEvidence:["verified"],commit:"abc"},
+    {id:"b",status:"completed",published:false,summary:"never"},
+    {id:"c",status:"completed",summary:"never"}]);
+  assert.deepEqual(notes,["a: built | commit=abc; verified"]);
+});
+
+test("repeated tool failures steer once, stop without replay, never report arguments",async()=>{
+  const {SessionOutput}=await import("../src/session-output.ts");
+  const events:unknown[]=[];
+  const output=new SessionOutput(e=>events.push(e));
+  let receive!:(event:unknown)=>void;
+  let stops=0,steers=0;
+  output.subscribe({subscribe(fn){receive=fn;return ()=>{};},abort(){stops++;},steer(){steers++;}});
+  for(let i=0;i<5;i++){
+    receive({type:"tool_execution_start",toolCallId:String(i),toolName:"read",args:{path:"private-data"}});
+    receive({type:"tool_execution_end",toolCallId:String(i),isError:true,result:"private-error"});
+    receive({type:"turn_end"});
+  }
+  await Promise.resolve();
+  assert.equal(stops,1);assert.equal(steers,1);
+  assert.throws(()=>output.answer(),/repeated identical/);
+  assert.doesNotMatch(JSON.stringify(events),/private-/);
+});
 
 const task=(id:string,...dependencies:string[])=>({id,dependencies,status:'pending',published:false});
 test('prioritize critical path without releasing dependents of unpublished results',()=>{

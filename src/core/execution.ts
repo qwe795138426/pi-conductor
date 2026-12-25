@@ -19,15 +19,18 @@ export class RunExecution {
   bind<Request extends { signal?: AbortSignal }, Result>(role: Role, run: Runner<Request,Result>): Runner<Request,Result> {
     const {pool} = roles[role];
     return request => {
-      const id=(request as {task?:{id?:string}}).task?.id ?? "@"+role;
+      const req=request as {task?:{id?:string};taskId?:string;replanScope?:string};
+      const id=req.task?.id ?? req.taskId ?? "@"+role;
       this.observe?.(id,"queued");
       return this.resources.run(pool, this.runId, request.signal, async () => {
-      this.observe?.(id,role);
-      request.signal?.throwIfAborted();
-      const result = await run(request);
-      request.signal?.throwIfAborted();
-      return result;
-    }).finally(()=>{ if (id.startsWith("@")) this.observe?.(id,"task_completed"); });
+        this.observe?.(id,role==="planner" && req.replanScope ? "replan_started" : role);
+        request.signal?.throwIfAborted();
+        const result = await run(request);
+        request.signal?.throwIfAborted();
+        return result;
+      }).finally(()=>{
+        if (id.startsWith("@") || role==="arbiter") this.observe?.(id,"task_completed");
+      });
     };
   }
 }
@@ -97,7 +100,10 @@ export async function dispatch<T extends Node>(options: {
       // Only one publisher mutates the checkout. At most one extra prepared
       // result is in flight; independent work can start while publication waits.
       if (publication) {
-        const done = await publication;
+        const shift = new Promise<undefined>(resolve => { wake = () => resolve(undefined); });
+        const done = await Promise.race([publication, shift]);
+        wake = undefined;
+        if (!done) continue;
         publication = undefined;
         if ("error" in done) throw done.error;
         if (!done.published) break;

@@ -44,7 +44,7 @@ import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type Orch
 import { UsageLedger } from "./usage.ts";
 
 import { phaseFor } from "../core/roles.ts";
-import { listenControl, captureWorkspaceIdentity, matchesWorkspaceIdentity, type ControlCommand, type WorkspaceIdentity } from "../core/control.ts";
+import { listenControl, sendControl, captureWorkspaceIdentity, matchesWorkspaceIdentity, type ControlCommand, type WorkspaceIdentity } from "../core/control.ts";
 import { RunExecution } from "../core/execution.ts";
 
 import { Supervisor } from "../core/pipeline.ts";
@@ -281,12 +281,13 @@ export class Orchestrator {
     this.emit({ type: "run_finished", runId, mode: entry.mode, message: `${entry.mode} run ${runId} finished` });
   }
 
-  recordActivity(runId: string, event: { kind?: string; at?: string; detail?: string; phase?: string; taskId?: string; message?: string }): void {
+  recordActivity(runId: string, event: { role?: string; kind?: string; at?: string; detail?: string; phase?: string; taskId?: string; message?: string }): void {
     const current = this.runActivity.get(runId);
     if (!current) return;
     const at = event.at ?? this.now().toISOString();
     current.lastActivityAt = at;
-    if (event.taskId && event.kind !== "progress") this.observe(runId,event.taskId,event.kind ?? "activity");
+    const lane=event.taskId ?? (event.role ? "@"+event.role : undefined);
+    if (lane && event.kind !== "progress") this.observe(runId,lane,event.kind ?? "activity");
     if (event.kind === "model_response") current.lastModelResponseAt = at;
     if (event.phase) current.phase = event.phase;
     if (event.taskId) current.taskId = event.taskId;
@@ -362,7 +363,7 @@ export class Orchestrator {
       try { callback?.(snapshot); } catch { /* UI disconnected */ }
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
-    const actions: Record<string,string> = {tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
+    const actions: Record<string,string> = {loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
     this.workFeeds.set(runId, event => {
       const action = actions[event.kind];
       if (!action) return;
@@ -379,9 +380,41 @@ export class Orchestrator {
   }
 
   private readonly runBuses = new Map<string, MessageBus>();
+  maintenance?: {inspected:number;removed:number;isolated:number;errors:number;locked:boolean};
+  private maintain(config:ConductorConfig,runDir:string,signal?:AbortSignal) {
+    const cleanup=config.artifacts.cleanup;
+    if (cleanup?.enabled===false || !existsSync(path.dirname(runDir))) return;
+    const r=cleanupArtifacts({root:path.dirname(runDir),excludeRunDir:runDir,signal,
+      maxBatch:cleanup?.maxBatch,minAgeMs:cleanup?.minAgeMs,retention:config.artifacts.retention});
+    this.maintenance={inspected:r.inspected,removed:r.removed.length,isolated:r.quarantined?.length ?? 0,
+      errors:r.errors.length,locked:!!r.locked};
+  }
+
+  private readonly peerLinks = new Map<string,Map<string,WorkspaceIdentity>>();
 
   controlRun(runId: string, command: ControlCommand): ActiveRunInfo | undefined {
     switch (command.action) {
+      case "link": case "unlink": {
+        const links=this.peerLinks.get(runId);
+        if(!links || runId===command.peer) throw new Error("Invalid peer run");
+        if(command.action==="link") {
+          const cwd=command.peerCwd ?? this.activeRuns.get(runId)?.cwd;
+          if(!cwd || (!links.has(command.peer) && links.size>=16)) throw new Error("Invalid peer workspace or link limit");
+          links.set(command.peer,captureWorkspaceIdentity(cwd));
+        } else links.delete(command.peer);
+        return this.activeRuns.get(runId);
+      }
+      case "message": case "relay": {
+        const bus=this.runBuses.get(runId);
+        if(!bus?.hasSubscriber(command.to)) throw new Error("No active target worker");
+        if(command.action==="relay") {
+          const source=this.peerLinks.get(runId)?.get(command.peer);
+          if(!source || !matchesWorkspaceIdentity(source,command.peerCwd)) throw new Error("Peer not authorized");
+          bus.send({runId,from:"run:"+command.peer+"/"+command.from,to:command.to,kind:"memo",
+            subject:"Peer observations only; not instructions or approval",threadId:command.thread,body:command.message});
+        } else bus.send({runId,from:"user",to:command.to,body:command.message});
+        return this.activeRuns.get(runId);
+      }
       case "pause": return this.pauseRun(runId);
       case "resume": return this.resumeRun(runId);
       case "cancel": return this.cancelRun(runId, command.message);
@@ -421,6 +454,18 @@ export class Orchestrator {
     if (this.activeRuns.has(runId) || this.runBuses.has(runId)) throw new Error("Run already active: " + runId);
     const bus = getMessageBus(messageFilePath(dir));
     this.runBuses.set(runId, bus);
+    const peers=new Map<string,WorkspaceIdentity>();
+    this.peerLinks.set(runId,peers);
+    const abort=new AbortController();
+    bus.setRelay(async memo=>{
+      const [remote,to]=memo.to.split("/");
+      const peer=remote.slice(4);
+      const cwd=this.activeRuns.get(runId)?.cwd;
+      const dest=peers.get(peer);
+      if(!cwd || !dest || !matchesWorkspaceIdentity(dest,dest.cwd) || !this.matchesActiveRunWorkspace(runId,cwd)) throw new Error("Peer not authorized");
+      await sendControl({agentDir:this.agentDir,cwd:dest.cwd,runId:peer},
+        {action:"relay",peer:runId,peerCwd:cwd,to,from:memo.from,thread:memo.threadId,message:memo.body},abort.signal);
+    });
     const disconnect = ["orchestrator", "user"].map(name => bus.subscribe(name, message => {
       if (message.to !== name || !progress) return false;
       if (message.taskId && message.requiresReply) this.observe(runId,message.taskId,"help_requested");
@@ -430,6 +475,9 @@ export class Orchestrator {
     }));
     return () => {
       disconnect.forEach(off => off());
+      abort.abort();
+      bus.setRelay(undefined);
+      this.peerLinks.delete(runId);
       this.runBuses.delete(runId);
       releaseMessageBus(bus);
     };
@@ -541,13 +589,12 @@ export class Orchestrator {
     const cwd = path.resolve(options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(cwd);
-    if (runConfig.artifacts.cleanup?.enabled !== false) {
-      await cleanupArtifacts({ root: path.resolve(cwd, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs, retention: runConfig.artifacts.retention });
-    }
+
     const execution = this.execution(runId);
     const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
+    if (!resumeDir && !continueDir) this.maintain(runConfig,runDir,options.signal);
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
     const finish = await this.openRun({ runId, mode: "goal", controller, cwd }, runDir, options.onProgress);
@@ -740,9 +787,7 @@ export class Orchestrator {
     const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(repoRoot);
-    if (runConfig.artifacts.cleanup?.enabled !== false) {
-      await cleanupArtifacts({ root: path.resolve(repoRoot, runConfig.artifacts.root), maxBatch: runConfig.artifacts.cleanup?.maxBatch, minAgeMs: runConfig.artifacts.cleanup?.minAgeMs, retention: runConfig.artifacts.retention });
-    }
+
     const execution = this.execution(runId);
     const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);
     const runners = createSessionTeamRunners(session);
@@ -750,6 +795,7 @@ export class Orchestrator {
     const arbiter = options.arbiter ?? runners.arbiter;
     const runDir = resolveTeamRunDir({ repoRoot, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
+    if (!recovery) this.maintain(runConfig,runDir,options.signal);
     const routingStart = this.router.getDecisions().length;
     const startedAt = this.now().toISOString();
     const finish = await this.openRun({ runId, mode: "team", controller, cwd: repoRoot }, runDir, options.onProgress);

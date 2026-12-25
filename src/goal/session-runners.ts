@@ -242,6 +242,7 @@ async function runSession(
         endedAt: new Date().toISOString(),
       };
     }
+    if (output.stalled) return {status:"blocked",summary:"Repeated identical tool failures",turns:output.turns,retryable:false};
     if (output.budgetReached) return {status:"blocked",summary:"turn budget exhausted",turns:output.turns};
     const parsedTaskResult = parseTaskResultBlock(output.answer());
     const modelRef = sessionResult.capabilities.model?.ref;

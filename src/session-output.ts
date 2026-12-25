@@ -13,7 +13,48 @@ function safeFailure(error?: string): string {
 }
 
 /** Pi sends final assistant content as blocks. Only the last turn is an answer. */
+import { createHash } from "node:crypto";
+
+// Keep only ephemeral fingerprints. Ignore parallel failures in the same
+// turn, successful calls, changes of arguments and non-serializable results.
+function fingerprint(value:unknown) {
+  try {
+    const raw=JSON.stringify(value);
+    if(raw && raw.length<=65536) return createHash("sha256").update(raw).digest("hex");
+  } catch { /* SDK payload may contain a cycle */ }
+}
+
 export class SessionOutput {
+  private readonly pendingTools = new Map<string,string>();
+  private lastFailure?: {key:string;turn:number;count:number};
+  stalled=false;
+
+  private detectLoop(e:Record<string,unknown>,session:{steer?(s:string):unknown;abort?():unknown}) {
+    const id=e.toolCallId;
+    if(typeof id!=="string") return;
+    if(e.type==="tool_execution_start" && typeof e.toolName==="string" && e.args!==undefined) {
+      const key=fingerprint([e.toolName,e.args]);
+      if(key && this.pendingTools.size<128) this.pendingTools.set(id,key);
+    }
+    if(e.type!=="tool_execution_end") return;
+    const request=this.pendingTools.get(id);
+    this.pendingTools.delete(id);
+    const key=request && e.isError===true && e.result!==undefined && fingerprint([request,e.result]);
+    if(!key) { this.lastFailure=undefined; return; }
+    const prior=this.lastFailure;
+    if(prior?.turn===this.turns) return;
+    const count=prior?.key===key && prior.turn+1===this.turns ? prior.count+1 : 1;
+    this.lastFailure={key,turn:this.turns,count};
+    if(count===3) {
+      this.activity("loop_warning");
+      void Promise.resolve().then(()=>session.steer?.("Three consecutive identical tool failures. Change approach within existing permissions, request help, or report blocked. Do not repeat this call.")).catch(()=>{});
+    }
+    if(count>=5 && !this.stalled) {
+      this.stalled=true;
+      this.activity("loop_blocked");
+      void Promise.resolve().then(()=>session.abort?.()).catch(()=>{});
+    }
+  }
   private readonly onActivity?: (event: { kind: string; at?: string; detail?: string }) => void;
   text = "";
   turns = 0;
@@ -50,9 +91,10 @@ export class SessionOutput {
 
   budgetReached = false;
 
-  subscribe(session: { subscribe?(receive: (event: unknown) => void): () => void; abortRetry?(): void; abort?(): unknown }, limit = Infinity): () => void {
+  subscribe(session: { subscribe?(receive: (event: unknown) => void): () => void; abortRetry?(): void; abort?(): unknown; steer?(s:string):unknown }, limit = Infinity): () => void {
     return session.subscribe?.(event => {
       this.receive(event);
+      if (event && typeof event==="object") this.detectLoop(event as Record<string,unknown>,session);
       const turn = event as {type?:string; message?:{stopReason?:string}} | undefined;
       if (turn?.type === "turn_end" && this.turns >= limit && turn.message?.stopReason === "toolUse") {
         this.budgetReached = true;
@@ -174,6 +216,7 @@ export class SessionOutput {
 
   answer(): string {
     const detail = this.describeFailure();
+    if (this.stalled) throw new Error("Blocked: repeated identical tool failures");
     if (this.failed) throw new Error("Assistant turn failed" + (detail ? ": " + detail : ""));
     if (!this.text.trim()) throw new Error("Assistant returned an empty response" + (detail ? ": " + detail : ""));
     return this.text;

@@ -522,7 +522,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
       label: "Send Agent Message",
       description: "Send a formal memo to a peer worker/task, planner, reviewer, or orchestrator. Messages are persisted in the run mailroom with thread/audit metadata.",
       parameters: Type.Object({
-        to: Type.String({ description: "Recipient, e.g. task:T2, worker:T2, planner, reviewer, orchestrator, all" }),
+        to: Type.String({ description: "Recipient: task:T2, worker:T2, planner, reviewer, orchestrator, all. Only after explicit mutual link: run:<runId>/worker:<id> for a peer memo (no CC)." }),
         body: Type.String({ description: "Message body" }),
         subject: Type.Optional(Type.String({ description: "Short subject" })),
         kind: Type.Optional(Type.String({ description: "memo | request | response | escalation | decision | broadcast" })),
@@ -538,6 +538,12 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
         const replyTo = typeof params.replyTo === "string" && params.replyTo.trim() ? params.replyTo.trim() : undefined;
         const kind = typeof params.kind === "string" && (kinds as readonly string[]).includes(params.kind)
           ? params.kind as AgentMessageKind : replyTo ? "response" : "memo";
+        const target=typeof params.to==="string" ? params.to.trim() : "";
+        if (target.startsWith("run:")) {
+          if (kind!=="memo" || replyTo || (Array.isArray(params.cc) && params.cc.length)) throw new Error("Use a direct memo without CC or replyTo; correlate via threadId");
+          const memo=await bus.sendPeer({from:sender,to:target,body,taskId,threadId:typeof params.threadId==="string"?params.threadId:undefined});
+          return {content:[{type:"text",text:"Peer run accepted memo; thread "+memo.threadId}],details:{messageId:memo.id,threadId:memo.threadId}};
+        }
         const message = bus.send({
           from: sender,
           to: typeof params.to === "string" && params.to.trim() ? params.to.trim() : "orchestrator",

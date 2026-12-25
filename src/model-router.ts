@@ -240,6 +240,9 @@ export function workerKind(text: string): TaskKind {
   if (/架构|重构|跨模块|\b(?:refactor|architecture|redesign)\b/i.test(text)) return "refactor";
   if (/测试|用例|\b(?:tests?|specs?)\b/i.test(text)) return "testing";
   if (/文档|错别字|注释|拼写|\b(?:docs?|readme|documentation|typos?)\b/i.test(text)) return "documentation";
+  if (/\b(?:android|kotlin|gradle)\b|安卓|\.kt\b/i.test(text)) return "android";
+  if (/\blinux kernel\b|内核|\bkconfig\b/i.test(text)) return "kernel";
+  if (/\btypescript\b|\.tsx?\b/i.test(text)) return "typescript";
   return "implementation";
 }
 
@@ -503,7 +506,7 @@ export function selectTier(input: TaskRoutingInput, config: ConductorConfig): Ti
     if (["planning", "goal-review", "merge", "arbiter"].includes(kind)) {
       score = Math.max(score, 2);
       reasons.push(`task kind ${kind} requires strong tier`);
-    } else if (["implementation", "refactor", "general", "documentation", "testing", "debugging"].includes(kind)) {
+    } else if (["implementation", "android", "kernel", "typescript", "refactor", "general", "documentation", "testing", "debugging"].includes(kind)) {
       score = Math.max(score, 1);
     } else {
       reasons.push(`unknown task kind ${kind} defaults to standard`);
