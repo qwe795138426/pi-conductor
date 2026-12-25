@@ -252,7 +252,8 @@ export function cleanupLockPath(root: string): string {
   const canonical = (() => {
     try { return realpathSync(root); } catch { return path.resolve(root); }
   })();
-  const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+  const uid = process.getuid?.() ?? 0;
+  const hash = createHash("sha256").update(`${uid}:${canonical}`).digest("hex").slice(0, 24);
   return path.join(tmpdir(), `pi-conductor-cleanup-${hash}.lock`);
 }
 
