@@ -86,10 +86,15 @@ export async function runReviewCheck(cwd:string, check:Check, signal?:AbortSigna
   const dir=check.directory ? relative(check.directory) : ".";
   // Some merged-/usr systems keep the ELF interpreter in /usr/lib64.
   const lib64Target = existsSync("/lib64") && realpathSync("/lib64") === "/usr/lib64" ? "usr/lib64" : "usr/lib";
+  // setup-node, nvm and portable Pi can run outside /usr. Expose only the
+  // running executable, never its host prefix, HOME or inherited PATH.
+  const node = !git && process.release.name === "node" ? realpathSync(process.execPath) : undefined;
+  const runtime = node && node !== "/usr/bin/node" ? ["--ro-bind",node,"/runtime/node"] : [];
   const args=["--unshare-all","--unshare-user","--disable-userns","--new-session","--die-with-parent","--clearenv",
     "--ro-bind","/usr","/usr", "--symlink","usr/bin","/bin", "--symlink","usr/lib","/lib", "--symlink",lib64Target,"/lib64",
     "--proc","/proc","--dev","/dev","--tmpfs","/tmp","--ro-bind",root,"/work",
-    "--setenv","HOME","/tmp","--setenv","PATH","/usr/bin:/bin","--setenv","CI","true","--setenv","LANG","C.UTF-8",
+    ...runtime,
+    "--setenv","HOME","/tmp","--setenv","PATH",runtime.length ? "/runtime:/usr/bin:/bin" : "/usr/bin:/bin","--setenv","CI","true","--setenv","LANG","C.UTF-8",
     "--setenv","npm_config_offline","true","--setenv","npm_config_update_notifier","false","--setenv","GIT_OPTIONAL_LOCKS","0",
     "--setenv","GIT_CONFIG_NOSYSTEM","1","--setenv","GIT_TERMINAL_PROMPT","0",
     ...(git?gitMount(root):[]),"--chdir","/work/"+dir,"--",...argv];

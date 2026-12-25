@@ -19,6 +19,8 @@ jobs:
       - run: npm install --ignore-scripts
       - run: npm run typecheck
       - run: node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts
+      - if: runner.os != 'Linux'
+        run: node --test --test-timeout=30000 --test-name-pattern="portable" tests/control.test.ts tests/resources.test.ts
       - if: runner.os == 'Linux'
         run: |
           git config --global user.name CI
