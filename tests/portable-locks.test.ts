@@ -9,6 +9,26 @@ import {
   tryAcquirePortableLockSync,
 } from "../src/core/portable-locks.ts";
 
+test("portable owner requires matching boot and namespace before treating a PID as recycled", {skip:process.platform!=="linux"}, t=>{
+  const root=mkdtempSync(path.join(tmpdir(),"pi-conductor-owner-"));
+  t.after(()=>fs.rmSync(root,{force:true,recursive:true}));
+  const lock=path.join(root,"slot.lock"), file=path.join(lock,"owner.json");
+  const first=tryAcquirePortableLockSync(lock)!;
+  t.after(()=>first.release());
+  const record=readPortableOwner(lock)!;
+  if(!record.processStamp) return t.skip("process identity unavailable");
+  for(const processStamp of [undefined,"broken",record.processStamp.replace(/:\d+:\d+$/,":0:1"),record.processStamp]) {
+    writeFileSync(file,JSON.stringify({...record,processStamp}));
+    assert.equal(isPortableLockHeld(lock),true);
+  }
+  writeFileSync(file,JSON.stringify({...record,processStamp:record.processStamp+":0"}));
+  assert.equal(isPortableLockHeld(lock),true);
+  writeFileSync(file,JSON.stringify({...record,processStamp:record.processStamp.replace(/:\d+$/,":1")}));
+  assert.equal(isPortableLockHeld(lock),false);
+  const next=tryAcquirePortableLockSync(lock)!;
+  assert.notEqual(next.token,record.token);next.release();
+});
+
 test("portable lock is exclusive, heartbeat-aware and releases cleanly", () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-conductor-portable-"));
   const lock = path.join(root, "slot.lock");

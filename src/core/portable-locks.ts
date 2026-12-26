@@ -22,6 +22,7 @@ export interface PortableOwner {
   token: string;
   startedAt: number;
   heartbeatAt: number;
+  processStamp?: string;
   data?: Record<string, unknown>;
 }
 
@@ -61,6 +62,28 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+// A live PID may have been recycled. Compare start ticks only within the
+// same boot and PID namespace; an unreadable /proc is never proof of death.
+function processStamp(pid:number):string|undefined {
+  if(process.platform!=="linux") return;
+  try {
+    const boot=readFileSync("/proc/sys/kernel/random/boot_id","utf8").trim();
+    const namespace=statSync("/proc/"+pid+"/ns/pid").ino;
+    const raw=readFileSync("/proc/"+pid+"/stat","utf8");
+    const start=raw.slice(raw.lastIndexOf(") ")+2).split(" ")[19];
+    if(/^[0-9a-f-]{36}$/.test(boot) && namespace && /^\d+$/.test(start)) return boot+":"+namespace+":"+start;
+  } catch { /* unavailable */ }
+}
+
+const ownStamp=processStamp(process.pid);
+function ownerAlive(owner:PortableOwner) {
+  if(!isProcessAlive(owner.pid)) return false;
+  const stamp=owner.processStamp;
+  if(!stamp || !/^[a-f0-9-]{36}:\d+:\d+$/.test(stamp)) return true;
+  const current=processStamp(owner.pid);
+  return !current || current===stamp || current.slice(0,current.lastIndexOf(":"))!==stamp.slice(0,stamp.lastIndexOf(":"));
+}
+
 export function readPortableOwner(dir: string): PortableOwner | undefined {
   try {
     const raw = JSON.parse(readFileSync(ownerFile(dir), "utf8")) as Partial<PortableOwner>;
@@ -68,6 +91,7 @@ export function readPortableOwner(dir: string): PortableOwner | undefined {
     if (!Number.isSafeInteger(raw.pid) || typeof raw.token !== "string" || !raw.token) return undefined;
     return {
       pid: raw.pid!,
+      processStamp: typeof raw.processStamp==="string" ? raw.processStamp : undefined,
       token: raw.token,
       startedAt: typeof raw.startedAt === "number" ? raw.startedAt : 0,
       heartbeatAt: typeof raw.heartbeatAt === "number" ? raw.heartbeatAt : 0,
@@ -84,7 +108,7 @@ function retire(dir:string):void {
   // Never recursively remove unknown entries in a shared temporary directory.
   try {
     const owner=readPortableOwner(moved);
-    if(owner && !isProcessAlive(owner.pid)) unlinkSync(ownerFile(moved));
+    if(owner && !ownerAlive(owner)) unlinkSync(ownerFile(moved));
     rmdirSync(moved);
   } catch { /* leave unknown files quarantined */ }
 }
@@ -108,7 +132,7 @@ function staleReason(dir: string, now: number, staleMs: number): boolean {
         after.mtimeMs===st.mtimeMs && !existsSync(ownerFile(dir));
     } catch { return false; }
   }
-  return !isProcessAlive(owner.pid);
+  return !ownerAlive(owner);
 }
 
 export function isPortableLockHeld(dir: string, staleMs = DEFAULT_STALE_MS): boolean {
@@ -205,6 +229,7 @@ export function tryAcquirePortableLockSync(
       const now = Date.now();
       const owner: PortableOwner = {
         pid: process.pid,
+        processStamp:ownStamp,
         token: randomUUID(),
         startedAt: now - Math.round(process.uptime() * 1000),
         heartbeatAt: now,

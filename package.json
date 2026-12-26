@@ -42,6 +42,7 @@
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check:install": "node scripts/check-install.mjs",
+    "soak": "node scripts/soak.mjs",
     "check": "npm run typecheck && npm test"
   },
   "pi": {
