@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,readdirSync} from 'node:fs';
+import {mkdirSync,readdirSync,realpathSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {defaultConfig} from '../src/config.ts';
 import {listenControl,sendControl} from '../src/core/control.ts';
@@ -30,7 +30,7 @@ test('workspace event stream, privacy, live control, clean teardown and stale pa
   const before=process.env.PI_CONDUCTOR_DASHBOARD;
   process.env.PI_CONDUCTOR_DASHBOARD='1';
   t.after(()=>{if(before===undefined)delete process.env.PI_CONDUCTOR_DASHBOARD;else process.env.PI_CONDUCTOR_DASHBOARD=before;});
-  const [cwd,other,agentDir]=['workspace','other','agent'].map(x=>path.join(tmp.dir,x));
+  const [cwd,other,agentDir]=['workspace','other','agent'].map(x=>path.join(realpathSync(tmp.dir),x));
   for(const d of [cwd,other,agentDir])mkdirSync(d,{mode:0o700});
   const host=new Orchestrator({cwd,agentDir,config:defaultConfig()});
   const active:{boards:Board[]}={boards:[]};
