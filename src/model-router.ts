@@ -131,6 +131,8 @@ export function isModelExcluded(model: Pick<ModelDescriptor, "provider" | "id">,
 }
 
 export function isModelAllowed(model: Pick<ModelDescriptor, "provider" | "id">, config: ConductorConfig): boolean {
+  const pool=config.routing.pool;
+  if (pool && !pool.some(pattern=>matchesAccess(model,pattern))) return false;
   const include = config.routing.include ?? [];
   if (include.length > 0 && !include.some((pattern) => matchesAccess(model, pattern))) return false;
   const providerInclude = config.routing.providerInclude?.[model.provider];

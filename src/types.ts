@@ -137,6 +137,8 @@ export interface RoutingConfig {
   exclude: string[];
   /** Optional allow-list; when non-empty only matching models are auto-selected. */
   include?: string[];
+  /** Additional, non-empty project boundary. Also applies during fallback. */
+  pool?: string[];
   /** Per-model thinking overrides keyed by provider/model, model id, provider, or glob. */
   modelThinking?: Record<string, ThinkingLevel>;
   modelTiers?: Record<string, TierName>;
@@ -218,6 +220,8 @@ export interface ConfigSources {
   defaults: string;
   user?: string;
   project?: string;
+  profile?: string;
+  binding?: string;
 }
 
 export interface LoadedConfig {

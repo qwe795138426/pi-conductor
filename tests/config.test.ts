@@ -107,6 +107,23 @@ test("config precedence is project > user > defaults with deep merge", () => {
   }
 });
 
+test("project selection refuses invalid names, empty pools and attempts to override the bound pool",t=>{
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const cwd=tmp.dir,agentDir=path.join(cwd,"agent"),dir=path.join(agentDir,"pi-conductor.d");
+  mkdirSync(dir,{recursive:true});mkdirSync(path.join(cwd,".pi"));
+  const local=path.join(cwd,".pi/pi-conductor.json");
+  const load=()=>loadConfig({cwd,agentDir,projectTrusted:true});
+  for(const value of [{profile:"../outside"},{profile:"absent"},{routing:{pool:[]}}]){
+    writeFileSync(local,JSON.stringify(value));assert.throws(load,/invalid|profile/i);
+  }
+  writeFileSync(path.join(dir,"safe.json"),JSON.stringify({routing:{pool:["local/*"]}}));
+  writeFileSync(path.join(agentDir,"pi-conductor.projects.json"),JSON.stringify({[cwd]:"safe"}));
+  writeFileSync(local,JSON.stringify({routing:{pool:["*"]}}));assert.throws(load,/conflicting/i);
+  assert.deepEqual(loadConfig({cwd,agentDir}).config.routing.pool,["local/*"]);
+  writeFileSync(local,JSON.stringify({profile:"unavailable",routing:{include:["local/pro"]}}));
+  assert.deepEqual(load().config.routing.include,["local/pro"]);
+});
+
 test("untrusted project config is skipped", () => {
   const temp = makeTempDir();
   try {

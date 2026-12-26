@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, lstatSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -37,7 +37,7 @@ export interface LoadConfigOptions {
   env?: EnvRecord;
   userConfigPath?: string;
   projectConfigPath?: string;
-  /** When false, project-local config is not read. Defaults to reading it. */
+  /** Read project-local config only with explicit trust. */
   projectTrusted?: boolean;
 }
 
@@ -75,6 +75,7 @@ const ROUTING_KEYS = [
   "priority",
   "exclude",
   "include",
+  "pool",
   "modelThinking",
   "modelTiers",
   "providerInclude",
@@ -511,6 +512,8 @@ export function validateConfigObject(
       if ("priority" in value.routing) checkStringArray(value.routing.priority, "routing.priority", issues);
       if ("exclude" in value.routing) checkStringArray(value.routing.exclude, "routing.exclude", issues);
       if ("include" in value.routing) checkStringArray(value.routing.include, "routing.include", issues);
+      if ("pool" in value.routing && (!isStringArray(value.routing.pool) || !value.routing.pool.length))
+        issues.push("routing.pool: expected a non-empty model/provider pattern array");
       if ("providerInclude" in value.routing) {
         if (!isPlainObject(value.routing.providerInclude)) {
           issues.push("routing.providerInclude: expected an object");
@@ -760,6 +763,50 @@ export function resolveProjectConfigPath(options: LoadConfigOptions = {}): strin
  * config; both are validated before merging so error messages point at the
  * file that caused the problem.
  */
+export class ProjectSelectionError extends ConfigValidationError {}
+
+function workspaceKey(dir:string):string {
+  let key=path.resolve(dir);
+  try { key=realpathSync(key); } catch { /* offline workspace */ }
+  return process.platform==="win32" ? key.toLowerCase() : key;
+}
+
+// Bindings live outside repositories and never grant project or MCP trust.
+// Only exact roots match: a home directory must not authorize its descendants.
+function boundProfile(options:LoadConfigOptions) {
+  const file=path.join(resolveAgentDir(options),"pi-conductor.projects.json");
+  const errors:string[]=[];
+  const table=readConfigFile(file,errors);
+  if(errors.length) throw new ProjectSelectionError([file+": invalid workspace bindings"]);
+  if(table===undefined) return;
+  if(!isPlainObject(table)) throw new ProjectSelectionError([file+": expected absolute directory → profile map"]);
+  const root=workspaceKey(options.cwd ?? (options.env ?? process.env).PASEO_AGENT_CWD ?? process.cwd());
+  let match:{name:string;file:string}|undefined;
+  for (const [dir,name] of Object.entries(table)) {
+    if(!path.isAbsolute(dir)) throw new ProjectSelectionError([file+": expected absolute workspace paths"]);
+    if(workspaceKey(dir)!==root) continue;
+    if(match || typeof name!=="string") throw new ProjectSelectionError([file+": invalid or ambiguous workspace binding"]);
+    match={name,file};
+  }
+  return match;
+}
+
+function readProfile(agent:string,name:unknown) {
+  if(typeof name!=="string" || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}$/.test(name))
+    throw new ProjectSelectionError(["Invalid project profile name"]);
+  const dir=path.join(agent,"pi-conductor.d");
+  const file=path.join(dir,name+".json");
+  try {
+    if(!lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) throw new Error();
+    const raw=readConfigFile(file,[]);
+    if(!isPlainObject(raw)) throw new Error();
+    validateConfigObject(raw,{source:file,partial:true});
+    return {file,raw};
+  } catch {
+    throw new ProjectSelectionError([file+": missing, redirected or invalid profile; routing disabled"]);
+  }
+}
+
 export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const userConfigPath = resolveUserConfigPath(options);
   // Fail closed: project-local config is only honored when the caller explicitly
@@ -771,20 +818,45 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const rawUser = readConfigFile(userConfigPath, issues);
   if (rawUser !== undefined) validateConfigObject(rawUser, { source: userConfigPath, partial: true });
 
+  const binding=boundProfile(options);
   const rawProject = projectTrusted ? readConfigFile(projectConfigPath, issues) : undefined;
-  if (rawProject !== undefined) validateConfigObject(rawProject, { source: projectConfigPath, partial: true });
+  const selector=isPlainObject(rawProject) ? rawProject.profile : undefined;
+  const name=binding?.name ?? selector;
+  const profile=name===undefined ? undefined : readProfile(resolveAgentDir(options),name);
+  if (isPlainObject(rawProject)) delete rawProject.profile;
+  if (rawProject !== undefined) {
+    try { validateConfigObject(rawProject, { source: projectConfigPath, partial: true }); }
+    catch(error) {
+      if(profile || (isPlainObject(rawProject) && isPlainObject(rawProject.routing) && "pool" in rawProject.routing))
+        throw new ProjectSelectionError([projectConfigPath+": invalid project policy; routing disabled"]);
+      throw error;
+    }
+  }
 
   if (issues.length > 0) {
     throw new ConfigValidationError(issues);
   }
 
   let merged: unknown = mergeConfig(DEFAULT_CONFIG, rawUser);
+  merged = mergeConfig(merged, profile?.raw);
   merged = mergeConfig(merged, rawProject);
   const config = resolveEffectiveConfig(
     validateConfigObject(merged, { source: "merged config" }) as unknown as ConductorConfig,
   );
 
+  // A project cannot undo a profile's pool, nor remove global deny rules.
+  const denied=new Set(config.routing.exclude);
+  for (const layer of [rawUser,profile?.raw]) {
+    if (!isPlainObject(layer) || !isPlainObject(layer.routing)) continue;
+    const {pool,exclude}=layer.routing;
+    if(isStringArray(exclude)) for(const item of exclude) denied.add(item);
+    if(isStringArray(pool) && JSON.stringify(pool)!==JSON.stringify(config.routing.pool))
+      throw new ProjectSelectionError(["Conflicting routing.pool; use routing.include to narrow the selected pool"]);
+  }
+  config.routing.exclude=[...denied];
   const sources: ConfigSources = {
+    ...(profile ? {profile:profile.file} : {}),
+    ...(binding ? {binding:binding.file} : {}),
     defaults: "built-in defaults",
     user: rawUser === undefined ? "not found" : userConfigPath,
     project: !projectTrusted ? "skipped (untrusted project)" : rawProject === undefined ? "not found" : projectConfigPath,

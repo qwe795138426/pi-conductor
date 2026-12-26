@@ -4,7 +4,7 @@ import path from "node:path";
 import { Type } from "typebox";
 
 import { parseCommand, sendControl } from "./core/control.ts";
-import { defaultConfig, loadConfig } from "./config.ts";
+import { defaultConfig, loadConfig, ProjectSelectionError } from "./config.ts";
 import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
 import { createToolProgressReporter, startHeartbeat } from "./progress.ts";
 import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
@@ -83,7 +83,7 @@ function safeLoadConfig(cwd: string, projectTrusted?: boolean, agentDir?: string
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // A broken trusted project config must not disable a valid user-level config.
-    if (projectTrusted === true) {
+    if (projectTrusted === true && !(error instanceof ProjectSelectionError)) {
       try {
         const loaded = loadConfig({ cwd, agentDir, projectTrusted: false });
         return { loaded, error: `${message}\n(project config skipped; using user-level config)` };
@@ -165,9 +165,10 @@ export interface ConductorExtensionOptions {
 
 export default function piConductor(pi: ExtensionApiLike, extensionOptions: ConductorExtensionOptions = {}): void {
   const initialCwd = resolveEnvironmentCwd();
-  let loadedState = safeLoadConfig(initialCwd);
+  let loadedState = safeLoadConfig(initialCwd,false,extensionOptions.orchestrator?.agentDir);
   let config: ConductorConfig = loadedState.loaded.config;
   let configError = loadedState.error;
+  let sessionStarted=false;
 
   const orchestrator: Orchestrator =
     extensionOptions.orchestrator ??
@@ -184,7 +185,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     return result.loaded.config.budgets;
   });
 
-  function liveProgress(onUpdate?: (value: unknown) => void) {
+  function liveProgress(orchestrator:Orchestrator,onUpdate?: (value: unknown) => void) {
     const progress = createToolProgressReporter({ onUpdate });
     let lastProgress: RunProgressUpdate | undefined;
     const reportProgress = (update: RunProgressUpdate) => {
@@ -207,9 +208,15 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   let widget: { update: (snapshot: TuiSnapshot) => void; close: () => void } | undefined;
   let dashboard: ConductorDashboard | undefined;
 
-  const runContexts = new Map<string, ExtensionContextLike>();
-  orchestrator.setGateApprover(async (request) => {
-    const owner = request.runId ? runContexts.get(request.runId) : undefined;
+  function attach(ownerRun:Orchestrator) {
+    const runContexts = new Map<string, ExtensionContextLike>();
+    ownerRun.onEvent(event=>{
+      if (event.type==="run_started" && event.runId && activeCtx) runContexts.set(event.runId,activeCtx);
+      if (event.type==="run_finished" && event.runId) runContexts.delete(event.runId);
+      if (ownerRun===orchestrator) refreshWidget();
+    });
+    ownerRun.setGateApprover(async (request) => {
+      const owner = request.runId ? runContexts.get(request.runId) : undefined;
     const ui = owner?.hasUI === false ? undefined : owner?.ui;
     if (ui?.confirm) {
       const ok = await Promise.resolve(
@@ -222,7 +229,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       return { approved: Boolean(ok), approver: "user" };
     }
     return { approved: false, reason: "no interactive UI available for approval gate" };
-  });
+    });
+  }
+  attach(orchestrator);
 
   function readLatestRunState(): { mode: "goal" | "team"; state: GoalState | TeamState } | undefined {
     const latest = orchestrator.listRuns(1)[0];
@@ -279,11 +288,48 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     }
   }
 
-  orchestrator.onEvent(event => {
-    if (event.type === "run_started" && event.runId && activeCtx) runContexts.set(event.runId, activeCtx);
-    if (event.type === "run_finished" && event.runId) runContexts.delete(event.runId);
-    refreshWidget();
-  });
+  type Scope={owner:Orchestrator; state:typeof loadedState};
+  const projects=new Map<string,Scope>();
+  const canonical=(cwd:string)=>{try{return realpathSync(cwd);}catch{return path.resolve(cwd);}};
+  function scopeFor(cwd:string,ctx?:ExtensionContextLike):Scope {
+    const root=canonical(cwd);
+    if(root===canonical(orchestrator.cwd)) return {owner:orchestrator,state:loadedState};
+    const existing=projects.get(root);
+    if(existing) return existing;
+    // Explicit alternate targets inherit neither the host's project file nor
+    // its trust. User-owned exact directory bindings work even in headless RPC.
+    const state=safeLoadConfig(root,false,orchestrator.agentDir);
+    if(extensionOptions.orchestrator && !sessionStarted && !state.loaded.sources.profile && !state.error &&
+       !loadedState.loaded.sources.profile) return {owner:orchestrator,state};
+    if(projects.size>=24) {
+      const idle=[...projects].find(([,scope])=>!scope.owner.listActiveRuns().length);
+      if(!idle) throw new Error("Too many active project scopes");
+      projects.delete(idle[0]);
+    }
+    const owner=createOrchestrator({cwd:root,agentDir:orchestrator.agentDir,config:state.loaded.config,
+      registry:(ctx ?? activeCtx)?.modelRegistry as never});
+    if (!state.loaded.config.routing.recordDecisions) owner.getRouter().setRoutingLogPath(undefined);
+    owner.setBudgetLoader(dir=>loadConfig({cwd:dir,agentDir:owner.agentDir,projectTrusted:false}).config.budgets);
+    attach(owner);
+    const scope={owner,state};
+    projects.set(root,scope);
+    return scope;
+  }
+
+  function register(definition:Omit<ToolDefinitionLike,"execute"> & {
+    execute:(scope:Scope,...args:Parameters<ToolDefinitionLike["execute"]>)=>Promise<ToolResultLike>
+  }) {
+    pi.registerTool?.({...definition,async execute(...args) {
+      const [,params,,,ctx]=args;
+      try {
+        const scope=scopeFor(toolCwd(ctx ?? activeCtx,params.cwd),ctx);
+        if (scope.state.error && !scope.state.loaded.userConfigPath &&
+            !["conductor_doctor","conductor_control","conductor_status","conductor_runs"].includes(definition.name))
+          return errorResult(scope.state.error);
+        return await definition.execute(scope,...args);
+      } catch(error) {return errorResult(error);}
+    }});
+  }
 
   function setActiveContext(ctx: ExtensionContextLike): void {
     activeCtx = ctx;
@@ -292,7 +338,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   function applyLoadedConfig(ctx: ExtensionContextLike): void {
     const cwd = resolveContextCwd(ctx);
     const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() === true : false;
-    loadedState = safeLoadConfig(cwd, trusted);
+    if ([...projects.values()].some(p=>p.owner.listActiveRuns().length)) throw new Error("Cannot replace active project configurations");
+    if(orchestrator.listActiveRuns().length) throw new Error("Cannot replace configuration during active runs");
+    projects.clear();
+    sessionStarted=true;
+    loadedState = safeLoadConfig(cwd, trusted,orchestrator.agentDir);
     config = loadedState.loaded.config;
     configError = loadedState.error;
     orchestrator.setCwd(cwd);
@@ -304,7 +354,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         : undefined,
     );
     if (!config.routing.recordDecisions) orchestrator.getRouter().setRoutingLogPath(undefined);
-    virtualModels = registerVirtualModels(pi, config, orchestrator.getRouter());
+    if (!virtualModels.registered.length) virtualModels = registerVirtualModels(pi, config, orchestrator.getRouter());
     refreshWidget();
   }
 
@@ -317,6 +367,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     "routing",
     "runs",
     "config",
+    "profile",
+    "reload",
     "capabilities",
     "goal",
     "team",
@@ -349,6 +401,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             "  routing [limit]                    show recent routing decisions",
             "  runs [limit]                       list goal/team runs under artifacts root",
             "  config                             print merged effective config",
+            "  profile                            show config sources and model pool",
+            "  reload                             reload project policies while idle",
             "  capabilities [role] [phase]        show resolved role policy/capabilities",
             "  goal <goal text>                   run goal mode with planner/worker/reviewer pipeline",
             "  team <tasks-json|path>             run team mode from a task graph JSON array or file",
@@ -367,6 +421,17 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         return;
       }
 
+      if (subcommand==="reload") {
+        try {
+          applyLoadedConfig(ctx);
+          notify(configError ?? "Project configuration reloaded",configError ? "warning" : "info");
+        } catch (error) { notify(String(error),"error"); }
+        return;
+      }
+      if (subcommand==="profile") {
+        notify(JSON.stringify({sources:loadedState.loaded.sources,pool:config.routing.pool ?? null,include:config.routing.include,exclude:config.routing.exclude,warning:configError},null,2));
+        return;
+      }
       if (subcommand === "config") {
         try {
           notify(JSON.stringify(orchestrator.configForRun(resolveContextCwd(ctx)), null, 2));
@@ -605,19 +670,19 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   });
 
   if (typeof pi.registerTool === "function") {
-    pi.registerTool({
+    register({
       name: "conductor_doctor",
       label: "Conductor Doctor",
       description: "Inspect local workspace, model pools and runtime availability without sending prompts.",
       parameters: Type.Object({cwd:workspaceDirectory}),
-      async execute(_id, params, _signal, _update, ctx) {
+      async execute({owner:orchestrator,state}, _id, params, _signal, _update, ctx) {
         let cwd: string;
         try { cwd = toolCwd(ctx, params.cwd); } catch (error) { return errorResult(error); }
         const registry = (ctx ?? activeCtx)?.modelRegistry as { runtime?: unknown } | undefined;
         const pools: Record<string, string | null> = {};
         for (const tier of ["fast", "standard", "strong"] as const) {
           try {
-            const model = await router.resolveModelForTier(tier, { registry: registry as never });
+            const model = await orchestrator.getRouter().resolveModelForTier(tier, { registry: registry as never });
             pools[tier] = model.provider + "/" + model.id;
           } catch { pools[tier] = null; }
         }
@@ -627,9 +692,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, encoding: "utf8" }).stdout?.trim() === "true",
           flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
           lockBackend: process.platform === "linux" ? "flock+portable" : "portable",
-          budgets: orchestrator.configForRun(cwd).budgets,
-          configWarning: Boolean(configError), hostRuntimeExposed: Boolean(registry?.runtime), pools,
-          observedModels: Object.keys(router.getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
+          budgets: state.error ? state.loaded.config.budgets : orchestrator.configForRun(cwd).budgets,
+          configSources:state.loaded.sources, pool:state.loaded.config.routing.pool ?? null,
+          configWarning: Boolean(state.error), routingDisabled:!!state.error && !state.loaded.userConfigPath, hostRuntimeExposed: Boolean(registry?.runtime), pools,
+          observedModels: Object.keys(orchestrator.getRouter().getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           concurrency: orchestrator.getRateLimiter().concurrencySnapshot(),
           resources: orchestrator.resources.snapshot(), maintenance: orchestrator.maintenance,
           providerConnectivity: "untested", mcpConnectivity: "untested",
@@ -637,25 +703,25 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };
       },
     });
-    pi.registerTool({
+    register({
       name: "conductor_route_preview",
       label: "Conductor Route Preview",
       description: "Preview a fresh task route using current model availability and history. No inference or routing log writes.",
-      parameters: Type.Object({ description: Type.String(), role: Type.Optional(Type.String()), risk: Type.Optional(Type.String()) }),
-      async execute(_id, params, _signal, _update, ctx) {
+      parameters: Type.Object({ cwd: workspaceDirectory, description: Type.String(), role: Type.Optional(Type.String()), risk: Type.Optional(Type.String()) }),
+      async execute({owner:orchestrator,state}, _id, params, _signal, _update, ctx) {
         try {
           const role = typeof params.role === "string" ? params.role : "worker";
           const risk = params.risk;
           if (risk !== undefined && risk !== "low" && risk !== "medium" && risk !== "high") return errorResult("Invalid risk");
           if (typeof params.description !== "string" || !params.description.trim()) return errorResult("description is required");
-          const decision = await router.preview({role, risk, description:params.description, registry: ctx?.modelRegistry as never});
-          const details = {taskKind:decision.taskKind, tier:decision.tier, model:decision.model.ref, thinking:decision.thinkingLevel,
+          const decision = await orchestrator.getRouter().preview({role, risk, description:params.description, registry: ctx?.modelRegistry as never});
+          const details = {configSources:state.loaded.sources,pool:state.loaded.config.routing.pool ?? null,taskKind:decision.taskKind, tier:decision.tier, model:decision.model.ref, thinking:decision.thinkingLevel,
             clamped:decision.thinkingClamped, reasons:decision.reasons, signals:decision.signals};
           return {content:[{type:"text", text:JSON.stringify(details,null,2)}],details};
         } catch (error) { return errorResult(error); }
       },
     });
-    pi.registerTool({
+    register({
       name: "conductor_goal",
       label: "Conductor Goal",
       description:
@@ -674,9 +740,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         maxDurationMs: Type.Optional(Type.Number({ description: "Overall time limit in milliseconds" })),
         taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-runner timeout in milliseconds" })),
       }),
-      async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      async execute({owner:orchestrator,state}, _toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
-        const { progress, reportProgress, stopHeartbeat } = liveProgress(onUpdate);
+        const { progress, reportProgress, stopHeartbeat } = liveProgress(orchestrator,onUpdate);
         try {
           const goal = typeof params.goal === "string" ? params.goal.trim() : "";
           if (!goal) return errorResult("goal is required");
@@ -724,7 +790,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       },
     });
 
-    pi.registerTool({
+    register({
       name: "conductor_team",
       label: "Conductor Team",
       description:
@@ -745,9 +811,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         autoCommit: Type.Optional(Type.Boolean({ description: "Auto-commit worker changes inside worktrees" })),
         taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-worker timeout in milliseconds" })),
       }),
-      async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      async execute({owner:orchestrator,state}, _toolCallId, params, signal, onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
-        const { progress, reportProgress, stopHeartbeat } = liveProgress(onUpdate);
+        const { progress, reportProgress, stopHeartbeat } = liveProgress(orchestrator,onUpdate);
         try {
           if (!Array.isArray(params.tasks)) return errorResult("tasks must be an array");
           const cwd = toolCwd(ctx, params.cwd);
@@ -792,7 +858,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       },
     });
 
-    pi.registerTool({
+    register({
       name: "conductor_status",
       label: "Conductor Status",
       description: "Show pi-conductor status: active runs, recent runs, usage, routing, roles, and gates.",
@@ -801,7 +867,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         cwd: workspaceDirectory,
         runId: Type.Optional(Type.String({ description: "Optional active run id to inspect" })),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute({owner:orchestrator,state}, _toolCallId, params, _signal, _onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         try {
           refreshWidget();
@@ -813,7 +879,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             ...recentWork,
             ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5, cwd }),
             ...(active ? [`active run: ${active.runId} mode=${active.mode} paused=${active.controller.isPaused()} cancelled=${active.controller.isCancelled()}`] : []),
-            ...(dashboard ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
+            ...(dashboard && params.cwd===undefined ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
           ];
           return {
             content: [{ type: "text", text: lines.join("\n") }],
@@ -832,7 +898,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       },
     });
 
-    pi.registerTool({
+    register({
       name: "conductor_runs",
       label: "Conductor Runs",
       description: "List recent pi-conductor goal and team runs with status, task counts, and artifact locations.",
@@ -841,7 +907,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         cwd: workspaceDirectory,
         limit: Type.Optional(Type.Number({ description: "Maximum number of runs to list" })),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute({owner:orchestrator,state}, _toolCallId, params, _signal, _onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         try {
           const limit = parseNumberOption(params.limit, 20) ?? 20;
@@ -868,7 +934,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       },
     });
 
-    pi.registerTool({
+    register({
       name: "conductor_control",
       label: "Conductor Control",
       description: "Control an active goal/team, recover a saved Goal, or explicitly recover a Team checkpoint with resume-team/continue-team.",
@@ -888,7 +954,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         commit: Type.Optional(Type.Boolean({ description: "Opt in to scoped commits when resuming a saved paused goal" })),
         message: Type.Optional(Type.String({ description: "Steering message or cancel reason" })),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute({owner:orchestrator,state}, _toolCallId, params, _signal, _onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         try {
           const cwd = toolCwd(ctx, params.cwd);
@@ -903,7 +969,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             }
             const signal = _signal ?? ctx?.signal;
             if (signal?.aborted) return errorResult("Control request cancelled");
-            const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
+            const { progress, reportProgress, stopHeartbeat } = liveProgress(orchestrator,_onUpdate);
             try {
               const options = { cwd, signal, onProgress: _onUpdate ? reportProgress : undefined };
               const result = action === "resume-team" ? await orchestrator.resumeTeam(runId, options)
@@ -922,7 +988,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             }
           }
           if (action === "continue") {
-            const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
+            const { progress, reportProgress, stopHeartbeat } = liveProgress(orchestrator,_onUpdate);
             try {
               const result = await orchestrator.continueGoal(runId, {
                 cwd, signal: _signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
@@ -970,7 +1036,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           } else if (active) {
             return errorResult("Active run cwd mismatch; specify the matching runId");
           } else if (action === "resume" && runId) {
-            const { progress, reportProgress, stopHeartbeat } = liveProgress(_onUpdate);
+            const { progress, reportProgress, stopHeartbeat } = liveProgress(orchestrator,_onUpdate);
             try {
               const result = await orchestrator.resumePausedGoal(runId, {
                 cwd, signal, onProgress: typeof _onUpdate === "function" ? reportProgress : undefined, commit: params.commit === true,
@@ -1007,13 +1073,15 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   // While a conductor run is active, plain user messages are injected as steering
   // instead of waiting behind the long-running tool call.
   pi.on("input", (event, ctx) => {
-    const active = orchestrator.getActiveRun();
-    if (!active || orchestrator.listActiveRuns().length !== 1) return { action: "continue" };
+    const running=[orchestrator,...[...projects.values()].map(p=>p.owner)].flatMap(owner=>
+      owner.listActiveRuns().map(active=>({active,owner})));
+    if(running.length!==1) return { action:"continue" };
+    const [{active,owner}]=running;
     const record = (event ?? {}) as { text?: unknown; source?: unknown };
     if (record.source === "extension") return { action: "continue" };
     const text = typeof record.text === "string" ? record.text.trim() : "";
     if (!text || text.startsWith("/")) return { action: "continue" };
-    orchestrator.steerRun(text, active.runId);
+    owner.steerRun(text, active.runId);
     const ui = ctx?.ui ?? activeCtx?.ui;
     ui?.notify?.(`pi-conductor: steering queued for ${active.runId}`, "info");
     return { action: "handled" };
@@ -1029,7 +1097,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    for (const run of orchestrator.listActiveRuns()) orchestrator.cancelRun(run.runId, "host session shutdown");
+    for (const owner of [orchestrator,...[...projects.values()].map(p=>p.owner)])
+      for (const run of owner.listActiveRuns()) owner.cancelRun(run.runId, "host session shutdown");
+    projects.clear();
     widget?.close();
     widget = undefined;
     dashboard = undefined;

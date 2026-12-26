@@ -177,6 +177,43 @@ test("explicit cwd targets an unborn checkout for five concurrent readers or one
   } finally {host.cleanup();}
 });
 
+test("Paseo profiles isolate concurrent target pools and fallback, without transferring project trust",async t=>{
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const agent=path.join(tmp.dir,"agent");
+  const host=path.join(tmp.dir,"主 项目"), peer=path.join(tmp.dir,"other"), bad=path.join(tmp.dir,"bad");
+  for(const cwd of [host,peer,bad])mkdirSync(path.join(cwd,".pi"),{recursive:true});
+  const profiles=path.join(agent,"pi-conductor.d");
+  mkdirSync(profiles,{recursive:true});
+  const save=(file:string,obj:unknown)=>writeFileSync(file,JSON.stringify(obj));
+  save(path.join(agent,"pi-conductor.json"),{routing:{exclude:["b/blocked"]}});
+  save(path.join(agent,"pi-conductor.projects.json"),{[peer]:"remote",[bad]:"missing"});
+  save(path.join(profiles,"remote.json"),{routing:{pool:["b/*"],exclude:[]},budgets:{maxWaves:27}});
+  save(path.join(profiles,"primary.json"),{routing:{pool:["a/*"]},budgets:{maxWaves:19}});
+  for(const cwd of [host,peer])save(path.join(cwd,".pi/pi-conductor.json"),{profile:"primary",budgets:{maxIterations:4}});
+  const owner=createOrchestrator({cwd:host,agentDir:agent,config:defaultConfig()});
+  const {pi,tools,handlers,commands}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  const ctx={cwd:host,mode:"rpc",isProjectTrusted:()=>true,modelRegistry:new FakeRegistry([
+    fakeModel("a","mini"),fakeModel("b","blocked"),fakeModel("b","pro")])};
+  await handlers.get("session_start")![0]({},ctx);
+  const call=(name:string,cwd:string)=> (tools.get("conductor_"+name)!.execute as ToolExec)(
+    name,{cwd,description:"review code",role:"reviewer",risk:"high"},undefined,undefined,ctx);
+  const reports=await Promise.all(Array.from({length:12},(_,i)=>call("route_preview",i%2?peer:host)));
+  assert.deepEqual(reports.map(r=>r.details.model),Array.from({length:12},(_,i)=>i%2?"b/pro":"a/mini"));
+  const report=await call("doctor",peer);
+  assert.equal((report.details.budgets as ConductorConfig["budgets"]).maxWaves,27);
+  assert.equal((report.details.budgets as ConductorConfig["budgets"]).maxIterations,12);
+  assert.deepEqual(report.details.pool,["b/*"]);
+  assert.equal((await call("route_preview",bad)).isError,true);
+  assert.equal((await call("doctor",bad)).details.routingDisabled,true);
+  assert.deepEqual(owner.getConfig().routing.pool,["a/*"]);
+  save(path.join(profiles,"remote.json"),{routing:{pool:["no-such-source/*"]}});
+  await commands.get("conductor")!.handler("reload",ctx);
+  assert.equal((await call("route_preview",peer)).isError,true);
+  assert.equal((await call("route_preview",host)).details.model,"a/mini");
+  assert.equal(existsSync(owner.getRoutingLogPath()),false);
+});
+
 test("Paseo doctor and preview read live pools without logging or starting sessions", async () => {
   const temp = makeTempDir();
   try {
