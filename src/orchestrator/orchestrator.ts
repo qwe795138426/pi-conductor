@@ -382,8 +382,11 @@ export class Orchestrator {
     const at = event.at ?? this.now().toISOString();
     current.lastActivityAt = at;
     const lane=event.taskId ?? (event.role ? "@"+event.role : undefined);
-    if (lane && event.kind !== "progress") this.observe(runId,lane,event.kind ?? "activity");
+    if (lane && event.kind !== "progress" && event.kind !== "model_slow") this.observe(runId,lane,event.kind ?? "activity");
     if (event.kind === "model_response") current.lastModelResponseAt = at;
+    if ((event.kind==="first_response_stall" || event.kind==="stream_stall") && event.detail) {
+      this.router.recordStreamStall(event.detail);
+    }
     if (event.phase) current.phase = event.phase;
     if (event.taskId) current.taskId = event.taskId;
     if (event.message) current.message = event.message;
@@ -458,7 +461,9 @@ export class Orchestrator {
       try { callback?.(snapshot); } catch { /* UI disconnected */ }
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
-    const actions: Record<string,string> = {cooldown:"候选池冷却，等待最早恢复时间",nudge:"停滞提醒已发送",escalate:"停滞升级，等待人工检查",loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
+    const actions: Record<string,string> = {
+      model_slow:"等待模型首个有效响应已达 60 秒",first_response_stall:"首个响应超时，已中止生成",
+      stream_stall:"响应流静默超时，已中止生成",cooldown:"候选池冷却，等待最早恢复时间",nudge:"停滞提醒已发送",escalate:"停滞升级，等待人工检查",loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
     this.workFeeds.set(runId, event => {
       const action = actions[event.kind];
       if (!action) return;

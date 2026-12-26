@@ -168,6 +168,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       trustedMcpRoot: options.trustedMcpRoot,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
+      onStreamActivity: (kind,provider) => options.onActivity?.({role:"worker",taskId:request.task.id,kind,detail:provider}),
       rateLimiter: options.rateLimiter,
       signal: request.signal,
       capabilityOverrides: restricted ? {
@@ -283,6 +284,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       trustedMcpRoot: options.trustedMcpRoot,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
+      onStreamActivity: (kind,provider) => options.onActivity?.({role:"arbiter",taskId:request.taskId,kind,detail:provider}),
       rateLimiter: options.rateLimiter,
       signal: request.signal,
       capabilityOverrides: roleOverrideFor(options, "arbiter"),

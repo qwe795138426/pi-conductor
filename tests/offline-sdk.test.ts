@@ -24,6 +24,8 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     let refuseQuota = false;
     let reviewer403 = false;
     let refuseConcurrency = false;
+    let stall: "first"|"partial"|"afterWrite"|"review"|undefined;
+    const stalledModels: string[] = [];
     const prompts: string[] = [];
     const exposed:string[][]=[];
     const questions: string[] = [];
@@ -63,6 +65,15 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           });
           stream.push({type:"done",reason:"toolUse",message});
           stream.end();
+          return stream;
+        }
+        if (stall && index === (stall==="afterWrite"?2:stall==="review"?3:1)) {
+          // Never settle this stream or honour abort. A synthetic start is not content.
+          stream.push({type:"start",partial:{...message,content:[]}});
+          if(stall==="partial") stream.push({type:"thinking_delta",contentIndex:0,delta:"progress",partial:{...message,content:[]}});
+          stalledModels.push(model.id);
+          calls.pop();
+          stall=undefined;
           return stream;
         }
         if (refuseConcurrency && index === 2) {
@@ -218,6 +229,31 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
         assert.match(reviewLog,/额度耗尽.*换模型.*立即轮换/);
         assert.doesNotMatch(reviewLog,/insufficient_user_quota|免费模型/);
         assert.equal(reviewLog.match(/调用 · write/g)?.length,1);
+        for (const scenario of ["first","partial","review","afterWrite"] as const) {
+          const cfg=defaultConfig();
+          cfg.routing.pool=["offline-test/*"];
+          Object.assign(cfg.retry,{firstResponseTimeoutMs:150,streamIdleTimeoutMs:80,baseDelayMs:1});
+          const host=new Orchestrator({cwd,agentDir:path.join(cwd,"silent-"+scenario),config:cfg});
+          host.setRegistry(new ModelRegistry(runtime) as never);
+          calls.length=scenario==="partial"?0:1;
+          stall=scenario;
+          const run=scenario==="partial"
+            ? await host.runGoal({goal:"Write result.txt",taskTimeoutMs:4000})
+            : await host.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
+          const trace=readFileSync(path.join(run.runDir,"work.log"),"utf8");
+          assert.match(trace,scenario==="partial"?/响应流静默超时/:/首个响应超时/);
+          assert.equal(trace.match(/调用 · write/g)?.length,1,trace);
+          const old=stalledModels.at(-1)!;
+          assert.equal(host.getRouter().getModelHealthSnapshot()["offline-test/"+old]?.failures,1);
+          if(scenario==="afterWrite") {
+            assert.notEqual(run.state.status,"complete");
+            assert.equal(stalledModels.length,4);
+            assert.equal(calls.length,2,"no replay after a real write");
+          } else {
+            assert.equal(run.state.status,"complete",trace);
+            assert.notEqual(calls[scenario==="review"?3:1],old,"must rotate physical model");
+          }
+        }
         calls.length=1;
         refuseQuota=true;
         const rotated=await runner.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});

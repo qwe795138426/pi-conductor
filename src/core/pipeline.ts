@@ -77,7 +77,7 @@ export function dependencyNotes(cwd:string,ids:readonly string[],tasks:readonly 
 
 type Stage = "cooldown"|"waiting_resource"|"running"|"reviewing"|"publishing"|"recovering"|"replanning";
 interface Lane {
-  phase:Stage; since:number; last:number; activity?: "waiting_model"|"tool";
+  phase:Stage; since:number; last:number; activity?: "waiting_provider"|"waiting_model"|"tool";
   pending:Set<string>;
   intervention?: "nudge"|"escalate";
 }
@@ -103,7 +103,8 @@ export class Supervisor {
     }
     if (event==="help_requested") lane.pending.add(messageId);
     if (event==="reply") lane.pending.delete(messageId);
-    if (event==="turn_start") lane.activity="waiting_model";
+    if (event==="provider_queue") lane.activity="waiting_provider";
+    if (event==="turn_start" || event==="provider_start") lane.activity="waiting_model";
     if (event==="tool_start") lane.activity="tool";
     if (["tool_end","tool_failed","model_response","model_error","model_activity"].includes(event)) lane.activity=undefined;
     if (phase!==undefined || event==="reply" || event==="model_response" || event==="tool_end") lane.intervention=undefined;
@@ -115,7 +116,7 @@ export class Supervisor {
   interventions(now:number,online:ReadonlySet<string>,idleMs=120_000) {
     const actions:Array<{taskId:string;kind:"nudge"|"escalate"}>=[];
     for (const [taskId,lane] of this.lanes) {
-      if (lane.pending.size || lane.phase!=="running" || !online.has("worker:"+taskId) ||
+      if (lane.pending.size || lane.activity==="waiting_provider" || lane.phase!=="running" || !online.has("worker:"+taskId) ||
           lane.intervention==="escalate" || now-lane.last<idleMs) continue;
       const escalate=now-lane.last>=2*idleMs;
       if(!escalate && (lane.activity==="tool" || lane.intervention)) continue;
@@ -129,7 +130,7 @@ export class Supervisor {
       id,phase:l.phase,activity:l.activity,pendingInput:l.pending.size,intervention:l.intervention,
       stage:l.pending.size ? "waiting_input" : l.activity ?? l.phase,
       elapsedMs:Math.max(0,now-l.since),idleMs:Math.max(0,now-l.last),
-      stalled:!l.pending.size && l.phase!=="waiting_resource" && l.phase!=="cooldown" && now-l.last>=idleMs
+      stalled:!l.pending.size && l.activity!=="waiting_provider" && l.phase!=="waiting_resource" && l.phase!=="cooldown" && now-l.last>=idleMs
     }));
   }
 }

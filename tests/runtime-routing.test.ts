@@ -8,6 +8,26 @@ import { createIsolatedWorkerSession } from "../src/session.ts";
 import { Orchestrator } from "../src/orchestrator/orchestrator.ts";
 import { createFakeSdk, fakeModel, FakeRegistry, makeTempDir } from "./helpers/fakes.ts";
 
+test("two generation stalls temporarily prefer an equivalent source, never bypass or empty the pool",async()=>{
+  let now=200000;
+  const config=defaultConfig();
+  config.routing.pool=["a/*","b/*"];
+  config.tiers.standard.prefer=["a/*"];
+  const registry=new FakeRegistry(["a","b","c"].map(p=>fakeModel(p,"same-pro")));
+  const router=new AdaptiveModelRouter({config,registry,now:()=>new Date(now)});
+  const select=async()=> (await router.preview({role:"worker",suggestedTier:"standard"})).model.provider;
+  router.recordStreamStall("a");
+  assert.equal(await select(),"a");
+  router.recordStreamStall("a");
+  assert.equal(await select(),"b");
+  assert.equal((await router.route({role:"worker",suggestedTier:"standard"})).model.provider,"b");
+  config.routing.pool=["a/*"];
+  assert.equal(await select(),"a");
+  config.routing.pool=["a/*","b/*"];
+  now+=120001;
+  assert.equal(await select(),"a");
+});
+
 test("pause admission only for a completely quota-cooled eligible pool",async()=>{
   const config=defaultConfig();
   config.routing.pool=["p/*"];

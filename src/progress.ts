@@ -210,7 +210,7 @@ export function createToolProgressReporter(options: ToolProgressReporterOptions)
   const onProgress = (update: RunProgressUpdate): void => {
     if (closed || !onUpdate) return;
     const current = now();
-    if (update.type === "help_requested" || update.type === "agent_message") {
+    if (["help_requested","agent_message","first_response_stall","stream_stall","model_slow"].includes(update.type)) {
       clearTimer();
       emitPending();
       lastEmitAt = current;

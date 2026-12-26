@@ -1,7 +1,7 @@
 import { classifyFailure, isAuthFailure, isConcurrencyLimit, isQuotaExhausted, isToolProtocolFailure } from "./retry.ts";
 
 function stopBackoff(error?: string): boolean {
-  return isQuotaExhausted(error) || isAuthFailure(error);
+  return isQuotaExhausted(error) || isAuthFailure(error) || /conductor_(?:first_response|stream)_stall/.test(error ?? "");
 }
 
 function safeFailure(error?: string): string {
@@ -177,10 +177,8 @@ export class SessionOutput {
     }
     if (record.type === "message_update") {
       const update = record.assistantMessageEvent as Record<string, unknown> | undefined;
-      if (update?.type === "text_delta" && typeof update.delta === "string") {
-        this.text += update.delta;
-        this.activity("model_activity");
-      }
+      if (update?.type === "text_delta" && typeof update.delta === "string") this.text += update.delta;
+      if (update?.delta || update?.content || update?.type==="toolcall_end") this.activity("model_activity");
       return;
     }
     if (record.type !== "message_end") return;

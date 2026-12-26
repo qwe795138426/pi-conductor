@@ -878,6 +878,25 @@ export class AdaptiveModelRouter {
   private readonly decisions: RoutingDecision[] = [];
   private readonly modelCooldowns = new Map<string, number>();
   private previewOnly = false;
+  // Only a real stream watchdog expiry counts, never a queue or task deadline.
+  // Local, transient preference; it cannot make a strict pool unavailable.
+  private readonly stalls: {provider:string;at:number}[] = [];
+
+  recordStreamStall(provider:string):void {
+    this.stalls.push({provider,at:this.now().getTime()});
+    if (this.stalls.length>128) this.stalls.shift();
+  }
+
+  private congestedProviders():Set<string> {
+    const since=this.now().getTime()-120_000;
+    const seen=new Set<string>(), congested=new Set<string>();
+    for(const event of this.stalls) {
+      if(event.at<=since) continue;
+      if(seen.has(event.provider)) congested.add(event.provider);
+      seen.add(event.provider);
+    }
+    return congested;
+  }
   private readonly modelHealth = new Map<string, ModelHealthEntry>();
   private healthPath?: string;
 
@@ -968,6 +987,7 @@ export class AdaptiveModelRouter {
 
   clear(): void {
     this.sessions.clear();
+    this.stalls.length = 0;
     this.decisions.length = 0;
   }
 
@@ -1031,13 +1051,21 @@ export class AdaptiveModelRouter {
   ): Promise<{ model: ModelDescriptor; tier: TierName }> {
     const candidates = await readRegistryCandidates(registry);
     const tried: string[] = [];
+    const congested=this.congestedProviders();
     for (const candidateTier of this.fallbackTierOrder(tier)) {
       const ranked = rankModelsForTier(candidates, candidateTier, this.config, this.metrics, { taskKind, role, allowUnavailable })
         .filter((candidate) => !this.isModelCooling(modelRef(candidate.model)));
-      const available = excludeRefs.length > 0
+      let available = excludeRefs.length > 0
         ? ranked.filter((candidate) => !excludeRefs.includes(modelRef(candidate.model)))
         : ranked;
       if (available.length > 0) {
+        const top=available[0];
+        if(congested.size) {
+          const alternatives=available.filter(other=>!congested.has(other.model.provider) &&
+            other.availabilityRank<=top.availabilityRank &&
+            inferredTier(other.model,this.config)===inferredTier(top.model,this.config));
+          if(alternatives.length) available=alternatives;
+        }
         const first = available[0];
         const peer = preferDifferentFrom && modelRef(first.model) === preferDifferentFrom
           ? available.find(other => other.model.id !== first.model.id &&
@@ -1538,6 +1566,7 @@ export class AdaptiveModelRouter {
       config: { ...this.config, routing: { ...this.config.routing, recordDecisions: false } },
     });
     isolated.previewOnly = true;
+    isolated.stalls.push(...this.stalls);
     for (const [ref, until] of this.modelCooldowns) isolated.modelCooldowns.set(ref, until);
     return isolated.route(input);
   }

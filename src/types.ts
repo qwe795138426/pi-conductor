@@ -120,6 +120,9 @@ export interface RetryConfig {
   providerMaxRetries: number;
   providerMaxRetryDelayMs: number;
   providerTimeoutMs?: number;
+  /** Generation silence limits; zero disables the individual guard. */
+  firstResponseTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
   quotaCooldownMs: number;
 }
 
@@ -540,6 +543,7 @@ export interface PiSdkLike {
 
 export interface WorkerSessionOptions {
   reviewChecks?: boolean;
+  onStreamActivity?: (event: import("./core/stream-watch.ts").StreamActivity, provider: string) => void;
   config: ConductorConfig;
   role: RoleName;
   cwd: string;

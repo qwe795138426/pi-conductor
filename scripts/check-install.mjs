@@ -18,6 +18,7 @@ try {
   assert.deepEqual(registered, ['arbiter','auto','goal-reviewer','merger','planner','refactor','reviewer','worker']);
   console.log('Clean Pi install verified', pack.filename, registered.length, 'virtual models');
   await verifyRpc(cwd,path.join(cwd,'node_modules',pack.name));
+  await verifyRpc(cwd,path.join(cwd,'node_modules',pack.name),true);
 } finally {
   rmSync(cwd, {recursive:true,force:true});
 }

@@ -146,6 +146,7 @@ async function runSession(
     modelRuntime: options.modelRuntime,
     modelRegistry: options.modelRegistry,
     rateLimiter: options.rateLimiter,
+    onStreamActivity: (kind,provider) => options.onActivity?.({role,taskId,kind,detail:provider}),
     signal: request.signal,
     capabilityOverrides,
     sdk: options.sdk,

@@ -167,6 +167,8 @@
     "maxAgentDelayMs": 60000,
     "providerMaxRetries": 0,
     "providerMaxRetryDelayMs": 60000,
+    "firstResponseTimeoutMs": 120000,
+    "streamIdleTimeoutMs": 90000,
     "quotaCooldownMs": 300000
   },
   "artifacts": {

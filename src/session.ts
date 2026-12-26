@@ -7,8 +7,7 @@ import { hasReviewSandbox, reviewCheckFactory } from "./review-check.ts";
 
 import { loadFilteredMcpConfig } from "./mcp-config.ts";
 import { parseRetryAfterHeader } from "./rate-limit.ts";
-import { extractRetryAfterMs, isConcurrencyLimit } from "./retry.ts";
-import type { RateLimiterLike } from "./types.ts";
+import { watchStreams } from "./core/stream-watch.ts";
 import { DEFAULT_RETRY, READ_ONLY_ROLES, readOnlyToolNames, resolveRoleConfig } from "./config.ts";
 import { getMessageBus, messageFilePath, type AgentMessageKind, type AgentMessagePriority } from "./messaging.ts";
 import { modelRef, resolveThinkingForModel } from "./model-router.ts";
@@ -668,6 +667,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
 
   let resourceLoader = options.resourceLoader as ResourceLoaderLike | undefined;
   let hasInlineExtensions = false;
+  let guarded = false;
   if (!resourceLoader) {
     if (sdk.DefaultResourceLoader) {
       const extensionFactories: unknown[] = [];
@@ -694,7 +694,8 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
         const modelId = model.id;
         extensionFactories.push((pi: { on(event: string, handler: (event: any) => unknown): void }) => {
           pi.on("before_provider_request", async () => {
-            await limiter.acquire(provider, modelId, options.signal);
+            // Legacy SDK without agent.streamFunction: retain the RPM hook.
+            if (!guarded) await limiter.acquire(provider, modelId, options.signal);
             return undefined;
           });
           pi.on("after_provider_response", (event: { status?: number; headers?: Record<string, string> }) => {
@@ -753,7 +754,11 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   if (thinkingLevel) createOptions.thinkingLevel = thinkingLevel;
 
   const result = await sdk.createAgentSession(createOptions);
-  if (options.rateLimiter?.enterProvider) guardWorkerStreams(result.session, options.rateLimiter, options.signal);
+  const agent = (result.session as {agent?: {streamFunction?: import("@earendil-works/pi-agent-core").StreamFn}}).agent;
+  if (agent?.streamFunction) {
+    agent.streamFunction = watchStreams(agent.streamFunction, retry, options.rateLimiter, options.signal, options.onStreamActivity);
+    guarded = true;
+  }
   const diagnostics = extractDiagnostics(result.extensionsResult);
   let capabilitiesPath: string | undefined;
   try {
@@ -811,40 +816,6 @@ async function shutdownWorkerSession(session: WorkerSessionLike): Promise<void> 
     // Session cleanup must still run if an extension shutdown handler fails.
   }
   await Promise.resolve(session.dispose?.());
-}
-
-// Only wrap the isolated agent, never the shared host runtime. Pi's native
-// retry loop understands "rate limit" but not bare gateway_concurrency_limit.
-function guardWorkerStreams(session: WorkerSessionLike, limiter: RateLimiterLike, outer?: AbortSignal): void {
-  const agent = (session as {agent?: {streamFunction?: import("@earendil-works/pi-agent-core").StreamFn}}).agent;
-  if (!agent?.streamFunction) return;
-  const stream = agent.streamFunction;
-  agent.streamFunction = async (model, context, options) => {
-    const signal = outer && options?.signal ? AbortSignal.any([outer, options.signal]) : outer ?? options?.signal;
-    const leave = await limiter.enterProvider!(model.provider,signal);
-    const release = () => {
-      signal?.removeEventListener("abort",release);
-      leave();
-    };
-    signal?.addEventListener("abort",release,{once:true});
-    try {
-      signal?.throwIfAborted();
-      const response = await stream(model,context,signal ? {...options,signal} : options);
-      const result = response.result().then(message => {
-        if (message.stopReason === "error" && isConcurrencyLimit(message.errorMessage)) {
-          limiter.onConcurrencyLimit?.(model.provider,extractRetryAfterMs(message.errorMessage));
-          return {...message,errorMessage:"Rate limit: " + message.errorMessage};
-        }
-        if (message.stopReason !== "error" && message.stopReason !== "aborted") limiter.onStreamSuccess?.(model.provider);
-        return message;
-      }).finally(release);
-      response.result = () => result;
-      return response;
-    } catch (error) {
-      release();
-      throw error;
-    }
-  };
 }
 
 export async function disposeWorkerSession(session: CreatedWorkerSession | WorkerSessionLike): Promise<void> {
