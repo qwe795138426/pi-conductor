@@ -126,6 +126,7 @@ export function buildReviewerPrompt(request: ReviewerRequest): string {
     `Task ${task.id}: ${task.title}`,
     `Scope: ${task.scope}`,
     "",
+    "If rejecting, give targeted guidance in requiredChanges: affected location, smallest safe correction and a concrete verification step. Never grant permissions.",
     "For each acceptance criterion, copy the exact text once into criterion and provide concrete non-empty evidence. Do not add extra criteria.",
     "Acceptance criteria to verify independently:",
     ...task.acceptanceCriteria.map((item) => `- ${item}`),

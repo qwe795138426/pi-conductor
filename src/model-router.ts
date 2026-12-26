@@ -1154,6 +1154,7 @@ export class AdaptiveModelRouter {
       for (const [ref, entry] of Object.entries(parsed.models ?? {})) {
         if (!entry || typeof entry !== "object") continue;
         const normalized: ModelHealthEntry = {
+          ...(entry.quotaCooling===true ? {quotaCooling:true} : {}),
           failures: Math.max(0, Math.floor(Number(entry.failures) || 0)),
           successes: Math.max(0, Math.floor(Number(entry.successes) || 0)),
           ...(typeof entry.lastFailureAt === "string" ? { lastFailureAt: entry.lastFailureAt } : {}),
@@ -1224,6 +1225,8 @@ export class AdaptiveModelRouter {
       const cooldown = outcome.quotaExhausted
         ? quota
         : Math.min(30 * 60 * 1000, base * 2 ** Math.min(4, Math.max(0, entry.failures - 1)));
+      if (outcome.quotaExhausted) entry.quotaCooling=true;
+      else delete entry.quotaCooling;
       if (cooldown > 0) {
         entry.cooldownUntil = now.getTime() + cooldown;
         this.modelCooldowns.set(ref, entry.cooldownUntil);
@@ -1233,9 +1236,26 @@ export class AdaptiveModelRouter {
       entry.failures = 0;
       entry.lastSuccessAt = now.toISOString();
       delete entry.cooldownUntil;
+      delete entry.quotaCooling;
       this.modelCooldowns.delete(ref);
     }
     this.modelHealth.set(ref, entry);
+  }
+
+  // A genuine all-cooling pool is distinct from an empty or denied pool.
+  // Called before acquiring a role slot, never to replay a running session.
+  async admissionDelayMs():Promise<number> {
+    if (!this.registry || !this.modelCooldowns.size) return 0;
+    const models=await readRegistryCandidates(this.registry);
+    let earliest=Infinity;
+    for (const tier of TIER_NAMES) {
+      for(const candidate of rankModelsForTier(models,tier,this.config,this.metrics)) {
+        const until=this.modelCooldowns.get(modelRef(candidate.model));
+        if(!until || !this.modelHealth.get(modelRef(candidate.model))?.quotaCooling) return 0;
+        earliest=Math.min(earliest,until);
+      }
+    }
+    return Number.isFinite(earliest) ? Math.max(0,earliest-this.now().getTime()) : 0;
   }
 
   getModelHealthSnapshot(): Record<string, ModelHealthEntry> {

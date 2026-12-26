@@ -5,7 +5,8 @@ import path from "node:path";
 import { Type } from "typebox";
 
 import { parseCommand, sendControl } from "./core/control.ts";
-import { defaultConfig, loadConfig, ProjectSelectionError, listProfiles, prepareProfileSwitch } from "./config.ts";
+import { configVersion,configDiff,explainConfig,listNamedPools,validateProfileSelection,
+  prepareProfileRollback,type ProfileRollbackToken,defaultConfig, loadConfig, ProjectSelectionError, listProfiles, prepareProfileSwitch } from "./config.ts";
 import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
 import { createToolProgressReporter, startHeartbeat } from "./progress.ts";
 import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
@@ -174,6 +175,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   let config: ConductorConfig = loadedState.loaded.config;
   let configError = loadedState.error;
   let sessionStarted=false;
+  let sessionTrusted=false;
+  let undo:ProfileRollbackToken|undefined;
 
   const orchestrator: Orchestrator =
     extensionOptions.orchestrator ??
@@ -182,8 +185,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       cwd: initialCwd,
     });
   const router: AdaptiveModelRouter = orchestrator.getRouter();
-  // Refresh only budgets; policy and active runs retain their original configuration.
+  // Real sessions pin budgets and routing together at admission. Before session_start preserve injected runner semantics.
   orchestrator.setBudgetLoader((cwd, projectTrusted) => {
+    if(sessionStarted) return config.budgets;
     const result = safeLoadConfig(cwd, projectTrusted, orchestrator.agentDir);
     if (result.error && !result.loaded.userConfigPath) throw new Error(result.error);
     if (result.error) activeCtx?.ui?.notify?.(result.error, "warning");
@@ -300,14 +304,30 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   type Scope={owner:Orchestrator; state:typeof loadedState};
   const projects=new Map<string,Scope>();
   const canonical=(cwd:string)=>{try{return realpathSync(cwd);}catch{return path.resolve(cwd);}};
-  function scopeFor(cwd:string,ctx?:ExtensionContextLike):Scope {
+  function scopeFor(cwd:string,ctx?:ExtensionContextLike,start:boolean|"resume"=false):Scope {
     const root=canonical(cwd);
-    if(root===canonical(orchestrator.cwd)) return {owner:orchestrator,state:loadedState};
-    const existing=projects.get(root);
-    if(existing) return existing;
-    // Explicit alternate targets inherit neither the host's project file nor
-    // its trust. User-owned exact directory bindings work even in headless RPC.
-    const state=safeLoadConfig(root,false,orchestrator.agentDir);
+    const host=root===canonical(orchestrator.cwd);
+    const existing=host ? {owner:orchestrator,state:loadedState} : projects.get(root);
+    if(host && !sessionStarted) return {owner:orchestrator,state:loadedState};
+    const trusted=host && (ctx?.isProjectTrusted?.() ?? sessionTrusted);
+    const state=safeLoadConfig(root,trusted,orchestrator.agentDir);
+    if(existing) {
+      if((!host || trusted===sessionTrusted) && state.error===existing.state.error && configVersion(state.loaded)===configVersion(existing.state.loaded)) return existing;
+      if(pending.has(existing.owner) || existing.owner.listActiveRuns().length) {
+        if(start && !(existing.owner.listActiveRuns().length && start==="resume")) throw new Error("Workspace configuration changed during an active run; retry after it finishes");
+        return existing;
+      }
+      if(host) {
+        sessionTrusted=trusted;
+        loadedState=state;
+        config=state.loaded.config;
+        configError=state.error;
+        orchestrator.setConfig(config,trusted ? path.resolve(cwd) : undefined);
+        if(!config.routing.recordDecisions) router.setRoutingLogPath(undefined);
+        return {owner:orchestrator,state};
+      }
+      projects.delete(root);
+    }
     if(extensionOptions.orchestrator && !sessionStarted && !state.loaded.sources.profile && !state.error &&
        !loadedState.loaded.sources.profile) return {owner:orchestrator,state};
     if(projects.size>=24) {
@@ -318,7 +338,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     const owner=createOrchestrator({cwd:root,agentDir:orchestrator.agentDir,config:state.loaded.config,
       registry:(ctx ?? activeCtx)?.modelRegistry as never});
     if (!state.loaded.config.routing.recordDecisions) owner.getRouter().setRoutingLogPath(undefined);
-    owner.setBudgetLoader(dir=>loadConfig({cwd:dir,agentDir:owner.agentDir,projectTrusted:false}).config.budgets);
+    // The complete resolved policy, including budgets, lives on this scope.
     attach(owner);
     const scope={owner,state};
     projects.set(root,scope);
@@ -332,7 +352,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       const [,params,,,ctx]=args;
       try {
         const cwd=toolCwd(ctx ?? activeCtx,params.cwd);
-        const scope=scopeFor(cwd,ctx);
+        const starting=["conductor_team","conductor_goal"].includes(definition.name) ||
+          (definition.name==="conductor_control" && (["continue","resume-team","continue-team"].includes(String(params.action).toLowerCase()) ||
+          (params.action==="resume" && params.cwd===undefined)));
+        const scope=scopeFor(cwd,ctx,starting && params.action==="resume" ? "resume" : starting);
         const {owner}=scope;
         const diagnostic=["conductor_doctor","conductor_status","conductor_runs"].includes(definition.name);
         const liveControl=definition.name==="conductor_control" &&
@@ -366,6 +389,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     requireIdle();
     projects.clear();
     sessionStarted=true;
+    sessionTrusted=trusted;
     loadedState = selected ? {loaded:selected} : safeLoadConfig(cwd,trusted,orchestrator.agentDir);
     config = loadedState.loaded.config;
     configError = loadedState.error;
@@ -391,7 +415,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     "routing",
     "runs",
     "config",
-    "profile",
+    "profile","profiles","pools","validate","explain","diff","rollback","abilities",
     "switch",
     "plan",
     "reload",
@@ -419,6 +443,28 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       const { subcommand, rest } = splitSubcommand(args);
       const notify = (message: string, level = "info") => ctx.ui?.notify?.(message, level);
 
+      const cwd=resolveContextCwd(ctx);
+      const selection={cwd,agentDir:orchestrator.agentDir,projectTrusted:ctx.isProjectTrusted?.()===true};
+      try {
+        if (["goal","team","continue","resume","plan","config","profile","diff","explain","abilities"].includes(subcommand))
+          scopeFor(cwd,ctx,subcommand==="resume"?"resume":["goal","team","continue"].includes(subcommand));
+        const show=(data:unknown)=>notify(JSON.stringify(data,null,2));
+        if(subcommand==="profiles") return show(listProfiles(selection.agentDir));
+        if(subcommand==="pools") return show(listNamedPools(selection.agentDir));
+        if(subcommand==="abilities") return show(router.getMetrics().abilitySnapshot(rest ? {role:rest} : {}));
+        if(subcommand==="validate") {
+          const loaded=rest ? validateProfileSelection(selection,rest) : loadConfig(selection);
+          return show({valid:true,version:configVersion(loaded),sources:loaded.sources});
+        }
+        if(subcommand==="diff") {
+          if(!rest) return notify("Usage: /conductor diff <profile|->","warning");
+          return show(configDiff(loadedState.loaded,validateProfileSelection(selection,rest==="-"?null:rest)));
+        }
+        if(subcommand==="explain") return show(explainConfig(loadedState.loaded,rest.replace(/^config\./,"")));
+      } catch(error) {
+        notify(error instanceof ProjectSelectionError ? error.message : "Invalid or busy configuration; check project files and active runs","error");
+        return;
+      }
       if (configError && ["plan","goal","team","continue"].includes(subcommand)) {
         notify(configError,"error");
         return;
@@ -431,7 +477,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             "  routing [limit]                    show recent routing decisions",
             "  runs [limit]                       list goal/team runs under artifacts root",
             "  config                             print merged effective config",
-            "  profile                            show config sources and model pool",
+            "  profile | profiles | pools          active policy, profile names or named pools",
+            "  validate [profile] | diff <profile> validate policy or compare changed paths",
+            "  explain <key> | abilities [role]    policy provenance or capability statistics",
+            "  rollback                           confirm undo of latest binding switch",
             "  switch [name|-]                    select a profile or remove this workspace binding",
             "  reload                             reload project policies while idle",
             "  capabilities [role] [phase]        show resolved role policy/capabilities",
@@ -453,22 +502,26 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         return;
       }
 
-      if (subcommand==="switch") {
+      if (subcommand==="switch" || subcommand==="rollback") {
+        const rolling=subcommand==="rollback";
+        if(rolling && !undo) return notify("No switch to undo in this session","warning");
         try {
           requireIdle();
           const cwd=resolveContextCwd(ctx);
           const agentDir=orchestrator.agentDir;
           const names=listProfiles(agentDir);
-          if(ctx.hasUI===false || !ctx.ui?.confirm || (!rest && !ctx.ui.select)) {
+          if(ctx.hasUI===false || !ctx.ui?.confirm || (!rolling && !rest && !ctx.ui.select)) {
             notify("Interactive confirmation required. Profiles: "+names.join(", ")+". Edit pi-conductor.projects.json and reload in headless mode.","warning");
             return;
           }
           const projectTrusted=ctx.isProjectTrusted?.()===true;
-          const choice=rest || await ctx.ui.select!("Project profile (- removes binding)",[...names,"-"]);
+          const choice=rolling ? (undo!.previous ?? "-") : rest || await ctx.ui.select!("Project profile (- removes binding)",[...names,"-"]);
           if(!choice) return;
-          const change=prepareProfileSwitch({cwd,agentDir,projectTrusted},choice==="-" ? null : choice);
+          const change=rolling ? prepareProfileRollback(selection,undo!) : prepareProfileSwitch({cwd,agentDir,projectTrusted},choice==="-" ? null : choice);
           const {sources,config:next}=change.preview;
-          const summary={cwd,binding:choice,profile:sources.profile,poolName:sources.poolName,
+          const access=(cfg:ConductorConfig)=>({budgets:cfg.budgets,gates:cfg.orchestrator.gates,
+            roles:Object.fromEntries(Object.entries(cfg.roles).map(([name,r])=>[name,{readOnly:r.readOnly,network:r.network,tools:r.tools,mcpCount:r.mcp?.length,extensionCount:r.extensions?.length}]))});
+          const summary={cwd,binding:choice,before:access(config),after:access(next),changed:configDiff(loadedState.loaded,change.preview),profile:sources.profile,poolName:sources.poolName,
             pool:next.routing.pool ?? "unrestricted by pool",exclude:next.routing.exclude,
             teamConcurrency:next.team.maxConcurrency,gates:next.orchestrator.gates};
           const approved=await ctx.ui.confirm("Apply entire profile, including permissions and gates?",JSON.stringify(summary,null,2),{signal:ctx.signal});
@@ -477,6 +530,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           if(cwd!==resolveContextCwd(ctx) || projectTrusted!==(ctx.isProjectTrusted?.()===true) ||
              canonical(cwd)!==canonical(orchestrator.cwd)) throw new Error("Session or project trust changed; confirm again");
           applyLoadedConfig(ctx,change.commit());
+          try { undo=rolling ? undefined : change.getRollbackToken(); } catch { undo=undefined; }
           notify(choice==="-" ? "Project binding removed; local and user policies still apply" : "Project profile applied: "+choice);
         } catch(error) {notify(error instanceof ProjectSelectionError ? error.message : error instanceof Error && error.name!=="ConfigValidationError" ? error.message : "Invalid configuration; switch rejected","error");}
         return;
@@ -762,7 +816,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           flock: process.platform === "linux" && spawnSync("flock", ["--version"]).status === 0,
           lockBackend: process.platform === "linux" ? "flock+portable" : "portable",
           budgets: state.error ? state.loaded.config.budgets : orchestrator.configForRun(cwd).budgets,
-          configSources:state.loaded.sources, pool:state.loaded.config.routing.pool ?? null,
+          configSources:state.loaded.sources,configVersion:configVersion(state.loaded),pool:state.loaded.config.routing.pool ?? null,
           configWarning: Boolean(state.error), routingDisabled:Boolean(state.error), configIssue:state.error, hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(orchestrator.getRouter().getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           concurrency: orchestrator.getRateLimiter().concurrencySnapshot(),
@@ -802,7 +856,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           if (typeof params.description !== "string" || !params.description.trim()) return errorResult("description is required");
           const decision = await orchestrator.getRouter().preview({role, risk, description:params.description, registry: ctx?.modelRegistry as never});
           const details = {configSources:state.loaded.sources,pool:state.loaded.config.routing.pool ?? null,taskKind:decision.taskKind, tier:decision.tier, model:decision.model.ref, thinking:decision.thinkingLevel,
-            clamped:decision.thinkingClamped, reasons:decision.reasons, signals:decision.signals};
+            ability:decision.ability,configVersion:configVersion(state.loaded),clamped:decision.thinkingClamped, reasons:decision.reasons, signals:decision.signals};
           return {content:[{type:"text", text:JSON.stringify(details,null,2)}],details};
         } catch (error) { return errorResult(error); }
       },

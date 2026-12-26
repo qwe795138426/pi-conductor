@@ -83,7 +83,8 @@ class RunAbortedError extends Error {
   }
 }
 
-import { rejection, evidenceFor } from "../core/pipeline.ts";
+import { captureFacts } from "../core/facts.ts";
+import { rejection, dependencyNotes } from "../core/pipeline.ts";
 
 interface EngineContext {
   options: GoalRunOptions;
@@ -614,7 +615,8 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "worker",
     task: stripTaskState(task),
-    predecessorNotes: evidenceFor(task.dependencies,ctx.state.tasks),
+    predecessorNotes: dependencyNotes(ctx.state.cwd,task.dependencies,ctx.state.tasks.map(t=>
+      t.status==="completed" && t.published===undefined ? {...t,published:true} : t)),
     attempt: task.workerAttempts,
     workerAttempt: task.workerAttempts,
     reworkAttempt: task.reworkCount,
@@ -688,7 +690,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
   if (!workerSucceeded(workerResult)) {
     const workerFailure = classifyFailure(workerResult.error ?? workerResult.summary, workerResult.timedOut);
     if (workerResult.model && workerResult.status === "failed" && (workerResult as { errorCode?: string }).errorCode === undefined) {
-      ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), failure: true, quotaExhausted: workerFailure.code === "quota_exhausted" });
+      ctx.options.onOutcome?.({ modelRef: workerResult.model, role:"worker",errorCode:workerFailure.code,taskKind: taskCategory(task), failure: true, quotaExhausted: workerFailure.code === "quota_exhausted" });
     }
     transition(ctx, {
       type: "task_worker_failed",
@@ -771,7 +773,7 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   const reviewerBase = baseRequest(ctx, "reviewer");
   const reviewerRequest: ReviewerRequest = {
     ...reviewerBase,
-    tier: reviewTierForTask(task, ctx.config, task.tier),
+    tier: task.reworkCount>0 && ctx.config.routing.escalateOnReviewReject ? "strong" : reviewTierForTask(task, ctx.config, task.tier),
     workerModel: workerResult.model,
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "reviewer",
@@ -829,7 +831,7 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   }
 
   if (workerResult.model && (review.decision === "pass" || review.decision === "reject")) {
-    ctx.options.onOutcome?.({ modelRef: workerResult.model, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
+    ctx.options.onOutcome?.({ modelRef: workerResult.model, role:"worker",reworkCount:task.reworkCount, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
   }
   if (review.decision === "pass") {
     await commitTaskIfEnabled(ctx, taskId);
@@ -840,6 +842,9 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
       return;
     }
     transition(ctx, { type: "task_review_passed", taskId, review });
+    const publishedTask=getTask(ctx.state,taskId);
+    publishedTask.commit=ctx.state.gitCommits.findLast(c=>c.taskId===taskId)?.hash;
+    publishedTask.facts=captureFacts(ctx.state.cwd,publishedTask);
     recordEvent(ctx, {
       type: "task_review_passed",
       message: `task ${taskId} passed independent review`,
@@ -1298,6 +1303,9 @@ function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeG
             task.acceptanceCriteria.some(c => review.criteria.filter(r => r.criterion === c && r.passed && typeof r.evidence === "string" && r.evidence.trim()).length !== 1) || task.published === false) {
           throw new GoalStateError(`invalid review or publication evidence for ${task.id}`);
         }
+        if(task.facts && (task.commit!==state.gitCommits.findLast(c=>c.taskId===task.id)?.hash ||
+            JSON.stringify(captureFacts(cwd,task))!==JSON.stringify(task.facts)))
+          task.facts={version:1,source:{id:task.id},files:[],evidence:[]}; // omit stale projections, not verified work
         if (task.published === true) {
           const publication = state.gitCommits.find(c => c.taskId === task.id && !c.error && (c.hash || c.skipped));
           if (!publication || (publication.hash && (!/^[0-9a-f]{40,64}$/.test(publication.hash) ||

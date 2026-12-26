@@ -1,3 +1,5 @@
+import { sleepWithAbort } from "../retry.ts";
+import type { StageDurations } from "../core/schedule.ts";
 import { ResourceScheduler } from "../resources.ts";
 import { assertCheckpointPath } from "../checkout-lock.ts";
 import { beginIntermediates } from "../intermediates.ts";
@@ -54,10 +56,44 @@ export class Orchestrator {
 
   // Persist only category aggregates. Freeze estimates for a dispatch run so
   // that sibling completions cannot reorder the same frontier unpredictably.
-  durationEstimates() {
+  private readonly timings=new Map<string,Map<string,Partial<StageDurations>>>();
+  private timing(runId:string,id:string,stage:keyof StageDurations,ms:number) {
+    const run=this.timings.get(runId);
+    if(!run || id.startsWith("@") || !(ms>0 && ms<3600000)) return;
+    const data=run.get(id) ?? {};
+    data[stage]=Math.max(1,Math.round(ms));
+    run.set(id,data);
+  }
+  private durationKey(task:{title:string;scope:string;blastRadius?:string},cwd:string) {
+    return "stages:"+cwd+":"+taskCategory(task)+":"+(task.blastRadius ?? "small");
+  }
+  stageEstimates(cwd:string) {
+    const cache=new Map<string,Partial<StageDurations>>();
+    return (task:{title:string;scope:string;blastRadius?:string})=>{
+      if(!this.config.routing.recordDecisions) return;
+      const key=this.durationKey(task,cwd);
+      if(!cache.has(key)) {
+        const samples:Partial<StageDurations>={};
+        try {
+          const row=this.resources.window(key,{workerMs:0,reviewMs:0,publishMs:0,workers:0,reviews:0,publishes:0});
+          if(row.workers>=3) samples.workerMs=row.workerMs;
+          if(row.reviews>=3) samples.reviewMs=row.reviewMs;
+          if(row.publishes>=3) samples.publishMs=row.publishMs;
+        } catch { /* unknown history */ }
+        cache.set(key,samples);
+      }
+      return cache.get(key);
+    };
+  }
+
+  durationEstimates(cwd=this.cwd) {
+    const stages=this.stageEstimates(cwd);
     const cache=new Map<string,number>();
     if (!this.config.routing.recordDecisions) return undefined;
     return (task:{title:string;scope:string})=>{
+      const learned=stages(task);
+      if(learned?.workerMs && (!this.config.review.requireIndependentReview || learned.reviewMs))
+        return learned.workerMs+(learned.reviewMs??0)+(learned.publishMs??0);
       const kind=taskCategory(task);
       if (!cache.has(kind)) {
         let weight=60000;
@@ -71,12 +107,24 @@ export class Orchestrator {
     };
   }
 
-  private recordDurations(tasks:readonly {title:string;scope:string;status:string;published?:boolean;startedAt?:string;completedAt?:string}[],since:string) {
+  private recordDurations(runId:string,cwd:string,tasks:readonly {id:string;title:string;scope:string;status:string;published?:boolean;startedAt?:string;completedAt?:string}[],since:string) {
     if (!this.config.routing.recordDecisions) return;
     for(const task of tasks) {
       if(task.status!=="completed" || task.published===false || !task.startedAt || !task.completedAt) continue;
       const start=Date.parse(task.startedAt), elapsed=Date.parse(task.completedAt)-start;
-      if(start<Date.parse(since) || !Number.isFinite(elapsed) || elapsed<1000 || elapsed>3600000) continue;
+      if(start<Date.parse(since) || !Number.isFinite(elapsed) || elapsed<0 || elapsed>3600000) continue;
+      const samples=this.timings.get(runId)?.get(task.id);
+      if(samples) try {
+        this.resources.window(this.durationKey(task,cwd),{workerMs:0,reviewMs:0,publishMs:0,workers:0,reviews:0,publishes:0},row=>{
+          for(const [duration,count] of [["workerMs","workers"],["reviewMs","reviews"],["publishMs","publishes"]] as const) {
+            const ms=samples[duration];
+            if(!ms) continue;
+            row[duration]=Math.round(row[count] ? row[duration]*0.75+ms*0.25 : ms);
+            row[count]++;
+          }
+        });
+      } catch { /* best effort */ }
+      if(elapsed<1000) continue;
       try {
         this.resources.window("duration:"+taskCategory(task),{ms:0,count:0},v=>{
           v.ms=Math.round(v.count ? v.ms*0.75+elapsed*0.25 : elapsed); v.count++;
@@ -85,8 +133,20 @@ export class Orchestrator {
     }
   }
 
-  private execution(runId:string) {
-    return new RunExecution(runId,this.resources,(id,event)=>this.observe(runId,id,event));
+  private execution(runId:string,builtin:boolean) {
+    return new RunExecution(runId,this.resources,(id,event)=>this.observe(runId,id,event),
+      builtin ? async (id,signal)=>{
+        const delay=await this.router.admissionDelayMs();
+        if(delay>0 && delay<=1800000) {
+          this.observe(runId,id,"cooldown");
+          this.workFeeds.get(runId)?.({kind:"cooldown",taskId:id});
+          await sleepWithAbort(delay,signal);
+          signal?.throwIfAborted();
+        }
+      } : undefined,
+      (id,role,ms)=>{
+        if(role==="worker" || role==="reviewer") this.timing(runId,id,role==="worker"?"workerMs":"reviewMs",ms);
+      });
   }
 
   private observe(runId:string,id:string,event:string,messageId?:string) {
@@ -288,6 +348,7 @@ export class Orchestrator {
       throw new Error("Active run workspace identity changed or cannot be verified");
     }
     const entry: ActiveRunInfo = { ...info, ...(identity ? { cwd: identity.cwd } : {}), startedAt: info.startedAt ?? this.now().toISOString() };
+    this.timings.set(entry.runId,new Map());
     this.supervisors.set(entry.runId,new Supervisor());
     this.activeRuns.set(entry.runId, entry);
     if (identity) this.runWorkspaceIdentities.set(entry.runId, identity);
@@ -305,6 +366,7 @@ export class Orchestrator {
   untrackRun(runId: string): void {
     const entry = this.activeRuns.get(runId);
     if (!entry) return;
+    this.timings.delete(runId);
     this.supervisors.delete(runId);
     this.activeRuns.delete(runId);
     this.runWorkspaceIdentities.delete(runId);
@@ -396,7 +458,7 @@ export class Orchestrator {
       try { callback?.(snapshot); } catch { /* UI disconnected */ }
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
-    const actions: Record<string,string> = {loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
+    const actions: Record<string,string> = {cooldown:"候选池冷却，等待最早恢复时间",nudge:"停滞提醒已发送",escalate:"停滞升级，等待人工检查",loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
     this.workFeeds.set(runId, event => {
       const action = actions[event.kind];
       if (!action) return;
@@ -508,7 +570,24 @@ export class Orchestrator {
         taskId: message.taskId, message: `[${message.priority}] ${message.from} (${message.id}) ${message.body}` });
       return true;
     }));
+    const watchdog=setInterval(()=>{
+      const live=this.activeRuns.get(runId);
+      if(!live || live.controller.isPaused() || live.controller.isCancelled()) return;
+      const now=this.now().getTime();
+      for(const action of this.supervisors.get(runId)?.interventions(now,new Set(bus.activeWorkers())) ?? []) {
+        const {taskId,kind}=action;
+        try {
+          if(kind==="nudge") bus.send({from:"orchestrator",to:"worker:"+taskId,taskId,kind:"memo",
+            body:"No recent activity. Report progress or request help. Do not repeat writes or bypass approval."});
+          else bus.call({from:"worker:"+taskId,to:"user",taskId,kind:"escalation",priority:"urgent",
+            body:"Supervisor: worker has been idle for four minutes. Inspect before retrying. No action has been replayed."});
+          this.workFeeds.get(runId)?.({kind,taskId});
+        } catch { /* Monitoring cannot change execution status. */ }
+      }
+    },15000);
+    watchdog.unref();
     return () => {
+      clearInterval(watchdog);
       disconnect.forEach(off => off());
       abort.abort();
       bus.setRelay(undefined);
@@ -625,7 +704,7 @@ export class Orchestrator {
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(cwd);
 
-    const execution = this.execution(runId);
+    const execution = this.execution(runId,!options.runners);
     const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
@@ -657,7 +736,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         now: this.now,
         signal: options.signal,
-        onProgress,estimateMs:this.durationEstimates(),
+        onProgress,estimateMs:this.durationEstimates(cwd),
         onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
       };
       const result = continueDir
@@ -665,7 +744,7 @@ export class Orchestrator {
         : resumeDir
           ? await resumeGoal({ ...runOptions, runDir: resumeDir })
           : await runGoal(runOptions);
-      this.recordDurations(result.state.tasks,startedAt);
+      if(result.state.status==="complete") this.recordDurations(runId,cwd,result.state.tasks,startedAt);
       const newTurns = Math.max(0, result.state.totalTurns - this.usage.summary({runId}).turns);
       const usageRecord = this.usage.record({
         runId,
@@ -824,7 +903,7 @@ export class Orchestrator {
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(repoRoot);
 
-    const execution = this.execution(runId);
+    const execution = this.execution(runId,!options.worker);
     const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);
     const runners = createSessionTeamRunners(session);
     const worker = options.worker ?? runners.worker;
@@ -883,13 +962,14 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         autoCommit: options.autoCommit,
         signal: options.signal,
-        onProgress,estimateMs:this.durationEstimates(),
+        onProgress,estimateMs:this.durationEstimates(repoRoot),
+        onPublishedMs:(id,ms)=>this.timing(runId,id,"publishMs",ms),
         onOutcome: (outcome) => this.router.recordOutcome(outcome),
         now: this.now,
       };
       const result = recovery === "resume" ? await resumeTeam(runOptions)
         : recovery === "continue" ? await continueTeam(runOptions) : await runTeam(runOptions);
-      this.recordDurations(result.state.tasks,startedAt);
+      if(result.state.status==="complete") this.recordDurations(runId,repoRoot,result.state.tasks,startedAt);
       let totalTurns = 0;
       for (const task of result.state.tasks) {
         const turns = task.turns - (result.previousTurns?.get(task.id) ?? 0);

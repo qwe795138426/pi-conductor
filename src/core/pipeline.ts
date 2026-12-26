@@ -1,3 +1,4 @@
+import { currentFacts, type FactRecord } from "./facts.ts";
 import { createHash } from "node:crypto";
 
 interface Vertex { id:string; dependencies:readonly string[] }
@@ -32,6 +33,7 @@ export function rejection(previous:{key:string;count:number}|undefined, summary:
 }
 
 interface Evidence {
+  facts?:FactRecord; dependencies?:readonly string[];
   id:string; status:string; published?:boolean; completedAt?:string; commit?:string;
   summary?:string; lastWorkerSummary?:string;
   lastReview?:{decision:string;criteria:readonly {passed:boolean;evidence?:string}[]};
@@ -58,16 +60,32 @@ export function evidenceFor(ids:readonly string[], tasks:readonly Evidence[]):st
   return notes;
 }
 
-type Stage = "waiting_resource"|"running"|"reviewing"|"publishing"|"recovering"|"replanning";
+// Never reintroduce invalidated facts through the legacy summary projection.
+export function dependencyNotes(cwd:string,ids:readonly string[],tasks:readonly Evidence[]) {
+  if (!ids.length) return [];
+  const reviewed=currentFacts(cwd,ids,tasks);
+  const legacy=evidenceFor(ids,tasks.filter(t=>!t.facts || reviewed.has(t.id)));
+  const notes=[...legacy];
+  let remaining=5000-legacy.join("\n").length;
+  for (const [id,line] of reviewed) {
+    if (ids.includes(id)) continue;
+    if(line.length+1>remaining) break;
+    notes.push(line); remaining-=line.length+1;
+  }
+  return notes;
+}
+
+type Stage = "cooldown"|"waiting_resource"|"running"|"reviewing"|"publishing"|"recovering"|"replanning";
 interface Lane {
   phase:Stage; since:number; last:number; activity?: "waiting_model"|"tool";
   pending:Set<string>;
+  intervention?: "nudge"|"escalate";
 }
 const terminal=new Set(["task_completed","task_failed","task_blocked","task_review_blocked",
   "goal_task_passed","plan_completed","replan_completed","task_commit_failed","task_worktree_failed",
   "task_timeout","task_budget_exceeded","task_cancelled"]);
 const stages:Record<string,Stage> = {
-  queued:"waiting_resource", worker:"running", task_started:"running", planner:"running",
+  cooldown:"cooldown",queued:"waiting_resource", worker:"running", task_started:"running", planner:"running",
   replan_started:"replanning",task_prepared:"publishing",task_worker_done:"reviewing",
   reviewer:"reviewing","goal-reviewer":"reviewing",task_rework_scheduled:"recovering",task_retry_scheduled:"recovering"
 };
@@ -88,15 +106,30 @@ export class Supervisor {
     if (event==="turn_start") lane.activity="waiting_model";
     if (event==="tool_start") lane.activity="tool";
     if (["tool_end","tool_failed","model_response","model_error","model_activity"].includes(event)) lane.activity=undefined;
+    if (phase!==undefined || event==="reply" || event==="model_response" || event==="tool_end") lane.intervention=undefined;
     lane.last=now;
     this.lanes.set(id,lane);
   }
+  // A stalled write is never automatically replayed. Only the exact live
+  // worker receives a reminder; long-running tools are not interrupted.
+  interventions(now:number,online:ReadonlySet<string>,idleMs=120_000) {
+    const actions:Array<{taskId:string;kind:"nudge"|"escalate"}>=[];
+    for (const [taskId,lane] of this.lanes) {
+      if (lane.pending.size || lane.phase!=="running" || !online.has("worker:"+taskId) ||
+          lane.intervention==="escalate" || now-lane.last<idleMs) continue;
+      const escalate=now-lane.last>=2*idleMs;
+      if(!escalate && (lane.activity==="tool" || lane.intervention)) continue;
+      lane.intervention=escalate?"escalate":"nudge";
+      actions.push({taskId,kind:lane.intervention});
+    }
+    return actions;
+  }
   snapshot(now:number,idleMs=120_000) {
     return [...this.lanes].map(([id,l])=>({
-      id,phase:l.phase,activity:l.activity,pendingInput:l.pending.size,
+      id,phase:l.phase,activity:l.activity,pendingInput:l.pending.size,intervention:l.intervention,
       stage:l.pending.size ? "waiting_input" : l.activity ?? l.phase,
       elapsedMs:Math.max(0,now-l.since),idleMs:Math.max(0,now-l.last),
-      stalled:!l.pending.size && l.phase!=="waiting_resource" && now-l.last>=idleMs
+      stalled:!l.pending.size && l.phase!=="waiting_resource" && l.phase!=="cooldown" && now-l.last>=idleMs
     }));
   }
 }

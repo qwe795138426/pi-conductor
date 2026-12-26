@@ -525,7 +525,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
         to: Type.String({ description: "Recipient: task:T2, worker:T2, planner, reviewer, orchestrator, all. Only after explicit mutual link: run:<runId>/worker:<id> for memo, request or response (reply using the original threadId, no CC). Unanswered expert requests escalate after 60s." }),
         body: Type.String({ description: "Message body" }),
         subject: Type.Optional(Type.String({ description: "Short subject" })),
-        kind: Type.Optional(Type.String({ description: "memo | request | response | escalation | decision | broadcast" })),
+        kind: Type.Optional(Type.String({ description: "memo | request | response | escalation | decision | broadcast | query | consult | directive | report | notice | objection | evidence (advisory only)" })),
         priority: Type.Optional(Type.String({ description: "routine | urgent | critical" })),
         cc: Type.Optional(Type.Array(Type.String({ description: "CC recipient" }))),
         replyTo: Type.Optional(Type.String({ description: "Message id being replied to" })),
@@ -534,7 +534,7 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
       async execute(_id: string, params: Record<string, unknown>) {
         const body = typeof params.body === "string" ? params.body.trim() : "";
         if (!body) return { content: [{ type: "text", text: "body is required" }], details: { isError: true } };
-        const kinds = ["memo", "request", "response", "escalation", "decision", "broadcast"] as const;
+        const kinds = ["memo", "request", "response", "escalation", "decision", "broadcast", "query", "consult", "directive", "report", "notice", "objection", "evidence"] as const;
         const replyTo = typeof params.replyTo === "string" && params.replyTo.trim() ? params.replyTo.trim() : undefined;
         const kind = typeof params.kind === "string" && (kinds as readonly string[]).includes(params.kind)
           ? params.kind as AgentMessageKind : replyTo ? "response" : "memo";

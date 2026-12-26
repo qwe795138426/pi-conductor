@@ -32,7 +32,7 @@ export async function previewTeam(owner:Orchestrator,options:PreviewOptions) {
     blockers.push("Missing Git baseline; omit baseRef and choose readOnly:true or worktrees:false where appropriate");
   if(waves.length>config.budgets.maxWaves) blockers.push(`Wave budget exceeded: ${waves.length} > ${config.budgets.maxWaves}`);
   if(worktrees && options.autoCommit===false) warnings.push("Uncommitted changes cannot be published");
-  const estimate=owner.durationEstimates();
+  const estimate=owner.durationEstimates(cwd);
   const weights=new Map(tasks.map(task=>[task.id,estimate?.(task) ?? 60000]));
   const weight=(task:TeamTask)=>weights.get(task.id)!;
   const review=config.review.requireIndependentReview;
@@ -41,7 +41,7 @@ export async function previewTeam(owner:Orchestrator,options:PreviewOptions) {
     limit,workerCapacity:workers,reviewerSlots:worktrees || readOnly ? reviewerLimit : 0,
     reviewerCapacity:review ? (worktrees || readOnly ? reviewerLimit : 1) : 0,
     review,publication:worktrees,overlapPublication:worktrees && limit>1,
-    weight,stageDurations:options.stageDurations,
+    weight,stageDurations:options.stageDurations ?? owner.stageEstimates(cwd),
   });
   const candidates=[];
   for(const task of tasks) {

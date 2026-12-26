@@ -90,6 +90,8 @@ export interface GoalReviewResult extends Pick<RunnerResult,"errorCode"|"retryab
 }
 
 export interface GoalTaskState extends GoalTask {
+  facts?: import("../core/facts.ts").FactRecord;
+  commit?: string;
   /** False while publication is pending or unconfirmed. */
   published?: boolean;
   status: TaskStatus;

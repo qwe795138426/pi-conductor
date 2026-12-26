@@ -424,6 +424,7 @@ export interface ModelHealthEntry {
   lastFailureAt?: string;
   lastSuccessAt?: string;
   cooldownUntil?: number;
+  quotaCooling?: boolean;
   lastError?: string;
 }
 

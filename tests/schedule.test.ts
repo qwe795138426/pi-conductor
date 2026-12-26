@@ -64,6 +64,16 @@ async function dispatchTimeline(tasks: Task[], options: SimulationOptions<Task>)
   return {times, span:now};
 }
 
+test("predicted overlapping paths wait through publication without blocking other writers",async()=>{
+  const tasks=independent(3).map((t,i)=>({...t,predictedFiles:[["src/a","src/a/b","src/ab"][i]]}));
+  const options=pipeline({workerMs:3,reviewMs:2,publishMs:7});
+  const sim=simulateSchedule(tasks,options);
+  const {times}=await dispatchTimeline(tasks,options);
+  assert.equal(times.get("2")!.startMs,0);
+  assert.equal(times.get("1")!.startMs,times.get("0")!.publishEndMs);
+  assert.equal(sim.starts.get("1"),times.get("1")!.startMs);
+});
+
 for (const [name, stages, bottleneck] of [
   ["slow review", {workerMs:2, reviewMs:17, publishMs:1}, "reviewer"],
   ["slow publication", {workerMs:2, reviewMs:1, publishMs:17}, "publisher"],

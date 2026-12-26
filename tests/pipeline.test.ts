@@ -8,6 +8,19 @@ import { makeTempDir } from "./helpers/fakes.ts";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 
+test("Supervisor intervenes once per idle stage, never restarts a write or nudges a busy tool",()=>{
+  const s=new Supervisor(),live=new Set(["worker:A","worker:B","worker:C","worker:D"]);
+  for(const id of ["A","B","C","D","E"]) s.observe(id,"worker",0);
+  s.observe("B","tool_start",0); s.observe("C","help_requested",0);
+  s.observe("D","cooldown",0);
+  assert.deepEqual(s.interventions(120000,live),[{taskId:"A",kind:"nudge"}]);
+  assert.deepEqual(s.interventions(130000,live),[]);
+  assert.deepEqual(s.interventions(240000,live),[{taskId:"A",kind:"escalate"},{taskId:"B",kind:"escalate"}]);
+  assert.deepEqual(s.interventions(250000,live),[]);
+  s.observe("A","task_completed",255000);
+  assert.deepEqual(s.interventions(500000,live),[]);
+});
+
 test("shared RPM and gateway backoff survive a child process exit; unrelated provider remains runnable",async t=>{
   const temp=makeTempDir();t.after(temp.cleanup);
   const clock=100000;

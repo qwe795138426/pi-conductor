@@ -280,6 +280,13 @@ test("interactive profile switch is confirmed, persistent and scoped; cancellati
   assert.match(messages.at(-1)!,/active runs/);
   assert.equal(readFileSync(file,"utf8"),saved);
   owner.untrackRun("busy");
+  await run("rollback",ctx);
+  assert.equal(owner.getConfig().routing.pool,undefined);
+  await run("switch test",ctx);
+  writeFileSync(path.join(dir,"test.json"),JSON.stringify({routing:{pool:["changed/*"]},budgets:{maxWaves:37}}));
+  await run("profile",ctx);
+  assert.deepEqual(owner.getConfig().routing.pool,["changed/*"]);
+  assert.equal(owner.configForRun(cwd).budgets.maxWaves,37);
   await run("switch -",ctx);
   assert.deepEqual(JSON.parse(readFileSync(file,"utf8")),{});
   assert.equal(owner.getConfig().routing.pool,undefined);

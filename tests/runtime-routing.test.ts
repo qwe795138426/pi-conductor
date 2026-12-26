@@ -8,6 +8,19 @@ import { createIsolatedWorkerSession } from "../src/session.ts";
 import { Orchestrator } from "../src/orchestrator/orchestrator.ts";
 import { createFakeSdk, fakeModel, FakeRegistry, makeTempDir } from "./helpers/fakes.ts";
 
+test("pause admission only for a completely quota-cooled eligible pool",async()=>{
+  const config=defaultConfig();
+  config.routing.pool=["p/*"];
+  const registry=new FakeRegistry([fakeModel("p","beta-pro"),fakeModel("q","other-pro")]);
+  const router=new AdaptiveModelRouter({config,registry,now:()=>new Date(1000000)});
+  router.recordOutcome({modelRef:"p/beta-pro",failure:true});
+  assert.equal(await router.admissionDelayMs(),0);
+  router.recordOutcome({modelRef:"p/beta-pro",quotaExhausted:true});
+  assert.equal(await router.admissionDelayMs(),config.retry.quotaCooldownMs);
+  registry.setModels([fakeModel("p","beta-pro"),fakeModel("p","another-pro")]);
+  assert.equal(await router.admissionDelayMs(),0);
+});
+
 test("Chinese routing and per-task outcomes survive an offline restart", async () => {
   const temp = makeTempDir();
   try {

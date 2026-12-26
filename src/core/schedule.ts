@@ -1,3 +1,4 @@
+import path from "node:path";
 import { criticalOrder } from "./pipeline.ts";
 
 /** The same admission limits and queue counts used by the dispatch event pump. */
@@ -35,7 +36,21 @@ export function canDispatch(policy: AdmissionPolicy, state: AdmissionState): boo
       state.prepared + state.workers + state.waitingReviews + state.reviewers < publicationHighWater(policy) + policy.limit);
 }
 
-export interface ScheduleTask { id: string; dependencies: readonly string[] }
+export interface ScheduleTask { id: string; dependencies: readonly string[]; readOnly?:boolean; predictedFiles?:readonly string[] }
+
+// Serialize overlapping literal write predictions until publication. No extra
+// success edges: a failed writer cannot poison an independent successor.
+export class WriteReservations {
+  private files=new Map<string,string[]>();
+  acquire(task:ScheduleTask) {
+    if(task.readOnly || !task.predictedFiles?.length) return true;
+    const keys=task.predictedFiles.map(s=>path.posix.normalize(s.replaceAll("\\","/")).replace(/\/$/,"").toLowerCase());
+    for(const held of this.files.values()) if(held.some(a=>keys.some(b=>a===b || a.startsWith(b+"/") || b.startsWith(a+"/")))) return false;
+    this.files.set(task.id,keys);
+    return true;
+  }
+  release(id:string) { this.files.delete(id); }
+}
 
 /** Per-task samples in milliseconds. Omitted stages use a share of the total estimate. */
 export interface StageDurations { workerMs: number; reviewMs: number; publishMs: number }
@@ -113,6 +128,7 @@ export function simulateSchedule<T extends ScheduleTask>(tasks: readonly T[], op
   if (review && !reviewerCapacity) throw new Error("Review requires reviewer capacity");
   const policy: AdmissionPolicy = {limit, reviewers: reviewerSlots, overlapPublication: options.overlapPublication && publication};
   const pending = new Set(tasks);
+  const reservations=new WriteReservations();
   if (new Set(tasks.map(task => task.id)).size !== tasks.length) throw new Error("Duplicate task id");
   const done = new Set<string>();
   const weights = new Map(tasks.map(task => [task.id, duration(options.weight(task), "task")]));
@@ -147,6 +163,7 @@ export function simulateSchedule<T extends ScheduleTask>(tasks: readonly T[], op
   };
   const finishTask = (item: Item<T>) => {
     item.timeline.publishedMs = time;
+    reservations.release(item.task.id);
     done.add(item.task.id);
   };
   const prepare = (item: Item<T>) => {
@@ -185,6 +202,7 @@ export function simulateSchedule<T extends ScheduleTask>(tasks: readonly T[], op
     const ready = [...pending].filter(task => task.dependencies.every(id => done.has(id)));
     for (const task of criticalOrder([...pending], ready, task => weights.get(task.id)!)) {
       if (!canDispatch(policy, state())) break;
+      if(publication && !reservations.acquire(task)) continue;
       pending.delete(task);
       workers++;
       const timeline: MutableTimeline = {id: task.id, startMs: time};

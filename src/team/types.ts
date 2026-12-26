@@ -75,6 +75,7 @@ export interface TaskMergeResult {
 }
 
 export interface TeamTaskState extends TeamTask {
+  facts?: import("../core/facts.ts").FactRecord;
   /** False while publication is pending or unconfirmed. */
   published?: boolean;
   status: TeamTaskStatus;
@@ -334,6 +335,7 @@ export interface TeamRunOptions {
   signal?: AbortSignal;
   /** Optional safe, bounded progress callback invoked on lifecycle events. */
   onProgress?: (update: RunProgressUpdate) => void;
+  onPublishedMs?:(id:string,ms:number)=>void;
   estimateMs?: (task:{title:string;scope:string})=>number;
   onOutcome?: (outcome: import("../types.ts").RoutingOutcome) => void;
   now?: () => Date;

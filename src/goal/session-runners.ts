@@ -162,7 +162,7 @@ async function runSession(
   const recordRoleFailure = (failure: ReturnType<typeof classifyFailure>) => {
     const ref = sessionResult.capabilities.model?.ref ?? (selected.model ? `${selected.model.provider}/${selected.model.id}` : undefined);
     if (!ref) return;
-    options.onOutcome?.({ modelRef: ref, sessionId, taskKind: role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role), failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
+    options.onOutcome?.({ modelRef: ref, sessionId, role, taskKind: role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role), failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
   };
   let unsubscribe: (() => void) | undefined;
   let unsubscribeBus: (() => void) | undefined;
@@ -252,7 +252,7 @@ async function runSession(
       return {status:"failed", error:"Missing or invalid TASK_RESULT status", errorCode:"tool_protocol",
         retryable:false, turns:output.turns || 1, model:modelRef, checkReceipts:output.checkReceipts};
     }
-    if (modelRef && (role !== "worker" || parsedTaskResult?.status === "done")) options.onOutcome?.({modelRef,sessionId,success:true,taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
+    if (modelRef && (role !== "worker" || parsedTaskResult?.status === "done")) options.onOutcome?.({modelRef,sessionId,role,success:true,effectiveDurationMs:Date.now()-Date.parse(startedAt),taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
     return {
       status: parsedTaskResult?.status ?? "done",
       checkReceipts: output.checkReceipts,

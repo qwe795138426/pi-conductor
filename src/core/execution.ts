@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { criticalOrder } from "./pipeline.ts";
-import { canDispatch, canPublish, canReview, type AdmissionState } from "./schedule.ts";
+import { WriteReservations, canDispatch, canPublish, canReview, type AdmissionState } from "./schedule.ts";
 import type { ResourceScheduler } from "../resources.ts";
 import { roles, type Role } from "./roles.ts";
 
@@ -12,7 +12,12 @@ export class RunExecution {
   private readonly runId: string;
   private readonly resources: Pick<ResourceScheduler,"run">;
 
-  constructor(runId: string, resources: Pick<ResourceScheduler,"run">, observe?: (id:string,event:string)=>void) {
+  private readonly before?: (id:string,signal?:AbortSignal)=>Promise<void>;
+  private readonly timing?: (id:string,role:Role,ms:number)=>void;
+  constructor(runId: string, resources: Pick<ResourceScheduler,"run">, observe?: (id:string,event:string)=>void,
+    before?:(id:string,signal?:AbortSignal)=>Promise<void>, timing?:(id:string,role:Role,ms:number)=>void) {
+    this.before=before;
+    this.timing=timing;
     this.observe = observe;
     this.runId = runId;
     this.resources = resources;
@@ -20,17 +25,21 @@ export class RunExecution {
 
   bind<Request extends { signal?: AbortSignal }, Result>(role: Role, run: Runner<Request,Result>): Runner<Request,Result> {
     const {pool} = roles[role];
-    return request => {
+    return async request => {
       const req=request as {task?:{id?:string};taskId?:string;replanScope?:string};
       const id=req.task?.id ?? req.taskId ?? "@"+role;
+      if(this.before) await this.before(id,request.signal);
+      request.signal?.throwIfAborted();
       this.observe?.(id,"queued");
       const resume=queueClock.getStore()?.();
       return this.resources.run(pool, this.runId, request.signal, async () => {
         resume?.();
         this.observe?.(id,role==="planner" && req.replanScope ? "replan_started" : role);
         request.signal?.throwIfAborted();
+        const start=performance.now();
         const result = await run(request);
         request.signal?.throwIfAborted();
+        this.timing?.(id,role,performance.now()-start);
         return result;
       }).finally(()=>{
         resume?.();
@@ -86,6 +95,7 @@ export async function dispatch<T extends Node>(options: {
   overlapPublication?: boolean;
 }): Promise<void> {
   const admitted = new Set<string>();
+  const reservations=new WriteReservations();
   const active = new Set<Promise<void>>();
   const reviews: Array<(grant:boolean)=>void> = [];
   const prepared: T[] = [];
@@ -123,7 +133,7 @@ export async function dispatch<T extends Node>(options: {
   }
   async function publish(task:T) {
     try { if (!await options.settle!(task)) stopped=true; }
-    finally { publishing=false; }
+    finally { reservations.release(task.id); publishing=false; }
   }
   try {
     while (!stopped && await options.checkpoint() && !stopped) {
@@ -140,7 +150,7 @@ export async function dispatch<T extends Node>(options: {
       if ((overlap || (!publishing && !prepared.length)) && !stopped) {
         for (const task of options.ready()) {
           if (!canDispatch(policy,state())) break;
-          if (admitted.has(task.id)) continue;
+          if (admitted.has(task.id) || (overlap && !reservations.acquire(task))) continue;
           admitted.add(task.id);
           workers++;
           track(execute(task));

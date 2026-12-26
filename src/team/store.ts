@@ -5,6 +5,7 @@ import { matchesWorkspaceIdentity, type WorkspaceIdentity as DirectoryIdentity }
 import { trackIntermediate } from "../intermediates.ts";
 import { assertCheckpointPath, verifyWorkspaceIdentity, type WorkspaceIdentity } from "../checkout-lock.ts";
 import { runGit, WorktreeManager } from "./worktree.ts";
+import { captureFacts } from "../core/facts.ts";
 import { normalizeTeamTasks, planTeamWaves } from "./waves.ts";
 import { workerSucceeded } from "../core/recovery.ts";
 
@@ -297,11 +298,17 @@ export class TeamStore {
       if (!evidence || evidence.worker !== this.taskArtifactDigest(task.id, "worker.json")) throw new TeamStoreError(`task worker evidence digest mismatch: ${task.id}`);
       const artifact = this.readTaskArtifact(task.id, "worker.json") as {taskId?:string; attempt?:number; result?: import("./types.ts").TeamWorkerResult};
       if (artifact.taskId !== task.id || artifact.attempt !== task.attempts || !artifact.result || !workerSucceeded(artifact.result)) throw new TeamStoreError(`task has invalid worker evidence: ${task.id}`);
+      if (!saved.reviewRequired && (task.reviewEvidence || task.facts)) throw new TeamStoreError("Unexpected review evidence");
       if (saved.reviewRequired) {
         if (!evidence.review || evidence.review !== this.taskArtifactDigest(task.id, "review.json")) throw new TeamStoreError(`task review evidence digest mismatch: ${task.id}`);
         const review = this.readTaskArtifact(task.id, "review.json") as import("../goal/types.ts").ReviewResult;
         if (review.decision !== "pass" || review.error || !Array.isArray(review.criteria) || review.criteria.length !== task.acceptanceCriteria.length ||
             task.acceptanceCriteria.some(c => review.criteria.filter(r => r.criterion === c && r.passed === true && typeof r.evidence === "string" && r.evidence.trim()).length !== 1)) throw new TeamStoreError(`task has invalid review evidence: ${task.id}`);
+        const reviewed=review.criteria.filter(c=>c.passed && c.evidence).slice(0,3).map(c=>c.evidence!.slice(0,160));
+        if(task.reviewEvidence && JSON.stringify(task.reviewEvidence)!==JSON.stringify(reviewed))
+          throw new TeamStoreError("Reviewed projection mismatch");
+        if(task.facts && JSON.stringify(captureFacts(this.repoRoot,{...task,reviewEvidence:reviewed}))!==JSON.stringify(task.facts))
+          task.facts={version:1,source:{id:task.id},files:[],evidence:[]}; // invalidate without replaying a published task
       }
     }
     if (state.status === "complete" && state.tasks.some(t => t.status !== "completed" || t.published !== true)) throw new TeamStoreError("completed team contains unpublished tasks");
