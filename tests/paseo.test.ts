@@ -248,6 +248,38 @@ test("offline Team plan uses real dependencies, role routes and workspace constr
   assert.equal(existsSync(path.join(temp.dir,"pi-conductor/slots")),false);
 });
 
+test("changed policy allows only matching live resume and blocks stale checkpoint entry",async t=>{
+  const temp=makeTempDir(); t.after(temp.cleanup);
+  const cwd=temp.dir,agentDir=path.join(cwd,"agent");
+  mkdirSync(agentDir);
+  const owner=createOrchestrator({cwd,agentDir,config:defaultConfig()});
+  const {pi,tools,commands,handlers}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  const messages:string[]=[];
+  const ctx={cwd,hasUI:false,ui:{notify:(s:string)=>messages.push(s)}};
+  await handlers.get("session_start")![0]({},ctx);
+  const {GoalController}=await import("../src/goal/types.ts");
+  const controller=new GoalController();
+  owner.trackRun({runId:"live",mode:"goal",cwd,controller});
+  controller.pause();
+  const file=path.join(agentDir,"pi-conductor.json");
+  writeFileSync(file,JSON.stringify({routing:{pool:["new/*"]}}));
+  const control=tools.get("conductor_control")!.execute as ToolExec;
+  for(const action of ["resume"," RESUME "," CONTINUE "]) {
+    const result=await control("x",{action,runId:"other"},undefined,undefined,ctx);
+    assert.match(result.content[0].text,/configuration changed/);
+  }
+  await commands.get("conductor")!.handler("resume other",ctx);
+  assert.match(messages.at(-1)!,/busy/);
+  assert.equal(owner.getConfig().routing.pool,undefined);
+  await control("x",{action:"resume",runId:"live"},undefined,undefined,ctx);
+  assert.equal(controller.isPaused(),false);
+  owner.untrackRun("live");
+  writeFileSync(file,"{");
+  await commands.get("conductor")!.handler("resume other",ctx);
+  assert.match(messages.at(-1)!,/routing disabled/i);
+});
+
 test("interactive profile switch is confirmed, persistent and scoped; cancellation, invalid, headless and busy switches do not write",async t=>{
   const temp=makeTempDir();t.after(temp.cleanup);
   const cwd=temp.dir,agentDir=path.join(cwd,"agent"),dir=path.join(agentDir,"pi-conductor.d");

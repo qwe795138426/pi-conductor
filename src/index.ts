@@ -304,7 +304,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   type Scope={owner:Orchestrator; state:typeof loadedState};
   const projects=new Map<string,Scope>();
   const canonical=(cwd:string)=>{try{return realpathSync(cwd);}catch{return path.resolve(cwd);}};
-  function scopeFor(cwd:string,ctx?:ExtensionContextLike,start:boolean|"resume"=false):Scope {
+  function scopeFor(cwd:string,ctx?:ExtensionContextLike,start=false,liveResume?:string):Scope {
     const root=canonical(cwd);
     const host=root===canonical(orchestrator.cwd);
     const existing=host ? {owner:orchestrator,state:loadedState} : projects.get(root);
@@ -314,7 +314,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     if(existing) {
       if((!host || trusted===sessionTrusted) && state.error===existing.state.error && configVersion(state.loaded)===configVersion(existing.state.loaded)) return existing;
       if(pending.has(existing.owner) || existing.owner.listActiveRuns().length) {
-        if(start && !(existing.owner.listActiveRuns().length && start==="resume")) throw new Error("Workspace configuration changed during an active run; retry after it finishes");
+        if(start && !(liveResume!==undefined && existing.owner.getActiveRun(liveResume || undefined))) throw new Error("Workspace configuration changed during an active run; retry after it finishes");
         return existing;
       }
       if(host) {
@@ -352,15 +352,15 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       const [,params,,,ctx]=args;
       try {
         const cwd=toolCwd(ctx ?? activeCtx,params.cwd);
-        const starting=["conductor_team","conductor_goal"].includes(definition.name) ||
-          (definition.name==="conductor_control" && (["continue","resume-team","continue-team"].includes(String(params.action).toLowerCase()) ||
-          (params.action==="resume" && params.cwd===undefined)));
-        const scope=scopeFor(cwd,ctx,starting && params.action==="resume" ? "resume" : starting);
+        const action=definition.name==="conductor_control" ? String(params.action).trim().toLowerCase() : "";
+        const resume=action==="resume" && params.cwd===undefined;
+        const target=typeof params.runId==="string" ? params.runId.trim() : "";
+        const disk=["continue","resume-team","continue-team"].includes(action);
+        const scope=scopeFor(cwd,ctx,disk || resume || ["conductor_team","conductor_goal"].includes(definition.name),
+          resume ? target : undefined);
         const {owner}=scope;
         const diagnostic=["conductor_doctor","conductor_status","conductor_runs"].includes(definition.name);
-        const liveControl=definition.name==="conductor_control" &&
-          !["continue","resume-team","continue-team"].includes(String(params.action)) &&
-          (params.action!=="resume" || params.cwd!==undefined || owner.listActiveRuns().length);
+        const liveControl=definition.name==="conductor_control" && !disk && (!resume || owner.getActiveRun(target || undefined));
         if(scope.state.error && !diagnostic && !liveControl) return errorResult(scope.state.error);
         pending.set(owner,(pending.get(owner) ?? 0)+1);
         try {
@@ -447,7 +447,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       const selection={cwd,agentDir:orchestrator.agentDir,projectTrusted:ctx.isProjectTrusted?.()===true};
       try {
         if (["goal","team","continue","resume","plan","config","profile","diff","explain","abilities"].includes(subcommand))
-          scopeFor(cwd,ctx,subcommand==="resume"?"resume":["goal","team","continue"].includes(subcommand));
+          scopeFor(cwd,ctx,["goal","team","continue","resume"].includes(subcommand),subcommand==="resume"?rest:undefined);
         const show=(data:unknown)=>notify(JSON.stringify(data,null,2));
         if(subcommand==="profiles") return show(listProfiles(selection.agentDir));
         if(subcommand==="pools") return show(listNamedPools(selection.agentDir));
@@ -465,7 +465,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         notify(error instanceof ProjectSelectionError ? error.message : "Invalid or busy configuration; check project files and active runs","error");
         return;
       }
-      if (configError && ["plan","goal","team","continue"].includes(subcommand)) {
+      if (configError && (["plan","goal","team","continue"].includes(subcommand) ||
+          (subcommand==="resume" && !orchestrator.getActiveRun(rest || undefined)))) {
         notify(configError,"error");
         return;
       }
