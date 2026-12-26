@@ -54,7 +54,7 @@ export class Orchestrator {
 
   // Persist only category aggregates. Freeze estimates for a dispatch run so
   // that sibling completions cannot reorder the same frontier unpredictably.
-  private estimates() {
+  durationEstimates() {
     const cache=new Map<string,number>();
     if (!this.config.routing.recordDecisions) return undefined;
     return (task:{title:string;scope:string})=>{
@@ -657,7 +657,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         now: this.now,
         signal: options.signal,
-        onProgress,estimateMs:this.estimates(),
+        onProgress,estimateMs:this.durationEstimates(),
         onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
       };
       const result = continueDir
@@ -883,7 +883,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         autoCommit: options.autoCommit,
         signal: options.signal,
-        onProgress,estimateMs:this.estimates(),
+        onProgress,estimateMs:this.durationEstimates(),
         onOutcome: (outcome) => this.router.recordOutcome(outcome),
         now: this.now,
       };

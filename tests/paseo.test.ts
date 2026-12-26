@@ -214,6 +214,34 @@ test("Paseo profiles isolate concurrent target pools and fallback, without trans
   assert.equal(existsSync(owner.getRoutingLogPath()),false);
 });
 
+test("offline Team plan uses real dependencies, role routes and workspace constraints without execution",async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const config=defaultConfig();
+  writeFileSync(path.join(temp.dir,"pi-conductor.json"),JSON.stringify({budgets:{maxWaves:2}}));
+  const owner=createOrchestrator({cwd:temp.dir,agentDir:temp.dir,config});
+  const {pi,tools}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  const ctx={cwd:temp.dir,mode:"rpc",modelRegistry:new FakeRegistry([fakeModel("local","mini"),fakeModel("local","pro")])};
+  const tasks=["short","chain","downstream","finish"].map(id=>({id,title:id,scope:"inspect",acceptanceCriteria:["checked"],
+    after:id==="downstream"?["chain"]:[],final:id==="finish"}));
+  const call=(args:object)=>(tools.get("conductor_plan")!.execute as ToolExec)("plan",{tasks,...args},undefined,undefined,ctx);
+  const parallel=await call({readOnly:true,maxConcurrency:3});
+  assert.deepEqual(parallel.details.waves,[["short","chain"],["downstream"],["finish"]]);
+  assert.deepEqual((parallel.details.schedule as {order:string[]}).order,["chain","short","downstream","finish"]);
+  assert.equal((parallel.details.schedule as {peak:number}).peak,2);
+  assert.deepEqual(parallel.details.blockers,["Wave budget exceeded: 3 > 2"]);
+  assert.ok((parallel.details.candidates as {worker:unknown;reviewer:unknown}[]).every(c=>c.worker&&c.reviewer));
+  const shared=await call({worktrees:false,maxConcurrency:5});
+  assert.equal((shared.details.schedule as {peak:number}).peak,1);
+  assert.match(JSON.stringify((await call({worktrees:true})).details.blockers),/Git baseline/);
+  assert.equal((await call({tasks:[{...tasks[0],after:["missing"]}]})).isError,true);
+  assert.equal((await call({readOnly:true,worktrees:true})).isError,true);
+  assert.equal(owner.getRouter().getDecisions().length,0);
+  assert.equal(owner.listRuns().length,0);
+  assert.equal(existsSync(owner.getRoutingLogPath()),false);
+  assert.equal(existsSync(path.join(temp.dir,"pi-conductor/slots")),false);
+});
+
 test("Paseo doctor and preview read live pools without logging or starting sessions", async () => {
   const temp = makeTempDir();
   try {

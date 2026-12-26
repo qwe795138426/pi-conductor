@@ -10,6 +10,7 @@ import { createToolProgressReporter, startHeartbeat } from "./progress.ts";
 import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
 import { formatRoutingEntries, formatRunList, resolveRoutingLogPath } from "./orchestrator/observability.ts";
 import type { OrchestratorGoalOptions, OrchestratorTeamOptions } from "./orchestrator/types.ts";
+import { previewTeam } from "./team/preview.ts";
 import { normalizeTeamTasks } from "./team/waves.ts";
 import {
   ConductorDashboard,
@@ -368,6 +369,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     "runs",
     "config",
     "profile",
+    "plan",
     "reload",
     "capabilities",
     "goal",
@@ -405,6 +407,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             "  reload                             reload project policies while idle",
             "  capabilities [role] [phase]        show resolved role policy/capabilities",
             "  goal <goal text>                   run goal mode with planner/worker/reviewer pipeline",
+            "  plan <tasks-json|path>             preview team schedule, model pools and blockers without running",
             "  team <tasks-json|path>             run team mode from a task graph JSON array or file",
             "  pause [runId]                      pause active run",
             "  resume [runId]                     resume paused run",
@@ -590,9 +593,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         return;
       }
 
-      if (subcommand === "team") {
+      if (subcommand === "team" || subcommand === "plan") {
         if (!rest) {
-          notify("Usage: /conductor team <tasks-json|path-to-json>", "warning");
+          notify(`Usage: /conductor ${subcommand} <tasks-json|path-to-json>`, "warning");
           return;
         }
         try {
@@ -602,6 +605,15 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             ? trimmed
             : readFileSync(path.resolve(cwd, trimmed), "utf8");
           const parsed = JSON.parse(rawText) as unknown;
+          if(subcommand==="plan") {
+            const opts=parsed && typeof parsed==="object" && !Array.isArray(parsed) ? parsed as Record<string,unknown> : {};
+            const plan=await previewTeam(orchestrator,{cwd,tasks:parsed,registry:ctx.modelRegistry as never,
+              readOnly:opts.readOnly===true,worktrees:typeof opts.worktrees==="boolean"?opts.worktrees:undefined,
+              autoCommit:typeof opts.autoCommit==="boolean"?opts.autoCommit:undefined,
+              baseRef:typeof opts.baseRef==="string"?opts.baseRef:undefined,maxConcurrency:parseNumberOption(opts.maxConcurrency)});
+            notify(JSON.stringify(plan,null,2),plan.blockers.length?"warning":"info");
+            return;
+          }
           const tasks = normalizeTeamTasks(parsed);
           notify(`starting team run with ${tasks.length} task(s)`);
           const result = await orchestrator.runTeam({
@@ -702,6 +714,23 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         };
         return { content: [{type:"text",text:JSON.stringify(details,null,2)}], details };
       },
+    });
+    register({
+      name:"conductor_plan",
+      label:"Conductor Plan",
+      description:"Preview Team dependencies, weighted schedule, initial model candidates and blockers for cwd. No inference, worktree, run or commit.",
+      parameters:Type.Object({cwd:workspaceDirectory,tasks:Type.Array(teamTaskSchema,{minItems:1,maxItems:256}),
+        readOnly:Type.Optional(Type.Boolean()),worktrees:Type.Optional(Type.Boolean()),autoCommit:Type.Optional(Type.Boolean()),
+        baseRef:Type.Optional(Type.String()),maxConcurrency:Type.Optional(Type.Integer({minimum:1}))}),
+      async execute({owner,state},_id,params,_signal,_update,ctx) {
+        const plan=await previewTeam(owner,{cwd:toolCwd(ctx,params.cwd),tasks:params.tasks,
+          registry:ctx?.modelRegistry as never,readOnly:params.readOnly===true,
+          worktrees:typeof params.worktrees==="boolean"?params.worktrees:undefined,
+          autoCommit:typeof params.autoCommit==="boolean"?params.autoCommit:undefined,
+          baseRef:typeof params.baseRef==="string"?params.baseRef:undefined,maxConcurrency:parseNumberOption(params.maxConcurrency)});
+        const details={...plan,configSources:state.loaded.sources,pool:state.loaded.config.routing.pool ?? null};
+        return {content:[{type:"text",text:JSON.stringify(details,null,2)}],details};
+      }
     });
     register({
       name: "conductor_route_preview",

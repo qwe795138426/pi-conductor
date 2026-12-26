@@ -385,6 +385,7 @@ export class ResourceScheduler {
   // slot while owning this lock. Persist numbers, not provider payloads.
   window<T extends Record<string,number>>(scope:string,initial:T,change?:(value:T)=>void):T {
     if (!this.dir) { change?.(initial); return initial; }
+    if (!change && !lstatSync(this.dir,{throwIfNoEntry:false})) return initial;
     prepare(this.dir,undefined,this.portable);
     const file=path.join(this.dir,"window-"+key(scope)+".json");
     const lock=change && acquirePortableLockSyncWait(file+".lock",250);
