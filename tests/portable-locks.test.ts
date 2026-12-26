@@ -21,6 +21,8 @@ test("portable owner requires matching boot and namespace before treating a PID 
     writeFileSync(file,JSON.stringify({...record,processStamp}));
     assert.equal(isPortableLockHeld(lock),true);
   }
+  writeFileSync(file,JSON.stringify({...record,pid:2147483647,processStamp:record.processStamp.replace(/:\d+:\d+$/,":0:1")}));
+  assert.equal(isPortableLockHeld(lock),true,"invisible foreign PID is not a dead local PID");
   writeFileSync(file,JSON.stringify({...record,processStamp:record.processStamp+":0"}));
   assert.equal(isPortableLockHeld(lock),true);
   writeFileSync(file,JSON.stringify({...record,processStamp:record.processStamp.replace(/:\d+$/,":1")}));

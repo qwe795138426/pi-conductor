@@ -77,9 +77,12 @@ function processStamp(pid:number):string|undefined {
 
 const ownStamp=processStamp(process.pid);
 function ownerAlive(owner:PortableOwner) {
-  if(!isProcessAlive(owner.pid)) return false;
   const stamp=owner.processStamp;
-  if(!stamp || !/^[a-f0-9-]{36}:\d+:\d+$/.test(stamp)) return true;
+  if(!stamp) return isProcessAlive(owner.pid); // legacy, non-Linux, or no procfs
+  if(!/^[a-f0-9-]{36}:\d+:\d+$/.test(stamp) || !ownStamp) return true;
+  // ESRCH in an unrelated PID namespace does not prove the owner is dead.
+  if(stamp.slice(0,stamp.lastIndexOf(":"))!==ownStamp.slice(0,ownStamp.lastIndexOf(":"))) return true;
+  if(!isProcessAlive(owner.pid)) return false;
   const current=processStamp(owner.pid);
   return !current || current===stamp || current.slice(0,current.lastIndexOf(":"))!==stamp.slice(0,stamp.lastIndexOf(":"));
 }
