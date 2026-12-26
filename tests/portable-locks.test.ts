@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import fs, { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -43,6 +44,35 @@ test("portable lock takes over a dead owner and refuses a live owner", () => {
   assert.notEqual(readPortableOwner(lock)?.token, "dead");
   assert.equal(tryAcquirePortableLockSync(lock, { staleMs: 60_000 }), undefined);
   recovered!.release();
+});
+
+test("portable takeover does not retire a new holder after a missing guarded probe",t=>{
+  const root=mkdtempSync(path.join(tmpdir(),"conductor-guard-race-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const dir=path.join(root,"mutex.lock");
+  mkdirSync(dir);
+  writeFileSync(path.join(dir,"owner.json"),JSON.stringify({pid:2**30,token:"dead"}));
+  const original=fs.lstatSync;
+  let injected=false;
+  // Simulate the exact gap between the kernel returning ENOENT and the
+  // contender handling it. A new owner has just mkdir'd but not written yet.
+  const probe=t.mock.method(fs,"lstatSync",(file:fs.PathLike,...args:unknown[])=>{
+    if(file===dir && !injected && existsSync(dir+".takeover")) {
+      injected=true;
+      fs.unlinkSync(path.join(dir,"owner.json"));fs.rmdirSync(dir);
+      mkdirSync(dir);
+      throw Object.assign(new Error("released"),{code:"ENOENT"});
+    }
+    return Reflect.apply(original,fs,[file,...args]);
+  });
+  syncBuiltinESMExports();
+  try {
+    const acquired=tryAcquirePortableLockSync(dir);
+    acquired?.release();
+    assert.equal(injected,true);
+    assert.equal(acquired,undefined);
+    assert.deepEqual(fs.readdirSync(root),["mutex.lock"]);
+  } finally {probe.mock.restore();syncBuiltinESMExports();}
 });
 
 test("cleanup lock path is stable for equivalent roots", () => {

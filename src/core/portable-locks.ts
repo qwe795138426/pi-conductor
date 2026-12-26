@@ -91,12 +91,23 @@ function retire(dir:string):void {
 
 function staleReason(dir: string, now: number, staleMs: number): boolean {
   let st;
-  try { st = lstatSync(dir); } catch { return true; }
+  // Missing is not stale. Between an EEXIST and this probe the old owner
+  // can release; retiring a missing path could then move a new owner's lock.
+  try { st = lstatSync(dir); } catch { return false; }
   if (!st.isDirectory() || (process.getuid && st.uid!==process.getuid())) return false;
   const owner = readPortableOwner(dir);
   // A suspended process is not a dead process. Fail closed on an unreadable
   // owner; only an empty, abandoned initialization directory can expire.
-  if (!owner) return !existsSync(ownerFile(dir)) && now - st.mtimeMs > staleMs;
+  if (!owner) {
+    if (existsSync(ownerFile(dir)) || now-st.mtimeMs<=staleMs) return false;
+    // Unlinking the owner during release changes the directory. Never apply
+    // the age of a previous occupant to an empty replacement.
+    try {
+      const after=lstatSync(dir);
+      return after.dev===st.dev && after.ino===st.ino && after.ctimeMs===st.ctimeMs &&
+        after.mtimeMs===st.mtimeMs && !existsSync(ownerFile(dir));
+    } catch { return false; }
+  }
   return !isProcessAlive(owner.pid);
 }
 
