@@ -129,6 +129,25 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **运行中追加需求**：仅有一个活跃 goal/team 时，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
 - `/conductor goal` 与 `/conductor team` 也会转发 `ctx.signal`，cwd 解析规则见下节 Paseo/headless。
 
+### 0.8.0：Paseo 原生运行看板
+
+Pi 与 Paseo 插件分别安装。后者是有宿主权限的可信插件，先审查代码；Paseo ≥ 0.22.4 且已开启插件时，从本仓库的 0.8.0 检出目录执行：
+
+```sh
+paseo plugin install "$PWD/paseo-conductor"
+paseo plugin ls paseo-conductor
+# 升级本地源码后
+paseo plugin reload paseo-conductor
+```
+
+在工作区 Command Center 打开 **Conductor · 运行看板**。Paseo 内新启动的 Goal / Team 自动提供看板；命令行 Pi 可设 `PI_CONDUCTOR_DASHBOARD=1` 开启，设 0 禁用。Pi 和守护进程须为同用户、同一 `PI_CODING_AGENT_DIR`（默认 ~/.pi/agent，放在工作区外）。服务端按 SDK 返回的真实目录精确匹配，不扫描子项目；同目录的多个工作区共享视图，不构成不同权限域。
+
+- 在线运行显示安全发布计数、分层依赖、任务阶段、静默时间、待答 ID、进程内角色/来源容量和模型冷却。按工作区最多 16 个运行、每图 256 行/每行 16 条边。不可解的层标为 ?。进程容量不等于跨宿主总量。
+- 可暂停、在线继续、追加需求、按 ID 回复、二次确认取消。**不能**批准、开新运行或从磁盘恢复。请求带运行实例 ID，复用同名 runId 不会接收旧面板命令。断线时不自动重试，请先查状态。
+- 运行只向私有 `.pi-conductor-live` 发布临时遥测，文件变化触发推送，不轮询消息。复用运行心跳、结束撤下，超 60 秒失效；宿主异常退出后，同工作区下次启动会有界检查已死亡的记录。遥测不含工具参数、模型正文、求助正文或控制令牌。问题内容与历史记录请查原会话或 `conductor_status`。项目、任务和模型 ID 请勿填入秘密。
+- Linux portable 锁记录 boot ID、PID namespace 和 start ticks，只有同一命名空间内可证实的 PID 复用才按该证据接管。无可用 /proc 时保留既有存活检查，不靠心跳年龄抢占存活锁。
+- 离线故障演练：`npm run soak -- --rounds 200 --seed 80`，模拟分支汇合、路径冲突、评审、发布、中止。它不是数日真实模型可靠性证明。
+
 ### Paseo / headless / RPC 使用
 
 扩展不依赖 TTY；`ctx.ui` 缺失、RPC、`--no-session` 或 print/RPC 模式下，命令、工具和虚拟模型均可注册/运行。
@@ -338,7 +357,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **评审直接验证**：在具备 Linux Bubblewrap（`/usr/bin/bwrap`、可用用户命名空间）的环境，内置任务 reviewer 和 Goal 终审可用 `verify_workspace` 在断网、只读挂载的工作区独立运行 Git 状态、提交、合并基线、索引冲突阶段与差异检查，以及 Node 语法、原生测试、npm lint/test/test:unit。示例：`{"operation":"show","stage":2,"paths":["src/file.js"]}`、`{"operation":"unit","directory":"tests"}`。没有任意 shell 参数。限定 120 秒和约 16k 字符输出，临时目录位于独立内存文件系统。测试会执行仓库代码，可读取挂载的项目内容；依赖必须已就绪，需要联网、写入项目或其他运行时的测试可能无法完成。隔离失败不会回退到宿主执行。可设 `review.sandboxChecks:false` 关闭；不用于纯只读 Team、只读检查任务、纯只读 Goal 或未授权 Bash 的 worker。
 - **Goal 终审补验**：只读终审可查阅逐项独立评审证据、完整任务产物和已声明检查的执行回执。内置 Goal worker 的 Bash 调用与 `checks` 精确匹配时，仅记录检查序号、工具成败和时间；回执不等于测试覆盖证明。仅缺执行证据时，终审可返回 `needsVerification:true` 并列出 `remainingWork`，在已有权限、审批和迭代预算内定向补验，保留已完成任务，再独立评审和终审。禁止为只读计划自动开放 Shell，不把缺证据当通过。补验只保留已授权的文件读取和 Bash 工具，无直接编辑、写入、MCP 或外部扩展，插件不自动提交补验改动。Bash 仍能产生副作用，这不是操作系统沙箱。
 - **工具通道不兼容**：识别不支持的工具调用格式，独立评审可换模型重试，不将通道失败当作验收拒绝。0.2 Goal 在 `continue` 时可复用有完整证据的成功 worker 产物。已调用工具的写入 worker 不因此自动重放。
-- **生成静默保护**：内置 Goal/Team 隔离会话在来源并发和 RPM 准入后逐次计时。默认等 60 秒未见有效内容时提示，`retry.firstResponseTimeoutMs` 默认 120000；收到非空正文、思考或工具参数后改用 `retry.streamIdleTimeoutMs`（默认 90000），有进展就重新计时。单项设为 0 只关闭对应保护。连接建立、空增量和起始事件不算内容。任务总时限仍优先，需给退避和切换留够时间。SDK 的 `providerTimeoutMs` 是独立的底层选项。
+- **生成静默保护**：内置 Goal/Team 隔离会话在来源并发和 RPM 准入后逐次计时。默认等 60 秒未见有效内容时提示，`retry.firstResponseTimeoutMs` 默认 120000；收到非空正文、思考或工具参数后改用 `retry.streamIdleTimeoutMs`（默认 90000），有进展就重新计时。单次生成另受 `retry.generationTimeoutMs`（默认 300000）限制，即使持续输出也不会无限占用来源。单项设为 0 只关闭对应保护。来源排队 60 秒会提示，排队不消耗生成时钟，工具与审批仍受外层期限。连接建立、空增量和起始事件不算内容。任务总时限仍优先，需给退避和切换留够时间。SDK 的 `providerTimeoutMs` 是独立的底层选项。
 - **静默后处理**：中止当前生成、释放来源名额，按 timeout 记录模型健康并交给角色重试策略。可重放的只读角色或确认尚无工具执行的 worker 才能在预算内自动切换；已运行工具的可写任务不盲目重放。两分钟内同一路由器观察到同一来源两次生成静默，优先选择池内可用性不差的同档其他来源，不作整渠道封禁。没有合适替代时不突破池。工具执行、人工审批和排队不计入生成静默；工具仍受外层时限约束。自定义 runner、未提供 agent.streamFunction 的 SDK 不适用。中止可阻止迟到结果触发工具，不能保证上游服务器停止计费。
 - **失败传播**：session runner 会把超时、限流、provider 错误、空响应分类为结构化 `errorCode`/`retryable`/`retryAfterMs`，写入 task artifact 和事件；planner 在 replan 时收到 blocked/failed 任务及错误详情，可据此拆分、调整依赖或重新定义任务，而不是盲重试。
 - **错误与退避**：worker 的 `SettingsManager` 使用配置中的 `retry` 参数启用 Pi 自动重试和指数退避（默认 3 次，2s 起，上限 60s）；`auto_retry_start` 和 provider 错误会进入会话诊断，超时错误不再只显示 timeout。遇到 429/rate-limit 失败时，Goal 在重新调度前按 `retry-after` 或指数退避等待并写入 `task_retry_backoff` 事件。

@@ -322,6 +322,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
   const persist = (): void => {
     state.updatedAt = now().toISOString();
     store.saveAll(state);
+    options.onGraph?.(state.tasks);
   };
 
   const mailbox = options.mailbox ?? new SteeringMailbox({ now });

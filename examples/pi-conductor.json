@@ -169,6 +169,7 @@
     "providerMaxRetryDelayMs": 60000,
     "firstResponseTimeoutMs": 120000,
     "streamIdleTimeoutMs": 90000,
+    "generationTimeoutMs": 300000,
     "quotaCooldownMs": 300000
   },
   "artifacts": {

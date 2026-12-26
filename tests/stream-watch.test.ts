@@ -83,6 +83,15 @@ test('RPM and slot waiting are outside generation; silence after generation cann
   assert.equal(s.snapshot(500002)[0].stage,'waiting_model');
 });
 
+test('absolute generation cap cannot be extended by drip-fed thinking tokens',async()=>{
+  const stream=createAssistantMessageEventStream();
+  const f=fixture(()=>stream,0,{...policy,generationTimeoutMs:80,firstResponseTimeoutMs:0,streamIdleTimeoutMs:0});
+  const interval=setInterval(()=>stream.push({type:'thinking_delta',partial:message,contentIndex:0,delta:'x'}),10);
+  try { await assert.rejects(f.consume(),/conductor_generation_stall/); }
+  finally {clearInterval(interval);}
+  assert.deepEqual(f.stats(),[1,0]);
+});
+
 test('caller cancellation is not reclassified as silence or a successful completion',async()=>{
   const raw=createAssistantMessageEventStream();
   const f=fixture(()=>raw);

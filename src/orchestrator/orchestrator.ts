@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { publishBoard } from "../../paseo-conductor/server/core/live.ts";
+import { dashboardGraph, type GraphTask } from "../core/dashboard-graph.ts";
 import { sleepWithAbort } from "../retry.ts";
 import type { StageDurations } from "../core/schedule.ts";
 import { ResourceScheduler } from "../resources.ts";
@@ -9,7 +12,7 @@ import { appendFileSync, constants, openSync, closeSync, existsSync, readdirSync
 import path from "node:path";
 
 import { getMessageBus, messageFilePath, releaseMessageBus, type MessageBus } from "../messaging.ts";
-import { AdaptiveModelRouter, taskCategory } from "../model-router.ts";
+import { AdaptiveModelRouter, taskCategory, parseModelRef, isModelAllowed, isModelExcluded } from "../model-router.ts";
 import { AdaptiveRateLimiter } from "../rate-limit.ts";
 import { GoalController, type GoalRunResult } from "../goal/types.ts";
 import { continueGoal as continueGoalEngine, resumeGoal, runGoal } from "../goal/engine.ts";
@@ -52,6 +55,13 @@ import { RunExecution } from "../core/execution.ts";
 import { Supervisor } from "../core/pipeline.ts";
 
 export class Orchestrator {
+  private readonly boards=new Map<string,ReturnType<typeof publishBoard>>();
+  private readonly graphs=new Map<string,readonly GraphTask[]>();
+  private graph(runId:string,tasks:readonly GraphTask[]) {
+    if(!this.boards.has(runId)) return;
+    this.graphs.set(runId,tasks);
+    this.boards.get(runId)?.update();
+  }
   private readonly supervisors = new Map<string,Supervisor>();
 
   // Persist only category aggregates. Freeze estimates for a dispatch run so
@@ -151,6 +161,7 @@ export class Orchestrator {
 
   private observe(runId:string,id:string,event:string,messageId?:string) {
     this.supervisors.get(runId)?.observe(id,event,this.now().getTime(),messageId);
+    this.boards.get(runId)?.update();
   }
 
   pipeline(runId:string) {
@@ -366,6 +377,10 @@ export class Orchestrator {
   untrackRun(runId: string): void {
     const entry = this.activeRuns.get(runId);
     if (!entry) return;
+    this.boards.get(runId)?.close();
+    this.boards.delete(runId);
+    this.graphs.delete(runId);
+    this.router.releaseRun(runId);
     this.timings.delete(runId);
     this.supervisors.delete(runId);
     this.activeRuns.delete(runId);
@@ -416,6 +431,7 @@ export class Orchestrator {
     const run = this.getActiveRun(runId);
     if (!run) return undefined;
     run.controller.pause();
+    this.boards.get(run.runId)?.update();
     this.emit({ type: "run_paused", runId: run.runId, mode: run.mode, message: `paused ${run.runId}` });
     return run;
   }
@@ -424,6 +440,7 @@ export class Orchestrator {
     const run = this.getActiveRun(runId);
     if (!run) return undefined;
     run.controller.resume();
+    this.boards.get(run.runId)?.update();
     this.emit({ type: "run_resumed", runId: run.runId, mode: run.mode, message: `resumed ${run.runId}` });
     return run;
   }
@@ -432,6 +449,7 @@ export class Orchestrator {
     const run = this.getActiveRun(runId);
     if (!run) return undefined;
     run.controller.cancel(reason);
+    this.boards.get(run.runId)?.update();
     this.emit({ type: "run_cancelled", runId: run.runId, mode: run.mode, message: reason ?? `cancelled ${run.runId}` });
     return run;
   }
@@ -462,6 +480,7 @@ export class Orchestrator {
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
     const actions: Record<string,string> = {
+      generation_stall:"单次生成已达上限，已中止",queue_slow:"等待来源并发或 RPM 已达 60 秒",
       model_slow:"等待模型首个有效响应已达 60 秒",first_response_stall:"首个响应超时，已中止生成",
       stream_stall:"响应流静默超时，已中止生成",cooldown:"候选池冷却，等待最早恢复时间",nudge:"停滞提醒已发送",escalate:"停滞升级，等待人工检查",loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};
     this.workFeeds.set(runId, event => {
@@ -527,17 +546,35 @@ export class Orchestrator {
     dir: string, progress?: (event: RunProgressUpdate) => void) {
     const { runId, mode, cwd, controller } = info;
     const workspaceIdentity = captureWorkspaceIdentity(cwd);
+    const instance=randomUUID();
     const close = await listenControl({ agentDir: this.agentDir, cwd, runId }, command => {
       if (this.activeRuns.get(runId)?.controller !== controller || !this.controlRun(runId, command)) {
         throw new Error("No matching active run");
       }
+      this.boards.get(runId)?.update();
       return { mode, paused: controller.isPaused(), cancelled: controller.isCancelled() };
-    });
+    },{instance});
     let disconnect;
     try {
       if (!matchesWorkspaceIdentity(workspaceIdentity, cwd)) throw new Error("Active run workspace identity changed or cannot be verified");
       disconnect = this.connectRun(runId, mode, dir, progress);
-      this.trackRun({ ...info, cwd: workspaceIdentity.cwd }, workspaceIdentity);
+      const entry=this.trackRun({ ...info, cwd: workspaceIdentity.cwd }, workspaceIdentity);
+      if(process.env.PI_CONDUCTOR_DASHBOARD!=="0" && (process.env.PASEO_AGENT_ID || process.env.PI_CONDUCTOR_DASHBOARD==="1")) try {
+        const target={agentDir:this.agentDir,cwd:workspaceIdentity.cwd,runId};
+        this.boards.set(runId,publishBoard(target,instance,()=>({
+          mode,startedAt:entry.startedAt,paused:controller.isPaused(),cancelled:controller.isCancelled(),
+          graph:dashboardGraph(this.graphs.get(runId) ?? []),
+          lanes:this.pipeline(runId).slice(0,64).map(l=>({id:l.id.slice(0,128),stage:l.stage,idleMs:l.idleMs,
+            stalled:l.stalled && !controller.isPaused(),questions:this.supervisors.get(runId)?.questions(l.id) ?? []})),
+          capacity:[...Object.entries(this.resources.snapshot()).map(([name,s])=>({name,...s,until:0})),
+            ...Object.entries(this.rateLimiter.concurrencySnapshot()).slice(0,32).map(([name,s])=>({name:name.slice(0,128),...s,until:s.nextAllowedAt}))],
+          cooling:Object.entries(this.router.getModelHealthSnapshot()).filter(([ref,s])=>{
+            const model=parseModelRef(ref);
+            return model && (s.cooldownUntil??0)>Date.now() && isModelAllowed(model,this.config) && !isModelExcluded(model,this.config);
+          })
+            .slice(0,32).map(([model,s])=>({model:model.slice(0,160),until:s.cooldownUntil!})),
+        })));
+      } catch { /* panel is optional */ }
     } catch (error) {
       disconnect?.();
       await close();
@@ -576,6 +613,7 @@ export class Orchestrator {
       return true;
     }));
     const watchdog=setInterval(()=>{
+      this.boards.get(runId)?.update();
       const live=this.activeRuns.get(runId);
       if(!live || live.controller.isPaused() || live.controller.isCancelled()) return;
       const now=this.now().getTime();
@@ -682,7 +720,7 @@ export class Orchestrator {
 
   private sessionOptions(runId:string, mode:"goal"|"team", cwd:string, config:ConductorConfig, inspectionOnly=false) {
     return {
-        inspectionOnly,
+        inspectionOnly,runId,
         trustedMcpRoot: this.trustedMcpRoot === cwd ? cwd : undefined,
         config,
         router: this.router,
@@ -714,7 +752,7 @@ export class Orchestrator {
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     if (!resumeDir && !continueDir) this.maintain(runConfig,runDir,options.signal);
-    const routingStart = this.router.getDecisions().length;
+    const routingStart = this.router.decisionCursor();
     const startedAt = this.now().toISOString();
     const finish = await this.openRun({ runId, mode: "goal", controller, cwd }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
@@ -741,7 +779,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         now: this.now,
         signal: options.signal,
-        onProgress,estimateMs:this.durationEstimates(cwd),
+        onProgress,estimateMs:this.durationEstimates(cwd),onGraph:(tasks:readonly GraphTask[])=>this.graph(runId,tasks),
         onOutcome: (outcome: RoutingOutcome) => this.router.recordOutcome(outcome),
       };
       const result = continueDir
@@ -760,7 +798,7 @@ export class Orchestrator {
       });
       this.emit({ type: "usage_recorded", runId, mode: "goal", message: `recorded ${usageRecord.turns} turn(s)` });
       const handoffs = this.writeGoalHandoffs(result, runId);
-      const routingDecisions = this.router.getDecisions().slice(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
+      const routingDecisions = this.router.getDecisions(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
       const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
       const usagePath = path.join(result.runDir, "usage.json");
       const usageSummary = this.usage.summary({ runId });
@@ -916,7 +954,7 @@ export class Orchestrator {
     const runDir = resolveTeamRunDir({ repoRoot, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     if (!recovery) this.maintain(runConfig,runDir,options.signal);
-    const routingStart = this.router.getDecisions().length;
+    const routingStart = this.router.decisionCursor();
     const startedAt = this.now().toISOString();
     const finish = await this.openRun({ runId, mode: "team", controller, cwd: repoRoot }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
@@ -967,7 +1005,7 @@ export class Orchestrator {
         taskTimeoutMs: options.taskTimeoutMs,
         autoCommit: options.autoCommit,
         signal: options.signal,
-        onProgress,estimateMs:this.durationEstimates(repoRoot),
+        onProgress,estimateMs:this.durationEstimates(repoRoot),onGraph:tasks=>this.graph(runId,tasks),
         onPublishedMs:(id,ms)=>this.timing(runId,id,"publishMs",ms),
         onOutcome: (outcome) => this.router.recordOutcome(outcome),
         now: this.now,
@@ -998,7 +1036,7 @@ export class Orchestrator {
       });
       this.emit({ type: "usage_recorded", runId, mode: "team", message: `recorded ${totalTurns} task turn(s)` });
       const handoffs = this.writeTeamHandoffs(result, runId);
-      const routingDecisions = this.router.getDecisions().slice(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
+      const routingDecisions = this.router.getDecisions(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
       const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
       const usagePath = path.join(result.runDir, "usage.json");
       const usageSummary = this.usage.summary({ runId });

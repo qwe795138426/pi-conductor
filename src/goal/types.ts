@@ -410,6 +410,7 @@ export interface GoalRunOptions {
   signal?: AbortSignal;
   /** Optional safe, bounded progress callback invoked on lifecycle events. */
   onProgress?: (update: RunProgressUpdate) => void;
+  onGraph?: (tasks:readonly GoalTaskState[]) => void;
   estimateMs?: (task:{title:string;scope:string})=>number;
   onOutcome?: (outcome: import("../types.ts").RoutingOutcome) => void;
 }

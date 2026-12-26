@@ -2,7 +2,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { RateLimiterLike, RetryConfig } from "../types.ts";
 import { extractRetryAfterMs, isConcurrencyLimit } from "../retry.ts";
 
-export type StreamActivity = "provider_queue" | "provider_start" | "model_slow" | "first_response_stall" | "stream_stall";
+export type StreamActivity = "provider_queue" | "provider_start" | "model_slow" | "first_response_stall" | "stream_stall" | "generation_stall" | "queue_slow";
 
 // Bound the caller's wait even when a transport ignores abort. Remove listeners
 // per event; racing every token against one long-lived promise retains tokens.
@@ -27,21 +27,25 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
     const signal = AbortSignal.any(signals);
     signal.throwIfAborted();
     notify("provider_queue");
-    const leave = await limiter?.enterProvider?.(model.provider, signal);
+    const queued=setTimeout(()=>notify("queue_slow"),60_000);
+    let leave:(()=>void)|undefined;
     let finished = false, received = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let slow: ReturnType<typeof setTimeout> | undefined;
+    let hard: ReturnType<typeof setTimeout> | undefined;
     const release = () => {
       if (finished) return;
       finished = true;
+      clearTimeout(queued);
+      clearTimeout(hard);
       clearTimeout(timer);
       clearTimeout(slow);
       signal.removeEventListener("abort", release);
       leave?.();
     };
-    const expire = () => {
+    const expire = (absolute=false) => {
       if (finished) return;
-      const kind = received ? "stream_stall" : "first_response_stall";
+      const kind = absolute ? "generation_stall" : received ? "stream_stall" : "first_response_stall";
       // Not an SDK-retryable string. Role recovery, not Pi's same-model
       // backoff, owns this failure and checks whether any tool ran first.
       controller.abort(new Error("conductor_" + kind));
@@ -59,11 +63,16 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
     signal.addEventListener("abort", release, { once: true });
     try {
       signal.throwIfAborted();
+      leave = await limiter?.enterProvider?.(model.provider, signal);
+      if(finished) {leave?.();signal.throwIfAborted();}
       // Take the RPM ticket at dispatch, not before a long concurrency queue:
       // queued tickets must not all burst onto the wire together.
       await limiter?.acquire(model.provider, model.id, signal);
       signal.throwIfAborted();
+      clearTimeout(queued);
       notify("provider_start");
+      const max = retry.generationTimeoutMs ?? 300_000;
+      if(max) hard=setTimeout(()=>expire(true),max);
       const first = retry.firstResponseTimeoutMs ?? 120_000;
       if (first > 60_000) slow = setTimeout(() => notify("model_slow"), 60_000);
       if (first) timer = setTimeout(expire, first);

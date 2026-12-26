@@ -1,7 +1,7 @@
 import { classifyFailure, isAuthFailure, isConcurrencyLimit, isQuotaExhausted, isToolProtocolFailure } from "./retry.ts";
 
 function stopBackoff(error?: string): boolean {
-  return isQuotaExhausted(error) || isAuthFailure(error) || /conductor_(?:first_response|stream)_stall/.test(error ?? "");
+  return isQuotaExhausted(error) || isAuthFailure(error) || /conductor_(?:first_response|stream|generation)_stall/.test(error ?? "");
 }
 
 function safeFailure(error?: string): string {

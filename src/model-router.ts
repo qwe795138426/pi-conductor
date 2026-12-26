@@ -876,6 +876,7 @@ export class AdaptiveModelRouter {
   private readonly now: () => Date;
   private readonly sessions: Map<string, RouterSessionState>;
   private readonly decisions: RoutingDecision[] = [];
+  private recorded=0;
   private readonly modelCooldowns = new Map<string, number>();
   private previewOnly = false;
   // Only a real stream watchdog expiry counts, never a queue or task deadline.
@@ -972,8 +973,14 @@ export class AdaptiveModelRouter {
     return this.metrics;
   }
 
-  getDecisions(): RoutingDecision[] {
-    return [...this.decisions];
+  decisionCursor() { return this.recorded; }
+
+  releaseRun(runId:string) {
+    for(const key of this.sessions.keys()) if(key.startsWith(runId+":")) this.sessions.delete(key);
+  }
+
+  getDecisions(cursor=0): RoutingDecision[] {
+    return this.decisions.slice(Math.max(0,cursor-(this.recorded-this.decisions.length)));
   }
 
   getSessionState(sessionId: string): RouterSessionState | undefined {
@@ -1156,6 +1163,7 @@ export class AdaptiveModelRouter {
   }
 
   private recordDecision(decision: RoutingDecision): void {
+    this.recorded++;
     this.decisions.push(decision);
     if (this.decisions.length > 500) this.decisions.shift();
     this.decisionSink?.(decision);

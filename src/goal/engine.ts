@@ -182,6 +182,7 @@ function recordEvent(
 function persist(ctx: EngineContext, checkpoint: "progress" | "recovery" = "progress"): void {
   ctx.state.updatedAt = nowIso(ctx);
   ctx.store.saveAll(ctx.state, checkpoint);
+  ctx.options.onGraph?.(ctx.state.tasks);
 }
 
 function transition(ctx: EngineContext, next: GoalTransition): void {

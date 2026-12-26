@@ -16,6 +16,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionTeamRunnerOptions {
+  runId?:string;
   config: ConductorConfig;
   router?: AdaptiveModelRouter;
   registry?: ModelRegistryLike;
@@ -270,7 +271,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       options,
       "arbiter",
       "arbiter",
-      `team:arbiter:${request.taskId}:${request.branch}`,
+      `${options.runId ?? "team"}:arbiter:${request.taskId}:${request.branch}`,
       request.prompt,
       (request.attempt ?? 1)-1,
     );

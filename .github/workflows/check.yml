@@ -18,9 +18,14 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm install --ignore-scripts
       - run: npm run typecheck
+      - if: runner.os == 'Linux' && matrix.node == 24
+        run: |
+          npm ci --prefix paseo-conductor --ignore-scripts
+          npm run typecheck --prefix paseo-conductor
+          npm run soak
       - if: runner.os == 'Windows'
         run: |
-          node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts
+          node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts tests/dashboard-live.test.ts tests/dashboard-graph.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test --test-timeout=30000 --test-name-pattern="portable" tests/control.test.ts tests/resources.test.ts
       - if: runner.os == 'Linux'
@@ -41,7 +46,7 @@ jobs:
         run: &portable |
           npm install --ignore-scripts
           npm run typecheck
-          node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts
+          node --test tests/portable-locks.test.ts tests/rate-limit.test.ts tests/pipeline.test.ts tests/dashboard-live.test.ts tests/dashboard-graph.test.ts
           node --test --test-timeout=30000 --test-name-pattern="portable" tests/control.test.ts tests/resources.test.ts
       - uses: actions/setup-node@v6
         with:

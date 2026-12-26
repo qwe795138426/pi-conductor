@@ -123,6 +123,7 @@ export interface RetryConfig {
   /** Generation silence limits; zero disables the individual guard. */
   firstResponseTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
+  generationTimeoutMs?: number;
   quotaCooldownMs: number;
 }
 

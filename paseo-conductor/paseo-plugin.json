@@ -1,0 +1,6 @@
+{
+  "id":"paseo-conductor",
+  "name":"Pi Conductor",
+  "description":"Workspace-scoped live Goal and Team monitoring and control",
+  "requirements":{"paseo":">=0.22.4"}
+}

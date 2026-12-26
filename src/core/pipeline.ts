@@ -125,6 +125,7 @@ export class Supervisor {
     }
     return actions;
   }
+  questions(id:string) { return [...(this.lanes.get(id)?.pending ?? [])].filter(value=>/^msg-[a-f0-9-]{36}$/.test(value)).slice(0,8); }
   snapshot(now:number,idleMs=120_000) {
     return [...this.lanes].map(([id,l])=>({
       id,phase:l.phase,activity:l.activity,pendingInput:l.pending.size,intervention:l.intervention,

@@ -8,6 +8,18 @@ import { createIsolatedWorkerSession } from "../src/session.ts";
 import { Orchestrator } from "../src/orchestrator/orchestrator.ts";
 import { createFakeSdk, fakeModel, FakeRegistry, makeTempDir } from "./helpers/fakes.ts";
 
+test("long-lived host decision cursor survives rollover and session cleanup is run scoped",async()=>{
+  const router=new AdaptiveModelRouter({config:defaultConfig(),registry:new FakeRegistry([fakeModel("a","m")])});
+  for(let i=0;i<501;i++) await router.route({sessionId:"other:worker:1",role:"worker"});
+  const start=router.decisionCursor();
+  await router.route({sessionId:"one:worker:1",role:"worker"});
+  assert.equal(router.getDecisions().length,500);
+  assert.equal(router.getDecisions(start)[0].sessionId,"one:worker:1");
+  router.releaseRun("one");
+  assert.equal(router.getSessionState("one:worker:1"),undefined);
+  assert.ok(router.getSessionState("other:worker:1"));
+});
+
 test("two generation stalls temporarily prefer an equivalent source, never bypass or empty the pool",async()=>{
   let now=200000;
   const config=defaultConfig();

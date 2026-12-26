@@ -14,7 +14,7 @@ export function classifyFailure(message?: string, timedOut = false): FailureClas
   const text = message ?? "";
   const retryAfterMs = extractRetryAfterMs(text);
   if (/cancel(?:led|ed)|abort(?:ed)?/i.test(text)) return { code: "cancelled", retryable: false };
-  if (/conductor_(?:first_response|stream)_stall/.test(text)) return {code:"timeout",retryable:true};
+  if (/conductor_(?:first_response|stream|generation)_stall/.test(text)) return {code:"timeout",retryable:true};
   if (isToolProtocolFailure(text)) return {code:"tool_protocol",retryable:true};
   if (isQuotaExhausted(text)) return { code: "quota_exhausted", retryable: true };
   if (isAuthFailure(text)) return { code: "auth_failed", retryable: true };
