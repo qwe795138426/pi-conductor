@@ -54,8 +54,9 @@ export async function verifyRpc(root, extension) {
     writeFileSync(path.join(agent,'pi-conductor.json'), JSON.stringify({routing:{include:['localqa']},retry:{enabled:false,maxRetries:0}}));
     mkdirSync(path.join(agent,'pi-conductor.d'));
     writeFileSync(path.join(agent,'pi-conductor.projects.json'),JSON.stringify({[cwd]:'host',[target]:'project'}));
-    for(const [name,id] of [['host','local-qa'],['project','project-qa']])
-      writeFileSync(path.join(agent,'pi-conductor.d',name+'.json'),JSON.stringify({routing:{pool:['localqa/'+id]}}));
+    writeFileSync(path.join(agent,'pi-conductor.pools.json'),JSON.stringify({main:['localqa/local-qa'],target:['localqa/project-qa']}));
+    for(const [name,policy] of Object.entries({host:{routing:{pool:'main'}},base:{routing:{pool:'target'}},project:{extends:'base'}}))
+      writeFileSync(path.join(agent,'pi-conductor.d',name+'.json'),JSON.stringify(policy));
     const pi = spawn('pi',['--mode','rpc','--offline','--agent-dir',agent,'--no-session','--provider','localqa','--model','local-qa','-e',extension], {
       cwd, env:{HOME:cwd,PATH:process.env.PATH,PI_CODING_AGENT_DIR:agent},stdio:['pipe','pipe','inherit'],
     });

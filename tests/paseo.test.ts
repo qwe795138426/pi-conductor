@@ -248,6 +248,43 @@ test("offline Team plan uses real dependencies, role routes and workspace constr
   assert.equal(existsSync(path.join(temp.dir,"pi-conductor/slots")),false);
 });
 
+test("interactive profile switch is confirmed, persistent and scoped; cancellation, invalid, headless and busy switches do not write",async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const cwd=temp.dir,agentDir=path.join(cwd,"agent"),dir=path.join(agentDir,"pi-conductor.d");
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(path.join(agentDir,"pi-conductor.pools.json"),JSON.stringify({test:["x/*"]}));
+  writeFileSync(path.join(dir,"test.json"),JSON.stringify({routing:{pool:"test"}}));
+  const file=path.join(agentDir,"pi-conductor.projects.json");
+  const owner=createOrchestrator({cwd,agentDir,config:defaultConfig()});
+  const {pi,commands,handlers}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  let approve=false;
+  const messages:string[]=[];
+  const ctx={cwd,hasUI:true,ui:{select:async()=>"test",confirm:async()=>approve,notify:(s:string)=>messages.push(s)}};
+  await handlers.get("session_start")![0]({},ctx);
+  const run=commands.get("conductor")!.handler;
+  await run("switch",ctx);
+  assert.equal(existsSync(file),false);
+  approve=true;
+  await run("switch test",{...ctx,hasUI:false});
+  assert.equal(existsSync(file),false);
+  await run("switch",ctx);
+  assert.deepEqual(owner.getConfig().routing.pool,["x/*"]);
+  const saved=readFileSync(file,"utf8");
+  assert.equal(Object.values(JSON.parse(saved))[0],"test");
+  await run("switch missing",ctx);
+  assert.equal(readFileSync(file,"utf8"),saved);
+  const {GoalController}=await import("../src/goal/types.ts");
+  owner.trackRun({runId:"busy",mode:"goal",cwd,controller:new GoalController()});
+  await run("switch -",ctx);
+  assert.match(messages.at(-1)!,/active runs/);
+  assert.equal(readFileSync(file,"utf8"),saved);
+  owner.untrackRun("busy");
+  await run("switch -",ctx);
+  assert.deepEqual(JSON.parse(readFileSync(file,"utf8")),{});
+  assert.equal(owner.getConfig().routing.pool,undefined);
+});
+
 test("Paseo doctor and preview read live pools without logging or starting sessions", async () => {
   const temp = makeTempDir();
   try {

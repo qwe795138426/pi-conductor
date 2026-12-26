@@ -222,6 +222,8 @@ export interface ConfigSources {
   project?: string;
   profile?: string;
   binding?: string;
+  inheritance?: string[];
+  poolName?: string;
 }
 
 export interface LoadedConfig {

@@ -5,7 +5,7 @@ import path from "node:path";
 import { Type } from "typebox";
 
 import { parseCommand, sendControl } from "./core/control.ts";
-import { defaultConfig, loadConfig, ProjectSelectionError } from "./config.ts";
+import { defaultConfig, loadConfig, ProjectSelectionError, listProfiles, prepareProfileSwitch } from "./config.ts";
 import { AdaptiveModelRouter, registerVirtualModels } from "./model-router.ts";
 import { createToolProgressReporter, startHeartbeat } from "./progress.ts";
 import { Orchestrator, createOrchestrator } from "./orchestrator/orchestrator.ts";
@@ -29,6 +29,7 @@ interface ExtensionUiLike {
   notify?: (message: string, level?: string) => void;
   setStatus?: (key: string, value: string | undefined) => void;
   setWidget?: (key: string, content: string[] | undefined, options?: Record<string, unknown>) => void;
+  select?: (title:string,options:string[])=>Promise<string|undefined>;
   confirm?: (title: string, message: string, options?: {signal?:AbortSignal}) => Promise<boolean> | boolean;
 }
 
@@ -354,14 +355,18 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     activeCtx = ctx;
   }
 
-  function applyLoadedConfig(ctx: ExtensionContextLike): void {
+  function requireIdle() {
+    if(pending.size || orchestrator.listActiveRuns().length || [...projects.values()].some(p=>p.owner.listActiveRuns().length))
+      throw new Error("Cannot switch project configurations during active runs");
+  }
+
+  function applyLoadedConfig(ctx: ExtensionContextLike,selected?:LoadedConfig): void {
     const cwd = resolveContextCwd(ctx);
-    const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() === true : false;
-    if (pending.size || [...projects.values()].some(p=>p.owner.listActiveRuns().length)) throw new Error("Cannot replace active project configurations");
-    if(orchestrator.listActiveRuns().length) throw new Error("Cannot replace configuration during active runs");
+    const trusted = ctx.isProjectTrusted?.()===true;
+    requireIdle();
     projects.clear();
     sessionStarted=true;
-    loadedState = safeLoadConfig(cwd, trusted,orchestrator.agentDir);
+    loadedState = selected ? {loaded:selected} : safeLoadConfig(cwd,trusted,orchestrator.agentDir);
     config = loadedState.loaded.config;
     configError = loadedState.error;
     orchestrator.setCwd(cwd);
@@ -387,6 +392,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     "runs",
     "config",
     "profile",
+    "switch",
     "plan",
     "reload",
     "capabilities",
@@ -426,6 +432,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             "  runs [limit]                       list goal/team runs under artifacts root",
             "  config                             print merged effective config",
             "  profile                            show config sources and model pool",
+            "  switch [name|-]                    select a profile or remove this workspace binding",
             "  reload                             reload project policies while idle",
             "  capabilities [role] [phase]        show resolved role policy/capabilities",
             "  goal <goal text>                   run goal mode with planner/worker/reviewer pipeline",
@@ -446,6 +453,34 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         return;
       }
 
+      if (subcommand==="switch") {
+        try {
+          requireIdle();
+          const cwd=resolveContextCwd(ctx);
+          const agentDir=orchestrator.agentDir;
+          const names=listProfiles(agentDir);
+          if(ctx.hasUI===false || !ctx.ui?.confirm || (!rest && !ctx.ui.select)) {
+            notify("Interactive confirmation required. Profiles: "+names.join(", ")+". Edit pi-conductor.projects.json and reload in headless mode.","warning");
+            return;
+          }
+          const projectTrusted=ctx.isProjectTrusted?.()===true;
+          const choice=rest || await ctx.ui.select!("Project profile (- removes binding)",[...names,"-"]);
+          if(!choice) return;
+          const change=prepareProfileSwitch({cwd,agentDir,projectTrusted},choice==="-" ? null : choice);
+          const {sources,config:next}=change.preview;
+          const summary={cwd,binding:choice,profile:sources.profile,poolName:sources.poolName,
+            pool:next.routing.pool ?? "unrestricted by pool",exclude:next.routing.exclude,
+            teamConcurrency:next.team.maxConcurrency,gates:next.orchestrator.gates};
+          const approved=await ctx.ui.confirm("Apply entire profile, including permissions and gates?",JSON.stringify(summary,null,2),{signal:ctx.signal});
+          if(!approved || ctx.signal?.aborted) return;
+          requireIdle();
+          if(cwd!==resolveContextCwd(ctx) || projectTrusted!==(ctx.isProjectTrusted?.()===true) ||
+             canonical(cwd)!==canonical(orchestrator.cwd)) throw new Error("Session or project trust changed; confirm again");
+          applyLoadedConfig(ctx,change.commit());
+          notify(choice==="-" ? "Project binding removed; local and user policies still apply" : "Project profile applied: "+choice);
+        } catch(error) {notify(error instanceof ProjectSelectionError ? error.message : error instanceof Error && error.name!=="ConfigValidationError" ? error.message : "Invalid configuration; switch rejected","error");}
+        return;
+      }
       if (subcommand==="reload") {
         try {
           applyLoadedConfig(ctx);

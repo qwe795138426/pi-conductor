@@ -124,6 +124,50 @@ test("project selection refuses invalid names, empty pools and attempts to overr
   assert.deepEqual(load().config.routing.include,["local/pro"]);
 });
 
+test("named pools and inheritance preserve boundaries, reject cycles and detect stale switch confirmations",async t=>{
+  const {prepareProfileSwitch}=await import("../src/config.ts");
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const agentDir=tmp.dir,dir=path.join(agentDir,"pi-conductor.d");
+  const cwd=path.join(agentDir,"workspace"),other=path.join(agentDir,"second");
+  for(const folder of [dir,cwd,other])mkdirSync(folder);
+  const save=(file:string,data:unknown)=>writeFileSync(path.join(agentDir,file+".json"),JSON.stringify(data));
+  const profile=(name:string,data:unknown)=>save("pi-conductor.d/"+name,data);
+  save("pi-conductor.pools",{local:["local/*"],other:["other/*"],empty:[]});
+  save("pi-conductor",{routing:{exclude:["banned"]}});
+  profile("base",{routing:{pool:"local",exclude:["local/bad"]},team:{maxConcurrency:2}});
+  profile("docs",{extends:"base",routing:{exclude:["local/unstable"]},budgets:{maxWaves:10}});
+  const options={cwd,agentDir};
+  const change=prepareProfileSwitch(options,"docs");
+  prepareProfileSwitch({cwd:other,agentDir},"base").commit();
+  change.commit();
+  const loaded=loadConfig(options);
+  assert.equal(loaded.sources.poolName,"local");
+  assert.equal(loaded.sources.inheritance?.length,2);
+  assert.deepEqual(loaded.config.routing.pool,["local/*"]);
+  assert.deepEqual(loaded.config.routing.exclude.sort(),["banned","local/bad","local/unstable"]);
+  assert.equal(loaded.config.team.maxConcurrency,2);
+  assert.equal(loaded.config.budgets.maxWaves,10);
+  assert.equal(loadConfig({agentDir,cwd:other}).config.team.maxConcurrency,2);
+  const stale=prepareProfileSwitch(options,"base");
+  prepareProfileSwitch(options,null).commit();
+  assert.throws(()=>stale.commit(),/changed/);
+  assert.equal(loadConfig(options).sources.profile,undefined);
+  const changed=prepareProfileSwitch(options,"docs");
+  profile("docs",{extends:"base",budgets:{maxWaves:9}});
+  assert.throws(()=>changed.commit(),/changed/);
+  profile("broader",{extends:"base",routing:{pool:"other"}});
+  assert.throws(()=>prepareProfileSwitch(options,"broader"),/Conflicting/);
+  for(const pool of ["absent","empty","constructor"]) {
+    profile("invalid",{routing:{pool}});
+    assert.throws(()=>prepareProfileSwitch(options,"invalid"),/pool/);
+  }
+  profile("a",{extends:"b"});profile("b",{extends:"a"});
+  assert.throws(()=>prepareProfileSwitch(options,"a"),/cycle/);
+  for(let n=0;n<9;n++)profile("d"+n,n?{extends:"d"+(n-1)}:{});
+  assert.throws(()=>prepareProfileSwitch(options,"d8"),/depth/);
+  assert.equal(loadConfig(options).sources.profile,undefined);
+});
+
 test("untrusted project config is skipped", () => {
   const temp = makeTempDir();
   try {

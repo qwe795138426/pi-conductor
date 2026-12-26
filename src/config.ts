@@ -1,4 +1,6 @@
-import { existsSync, readFileSync, realpathSync, lstatSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, lstatSync, readdirSync, openSync, closeSync, fsyncSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { acquirePortableLockSyncWait } from "./core/portable-locks.ts";
 import os from "node:os";
 import path from "node:path";
 
@@ -769,44 +771,71 @@ function workspaceKey(dir:string):string {
 
 // Bindings live outside repositories and never grant project or MCP trust.
 // Only exact roots match: a home directory must not authorize its descendants.
-function boundProfile(options:LoadConfigOptions) {
-  const file=path.join(resolveAgentDir(options),"pi-conductor.projects.json");
-  const errors:string[]=[];
+const validName=(name:unknown):name is string=>typeof name==="string" && name!=="-" && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}$/.test(name);
+
+function readTable(file:string):Record<string,unknown> {
   const entry=lstatSync(file,{throwIfNoEntry:false});
-  if(!entry) return;
-  if(!entry.isFile() || entry.size>1024*1024) throw new ProjectSelectionError([file+": invalid bindings file"]);
-  const table=readConfigFile(file,errors);
-  if(errors.length) throw new ProjectSelectionError([file+": invalid workspace bindings"]);
-  if(table===undefined) return;
-  if(!isPlainObject(table)) throw new ProjectSelectionError([file+": expected absolute directory → profile map"]);
+  if(!entry) return {};
+  if(!entry.isFile() || entry.size>1024*1024) throw new ProjectSelectionError([file+": invalid configuration table"]);
+  const table=readConfigFile(file,[]);
+  if(!isPlainObject(table)) throw new ProjectSelectionError([file+": expected JSON object"]);
+  return table;
+}
+
+function bindings(options:LoadConfigOptions) {
+  const file=path.join(resolveAgentDir(options),"pi-conductor.projects.json");
+  const table=readTable(file);
   const root=workspaceKey(options.cwd ?? (options.env ?? process.env).PASEO_AGENT_CWD ?? process.cwd());
-  let match:{name:string;file:string}|undefined;
-  for (const [dir,name] of Object.entries(table)) {
+  let match:{name:string;file:string;dir:string}|undefined;
+  for(const [dir,name] of Object.entries(table)) {
     if(!path.isAbsolute(dir)) throw new ProjectSelectionError([file+": expected absolute workspace paths"]);
     if(workspaceKey(dir)!==root) continue;
-    if(match || typeof name!=="string") throw new ProjectSelectionError([file+": invalid or ambiguous workspace binding"]);
-    match={name,file};
+    if(match || !validName(name)) throw new ProjectSelectionError([file+": invalid or ambiguous workspace binding"]);
+    match={name,file,dir};
   }
-  return match;
+  return {file,table,root,match};
+}
+
+export function listProfiles(agent:string) {
+  const dir=path.join(agent,"pi-conductor.d");
+  if(!lstatSync(dir,{throwIfNoEntry:false})?.isDirectory()) return [];
+  return readdirSync(dir,{withFileTypes:true}).filter(f=>f.isFile() && f.name.endsWith(".json"))
+    .map(f=>f.name.slice(0,-5)).filter(validName).sort();
 }
 
 function readProfile(agent:string,name:unknown) {
-  if(typeof name!=="string" || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}$/.test(name))
-    throw new ProjectSelectionError(["Invalid project profile name"]);
+  if(!validName(name)) throw new ProjectSelectionError(["Invalid project profile name"]);
   const dir=path.join(agent,"pi-conductor.d");
   const file=path.join(dir,name+".json");
   try {
     if(!lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) throw new Error();
     const raw=readConfigFile(file,[]);
     if(!isPlainObject(raw)) throw new Error();
-    validateConfigObject(raw,{source:file,partial:true});
     return {file,raw};
   } catch {
     throw new ProjectSelectionError([file+": missing, redirected or invalid profile; routing disabled"]);
   }
 }
 
-export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
+export function loadConfig(options:LoadConfigOptions={}):LoadedConfig {
+  return loadSelected(options,bindings(options).match);
+}
+
+function loadSelected(options:LoadConfigOptions,binding?:{name:string;file:string}):LoadedConfig {
+  const agent=resolveAgentDir(options);
+  let pools:Record<string,unknown>|undefined;
+  let poolName:string|undefined;
+  function expandPool(raw:unknown) {
+    if(!isPlainObject(raw) || !isPlainObject(raw.routing) || typeof raw.routing.pool!=="string") return;
+    const name=raw.routing.pool;
+    const file=path.join(agent,"pi-conductor.pools.json");
+    pools ??= readTable(file);
+    const patterns=Object.hasOwn(pools,name) ? pools[name] : undefined;
+    if(!validName(name) || !isStringArray(patterns) || patterns.length===0)
+      throw new ProjectSelectionError([file+": missing or invalid named pool"]);
+    raw.routing.pool=[...patterns];
+    poolName=name;
+  }
   const userConfigPath = resolveUserConfigPath(options);
   // Fail closed: project-local config is only honored when the caller explicitly
   // confirms the project is trusted (for example via Pi's ctx.isProjectTrusted()).
@@ -815,13 +844,31 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const issues: string[] = [];
 
   const rawUser = readConfigFile(userConfigPath, issues);
+  expandPool(rawUser);
   if (rawUser !== undefined) validateConfigObject(rawUser, { source: userConfigPath, partial: true });
 
-  const binding=boundProfile(options);
   const rawProject = projectTrusted ? readConfigFile(projectConfigPath, issues) : undefined;
   const selector=isPlainObject(rawProject) ? rawProject.profile : undefined;
   const name=binding ? binding.name : selector;
-  const profile=name===undefined ? undefined : readProfile(resolveAgentDir(options),name);
+  const chain:ReturnType<typeof readProfile>[]=[];
+  const seen=new Set<string>();
+  let current:unknown=name;
+  while(current!==undefined) {
+    if(!validName(current) || seen.has(current) || chain.length>=8)
+      throw new ProjectSelectionError(["Invalid profile name, inheritance cycle or depth greater than 8"]);
+    seen.add(current);
+    const layer=readProfile(agent,current);
+    chain.unshift(layer);
+    current=layer.raw.extends;
+    delete layer.raw.extends;
+  }
+  for(const layer of chain) {
+    expandPool(layer.raw);
+    try { validateConfigObject(layer.raw,{source:layer.file,partial:true}); }
+    catch { throw new ProjectSelectionError([layer.file+": invalid profile"]); }
+  }
+  const profile=chain.at(-1);
+  expandPool(rawProject);
   if (isPlainObject(rawProject)) delete rawProject.profile;
   if (rawProject !== undefined) {
     try { validateConfigObject(rawProject, { source: projectConfigPath, partial: true }); }
@@ -837,7 +884,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   }
 
   let merged: unknown = mergeConfig(DEFAULT_CONFIG, rawUser);
-  merged = mergeConfig(merged, profile?.raw);
+  for(const layer of chain) merged=mergeConfig(merged,layer.raw);
   merged = mergeConfig(merged, rawProject);
   const config = resolveEffectiveConfig(
     validateConfigObject(merged, { source: "merged config" }) as unknown as ConductorConfig,
@@ -845,7 +892,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
 
   // A project cannot undo a profile's pool, nor remove global deny rules.
   const denied=new Set(config.routing.exclude);
-  for (const layer of [rawUser,profile?.raw]) {
+  for (const layer of [rawUser,...chain.map(p=>p.raw)]) {
     if (!isPlainObject(layer) || !isPlainObject(layer.routing)) continue;
     const {pool,exclude}=layer.routing;
     if(isStringArray(exclude)) for(const item of exclude) denied.add(item);
@@ -854,7 +901,8 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   }
   config.routing.exclude=[...denied];
   const sources: ConfigSources = {
-    ...(profile ? {profile:profile.file} : {}),
+    ...(profile ? {profile:profile.file,inheritance:chain.map(p=>p.file)} : {}),
+    ...(poolName ? {poolName} : {}),
     ...(binding ? {binding:binding.file} : {}),
     defaults: "built-in defaults",
     user: rawUser === undefined ? "not found" : userConfigPath,
@@ -862,6 +910,41 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   };
 
   return { config, sources, userConfigPath, projectConfigPath };
+}
+
+// No lock is held across a UI prompt. Re-read under the lock to retain edits
+// to other roots, and refuse a stale confirmation for this workspace.
+export function prepareProfileSwitch(options:LoadConfigOptions & {cwd:string},name:string|null) {
+  const before=bindings(options);
+  const selection=name===null ? undefined : {name,file:before.file};
+  const preview=loadSelected(options,selection);
+  const confirmed=JSON.stringify(preview);
+  function commit() {
+    const lock=acquirePortableLockSyncWait(before.file+".lock",500);
+    if(!lock) throw new Error("Project bindings busy");
+    const temp=before.file+".tmp-"+randomUUID();
+    let created=false;
+    try {
+      const {file,root,table,match}=bindings(options);
+      const next=loadSelected(options,selection);
+      if(root!==before.root || file!==before.file || match?.name!==before.match?.name ||
+         JSON.stringify(next)!==confirmed) throw new Error("Project configuration changed; confirm again");
+      if(match) delete table[match.dir];
+      if(name!==null) table[root]=name;
+      const data=JSON.stringify(table,null,2)+"\n";
+      if(Buffer.byteLength(data)>1024*1024) throw new Error("Bindings file too large");
+      const fd=openSync(temp,"wx",0o600);
+      created=true;
+      try { writeFileSync(fd,data); fsyncSync(fd); } finally { closeSync(fd); }
+      lock.assertOwned();
+      renameSync(temp,file);
+      created=false;
+      return next;
+    } finally {
+      try { if(created) unlinkSync(temp); } finally { lock.release(); }
+    }
+  }
+  return {preview,commit};
 }
 
 /** Validate a fully merged config object and resolve effective cleanup defaults. */

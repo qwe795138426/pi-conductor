@@ -186,13 +186,44 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 }
 ```
 
-也可在受信任项目的 `.pi/pi-conductor.json` 写 `{"profile":"kernel","team":{"maxConcurrency":2}}`。配置名仅为文件名（不含 .json），不能使用路径或链接，不递归继承。路径绑定比仓库指定的 profile 优先。匹配规范化后的**精确目录**，不搜索祖先；子目录和独立工作树需分别绑定。不要把 API 密钥放进项目文件或 profile；仍使用宿主的模型注册表和认证。
+也可在受信任项目的 `.pi/pi-conductor.json` 写 `{"profile":"kernel","team":{"maxConcurrency":2}}`。配置名仅为文件名（不含 .json），不能使用路径或链接。路径绑定比仓库指定的 profile 优先。匹配规范化后的**精确目录**，不搜索祖先；子目录和独立工作树需分别绑定。不要把 API 密钥放进项目文件或 profile；仍使用宿主的模型注册表和认证。
 
 合并顺序：内置默认值 → 用户 `pi-conductor.json` → 选中 profile → 受信任项目配置。对象递归合并，数组整体替换；例外：`routing.exclude` 累加，不允许替换上层已经限定的 `routing.pool`，可用 `routing.include` 继续收窄。全局配置中建议只设通用偏好和排除规则。不要为使用同一 agentDir 的项目指定互相冲突的来源并发上限。
 
 - `/conductor profile` 查看当前来源、池和排除规则；`/conductor config` 查看有效配置。新增或修改后在空闲时 `/conductor reload`，或新建会话。已有运行不热切换模型池。预算仍在新建/恢复时刷新。
 - `conductor_doctor({cwd})` 查看目标的 configSources、pool、各档候选及 routingDisabled；`conductor_route_preview({cwd,description})` 预演单项路由。工具指定其他 cwd 不继承主项目文件、信任或路由池，只读取全局配置和目标的用户路径绑定。虚拟模型跟随主会话项目；目标任务用各自的路由器。来源名额、健康和默认路由日志仍可共享。
 - 旧版本无法识别 profile / routing.pool；回退前先移除新字段，旧版本不会遵守路径绑定。默认不替用户绑定任何目录。
+
+### 命名池、继承和项目切换
+
+可选：把复用的模型清单写入 `agentDir/pi-conductor.pools.json`：
+
+```json
+{
+  "coding": ["qingniao/*", "sub2api*/gpt-6.3-astra"],
+  "light": ["*/glm-5.3-flash*", "sub2api*/gpt-6-luna"]
+}
+```
+
+`routing.pool` 写字符串时引用池名，写数组时直接限定模型。池名不存在或清单为空会拒绝路由。命名池不会改变模型分级、用户偏好或认证。
+
+例如 `pi-conductor.d/base.json` 放通用设置：
+
+```json
+{"team":{"maxConcurrency":3},"budgets":{"maxWaves":16}}
+```
+
+`pi-conductor.d/kernel.json` 只写差异：
+
+```json
+{"extends":"base","routing":{"pool":"coding"},"budgets":{"maxWaves":24}}
+```
+
+仅配置文件目录中的 profile 支持单父级 `extends`，从父到子最多 8 份，拒绝循环或缺失父配置。继承的 pool 不能被子级替换；需要多个池时请像上面一样把共用参数放在不指定 pool 的父级。所有层的排除规则会合并。
+
+- `/conductor switch` 交互选择，`/conductor switch kernel` 指定名称。确认后仅原子更新当前目录的用户绑定，并重载本会话。整个配置都会生效，包括工具授权和审批策略，请先检查配置内容。
+- `/conductor switch -` 移除用户绑定，不删除配置文件。受信任仓库中的 profile 仍可能生效。
+- `/conductor profile` 查看来源、继承链、池名和实际匹配规则。存在活动运行、确认期间配置变更或没有交互界面时不会写入。其他会话需单独 reload；无 UI 的 Paseo 可直接维护路径映射后新开会话。
 
 ### 0.5：预演 Team
 
