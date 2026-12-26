@@ -10,6 +10,8 @@ import {
   type ConductorConfig,
   type MaybePromise,
   type ModelDescriptor,
+  type ModelAbilityQuery,
+  type ModelAbilitySnapshot,
   type ModelHealthEntry,
   type ModelRegistryLike,
   type ModelReliabilityStats,
@@ -252,43 +254,156 @@ export function taskCategory(task: { title: string; scope: string }): TaskKind {
   return workerKind(task.title + " " + task.scope);
 }
 
-export class RoutingMetricsStore {
-  private readonly byKind = new Map<TaskKind, RoutingMetricsStore>();
-  private readonly stats = new Map<string, ModelReliabilityStats>();
+// Eight neutral observations prevent a handful of outcomes from producing extreme scores.
+// Every 30 days an observation contributes half as much, including after replay.
+const ABILITY_PRIOR = 8;
+const ABILITY_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000;
+const ABILITY_DURATION_SCALE_MS = 2 * 60 * 1000;
+const NON_MODEL_FAILURES = new Set(["quota_exhausted", "auth_failed", "rate_limit", "provider_error", "timeout", "cancelled"]);
 
-  constructor(initial?: Record<string, Partial<ModelReliabilityStats>>) {
+interface AbilityEvidence {
+  anchorMs: number;
+  samples: number;
+  qualityWeight: number;
+  qualitySum: number;
+  successes: number;
+  failures: number;
+  reviewPasses: number;
+  reviewFailures: number;
+  firstPasses: number;
+  reworkedPasses: number;
+  protocolFailures: number;
+  durationSamples: number;
+  durationWeight: number;
+  durationScoreSum: number;
+  durationMsSum: number;
+}
+
+type AbilityGroup = Map<string, AbilityEvidence>;
+
+function emptyEvidence(anchorMs: number): AbilityEvidence {
+  return {
+    anchorMs, samples: 0, qualityWeight: 0, qualitySum: 0,
+    successes: 0, failures: 0, reviewPasses: 0, reviewFailures: 0,
+    firstPasses: 0, reworkedPasses: 0, protocolFailures: 0,
+    durationSamples: 0, durationWeight: 0, durationScoreSum: 0, durationMsSum: 0,
+  };
+}
+
+function decay(ms: number): number {
+  return 2 ** (-Math.max(0, ms) / ABILITY_HALF_LIFE_MS);
+}
+
+function observationTime(value: unknown, nowMs: number): number {
+  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+  // Future or invalid host timestamps cannot give an observation extra weight.
+  return Number.isFinite(parsed) ? Math.min(parsed, nowMs) : nowMs;
+}
+
+function exactKey(role?: string, taskKind?: TaskKind): string {
+  return JSON.stringify([role ?? null, taskKind ?? null]);
+}
+
+export class RoutingMetricsStore {
+  private readonly stats = new Map<string, ModelReliabilityStats>();
+  private readonly all: AbilityGroup = new Map();
+  private readonly byKind = new Map<TaskKind, AbilityGroup>();
+  private readonly byRole = new Map<string, AbilityGroup>();
+  private readonly exact = new Map<string, AbilityGroup>();
+  private readonly now: () => Date;
+
+  constructor(initial?: Record<string, Partial<ModelReliabilityStats>>, options: { now?: () => Date } = {}) {
+    this.now = options.now ?? (() => new Date());
     if (initial) {
-      for (const [key, value] of Object.entries(initial)) {
-        this.stats.set(key, normalizeStats(value));
+      for (const [ref, value] of Object.entries(initial)) {
+        const stats = normalizeStats(value);
+        this.stats.set(ref, stats);
+        const evidence = emptyEvidence(observationTime(stats.lastUpdatedAt, this.now().getTime()));
+        Object.assign(evidence, {
+          successes: stats.successes, failures: stats.failures,
+          reviewPasses: stats.reviewPasses, reviewFailures: stats.reviewFailures,
+          samples: stats.successes + stats.failures + stats.reviewPasses + stats.reviewFailures,
+          qualitySum: stats.successes + stats.reviewPasses,
+          qualityWeight: stats.successes + stats.failures + stats.reviewPasses + stats.reviewFailures,
+        });
+        this.all.set(ref, { ...evidence });
+        this.group(this.exact, exactKey()).set(ref, evidence);
       }
     }
   }
 
-  record(ref: string, outcome: RoutingOutcome): ModelReliabilityStats {
-    const { taskKind, ...observation } = outcome;
-    if (taskKind) {
-      let group = this.byKind.get(taskKind);
-      if (!group) this.byKind.set(taskKind, group = new RoutingMetricsStore());
-      group.record(ref, observation);
+  private group<K>(groups: Map<K, AbilityGroup>, key: K): AbilityGroup {
+    let group = groups.get(key);
+    if (!group) groups.set(key, group = new Map());
+    return group;
+  }
+
+  private addEvidence(group: AbilityGroup, ref: string, outcome: RoutingOutcome, atMs: number): void {
+    let evidence = group.get(ref);
+    if (!evidence) group.set(ref, evidence = emptyEvidence(atMs));
+    if (atMs > evidence.anchorMs) {
+      const factor = decay(atMs - evidence.anchorMs);
+      evidence.qualityWeight *= factor;
+      evidence.qualitySum *= factor;
+      evidence.durationWeight *= factor;
+      evidence.durationScoreSum *= factor;
+      evidence.durationMsSum *= factor;
+      evidence.anchorMs = atMs;
     }
+    const weight = decay(evidence.anchorMs - atMs);
+    if (outcome.success === true) evidence.successes += 1;
+    if (outcome.failure === true) evidence.failures += 1;
+    if (outcome.reviewPass === true) evidence.reviewPasses += 1;
+    if (outcome.reviewFail === true) evidence.reviewFailures += 1;
+    const protocolFailure = outcome.errorCode === "tool_protocol" && outcome.failure === true;
+    if (protocolFailure) evidence.protocolFailures += 1;
+    const rework = Number.isSafeInteger(outcome.reworkCount) && outcome.reworkCount! >= 0 ? outcome.reworkCount : undefined;
+    const passedReview = outcome.reviewPass === true && outcome.reviewFail !== true && outcome.failure !== true;
+    if (passedReview && rework === 0) evidence.firstPasses += 1;
+    if (passedReview && rework !== undefined && rework > 0) evidence.reworkedPasses += 1;
+
+    // An outcome is at most one quality sample, even if it contains multiple flags.
+    // Quota, transport and cancellation failures are health signals, not capability evidence.
+    const externalFailure = outcome.quotaExhausted === true || NON_MODEL_FAILURES.has(outcome.errorCode ?? "");
+    let quality: number | undefined;
+    if (outcome.reviewFail === true || protocolFailure) quality = 0;
+    else if (outcome.failure === true) quality = externalFailure ? undefined : 0;
+    else if (passedReview) quality = rework !== undefined && rework > 0 ? 0.65 : 1;
+    else if (outcome.success === true) quality = 1;
+    if (quality !== undefined) {
+      evidence.samples += 1;
+      evidence.qualityWeight += weight;
+      evidence.qualitySum += quality * weight;
+    }
+
+    const duration = outcome.effectiveDurationMs;
+    if (quality !== undefined && quality > 0 && typeof duration === "number" && Number.isFinite(duration) && duration > 0 && duration <= Number.MAX_SAFE_INTEGER) {
+      evidence.durationSamples += 1;
+      evidence.durationWeight += weight;
+      // Bounded speed contribution: two active minutes is neutral; long attempts cannot dominate quality.
+      evidence.durationScoreSum += weight / (1 + duration / ABILITY_DURATION_SCALE_MS);
+      evidence.durationMsSum += duration * weight;
+    }
+  }
+
+  record(ref: string, outcome: RoutingOutcome): ModelReliabilityStats {
+    const now = this.now();
+    const atMs = observationTime(outcome.observedAt, now.getTime());
+    const role = typeof outcome.role === "string" && outcome.role.trim() ? outcome.role.trim() : undefined;
+    const taskKind = typeof outcome.taskKind === "string" && outcome.taskKind ? outcome.taskKind : undefined;
+    this.addEvidence(this.all, ref, outcome, atMs);
+    if (taskKind) this.addEvidence(this.group(this.byKind, taskKind), ref, outcome, atMs);
+    if (role) this.addEvidence(this.group(this.byRole, role), ref, outcome, atMs);
+    this.addEvidence(this.group(this.exact, exactKey(role, taskKind)), ref, outcome, atMs);
+
     const current = this.stats.get(ref) ?? normalizeStats();
     const next: ModelReliabilityStats = { ...current };
     if (outcome.success) next.successes += 1;
     if (outcome.failure) next.failures += 1;
     if (outcome.reviewPass) next.reviewPasses += 1;
     if (outcome.reviewFail) next.reviewFailures += 1;
-    next.lastOutcome =
-      outcome.error ??
-      (outcome.failure
-        ? "failure"
-        : outcome.reviewFail
-          ? "review_fail"
-          : outcome.reviewPass
-            ? "review_pass"
-            : outcome.success
-              ? "success"
-              : "recorded");
-    next.lastUpdatedAt = new Date().toISOString();
+    next.lastOutcome = outcome.error ?? (outcome.failure ? "failure" : outcome.reviewFail ? "review_fail" : outcome.reviewPass ? "review_pass" : outcome.success ? "success" : "recorded");
+    next.lastUpdatedAt = now.toISOString();
     this.stats.set(ref, next);
     return { ...next };
   }
@@ -297,31 +412,68 @@ export class RoutingMetricsStore {
     return { ...(this.stats.get(ref) ?? normalizeStats()) };
   }
 
-  reliabilityScore(ref: string, taskKind?: TaskKind): number {
-    const group = taskKind && this.byKind.get(taskKind);
-    if (group?.stats.has(ref)) return group.reliabilityScore(ref);
-    const stats = this.stats.get(ref);
-    if (!stats) return 0.5;
-    const successes = stats.successes + stats.reviewPasses;
-    const failures = stats.failures + stats.reviewFailures;
-    return (successes + 1) / (successes + failures + 2);
+  /** Returns the exact classification, falling back only to matching unlabelled legacy data. */
+  getAbility(ref: string, query: ModelAbilityQuery = {}): ModelAbilitySnapshot {
+    const { taskKind, role } = query;
+    let choices: Array<{ group?: AbilityGroup; scope: ModelAbilitySnapshot["scope"]; legacyFallback: boolean }>;
+    if (role && taskKind) {
+      choices = [
+        { group: this.exact.get(exactKey(role, taskKind)), scope: "taskKind+role", legacyFallback: false },
+        { group: this.exact.get(exactKey(undefined, taskKind)), scope: "taskKind", legacyFallback: true },
+        { group: this.exact.get(exactKey(role)), scope: "role", legacyFallback: true },
+        { group: this.exact.get(exactKey()), scope: "global", legacyFallback: true },
+      ];
+    } else if (taskKind) {
+      choices = [
+        { group: this.byKind.get(taskKind), scope: "taskKind", legacyFallback: false },
+        { group: this.exact.get(exactKey()), scope: "global", legacyFallback: true },
+      ];
+    } else if (role) {
+      choices = [
+        { group: this.byRole.get(role), scope: "role", legacyFallback: false },
+        { group: this.exact.get(exactKey()), scope: "global", legacyFallback: true },
+      ];
+    } else choices = [{ group: this.all, scope: "global", legacyFallback: false }];
+    // A classified provider outage alone must not hide usable legacy performance.
+    const choice = choices.find(item => (item.group?.get(ref)?.samples ?? 0) > 0) ?? choices.find(item => item.group?.has(ref));
+    const evidence = choice?.group?.get(ref) ?? emptyEvidence(this.now().getTime());
+    const factor = decay(this.now().getTime() - evidence.anchorMs);
+    const effectiveSamples = evidence.qualityWeight * factor;
+    const effectiveDurationSamples = evidence.durationWeight * factor;
+    const qualityScore = (ABILITY_PRIOR * 0.5 + evidence.qualitySum * factor) / (ABILITY_PRIOR + effectiveSamples);
+    const speedScore = (ABILITY_PRIOR * 0.5 + evidence.durationScoreSum * factor) / (ABILITY_PRIOR + effectiveDurationSamples);
+    return {
+      scope: choice?.scope ?? "none", legacyFallback: choice?.legacyFallback ?? false,
+      score: 0.9 * qualityScore + 0.1 * speedScore, qualityScore, speedScore,
+      samples: evidence.samples, effectiveSamples,
+      successes: evidence.successes, failures: evidence.failures,
+      reviewPasses: evidence.reviewPasses, reviewFailures: evidence.reviewFailures,
+      firstPasses: evidence.firstPasses, reworkedPasses: evidence.reworkedPasses,
+      protocolFailures: evidence.protocolFailures, durationSamples: evidence.durationSamples, effectiveDurationSamples,
+      ...(evidence.durationWeight > 0 ? { averageEffectiveDurationMs: evidence.durationMsSum / evidence.durationWeight } : {}),
+    };
+  }
+
+  reliabilityScore(ref: string, taskKind?: TaskKind, role?: string): number {
+    return this.getAbility(ref, { taskKind, role }).score;
+  }
+
+  /** Snapshot every observed model for the requested classification. */
+  abilitySnapshot(query: ModelAbilityQuery = {}): Record<string, ModelAbilitySnapshot> {
+    return Object.fromEntries([...this.stats.keys()].map(ref => [ref, this.getAbility(ref, query)]));
   }
 
   snapshot(): Record<string, ModelReliabilityStats> {
-    const out: Record<string, ModelReliabilityStats> = {};
-    for (const [key, value] of this.stats) out[key] = { ...value };
-    return out;
+    return Object.fromEntries([...this.stats].map(([key, value]) => [key, { ...value }]));
   }
 }
 
 function normalizeStats(value: Partial<ModelReliabilityStats> = {}): ModelReliabilityStats {
+  const count = (item: unknown) => typeof item === "number" && Number.isFinite(item) ? Math.max(0, item) : 0;
   return {
-    successes: Number.isFinite(value.successes) ? Number(value.successes) : 0,
-    failures: Number.isFinite(value.failures) ? Number(value.failures) : 0,
-    reviewPasses: Number.isFinite(value.reviewPasses) ? Number(value.reviewPasses) : 0,
-    reviewFailures: Number.isFinite(value.reviewFailures) ? Number(value.reviewFailures) : 0,
-    lastOutcome: value.lastOutcome,
-    lastUpdatedAt: value.lastUpdatedAt,
+    successes: count(value.successes), failures: count(value.failures),
+    reviewPasses: count(value.reviewPasses), reviewFailures: count(value.reviewFailures),
+    lastOutcome: value.lastOutcome, lastUpdatedAt: value.lastUpdatedAt,
   };
 }
 
@@ -331,6 +483,7 @@ export interface RankedModelCandidate {
   priorityRank: number;
   availabilityRank: number;
   reliability: number;
+  ability: ModelAbilitySnapshot;
   requirementsReasons: string[];
 }
 
@@ -448,7 +601,7 @@ export function rankModelsForTier(
   tier: TierName,
   config: ConductorConfig,
   metrics: RoutingMetricsStore,
-  options: { allowUnavailable?: boolean; taskKind?: TaskKind } = {},
+  options: { allowUnavailable?: boolean; taskKind?: TaskKind; role?: string } = {},
 ): RankedModelCandidate[] {
   const tierConfig = config.tiers[tier] ?? {};
   const priorityPatterns = [...(tierConfig.priority ?? []), ...config.routing.priority];
@@ -461,12 +614,14 @@ export function rankModelsForTier(
     const avail = availabilityRank(candidate.model, candidate.available);
     if (avail >= 3 && !options.allowUnavailable) continue;
     const ref = modelRef(candidate.model);
+    const ability = metrics.getAbility(ref, { taskKind: options.taskKind, role: options.role });
     ranked.push({
       model: candidate.model,
       preferRank: patternRank(candidate.model, tierConfig.prefer),
       priorityRank: patternRank(candidate.model, priorityPatterns),
       availabilityRank: avail,
-      reliability: metrics.reliabilityScore(ref, options.taskKind),
+      reliability: ability.score,
+      ability,
       requirementsReasons: requirement.reasons,
     });
   }
@@ -730,10 +885,10 @@ export class AdaptiveModelRouter {
     this.config = options.config;
     this.registry = options.registry;
     this.ownsMetrics = !options.metrics;
-    this.metrics = options.metrics ?? new RoutingMetricsStore();
+    this.now = options.now ?? (() => new Date());
+    this.metrics = options.metrics ?? new RoutingMetricsStore(undefined, { now: this.now });
     this.decisionSink = options.decisionSink;
     this.outcomeSink = options.outcomeSink;
-    this.now = options.now ?? (() => new Date());
     this.setRoutingLogPath(options.routingLogPath ?? options.config.routing.routingLogPath);
     this.sessions = options.sessionStore ?? new Map();
   }
@@ -760,7 +915,7 @@ export class AdaptiveModelRouter {
     const history = this.config.routing.recordDecisions ? logPath : undefined;
     if (!this.ownsMetrics || history === this.historyPath) return;
     this.historyPath = history;
-    this.metrics = new RoutingMetricsStore();
+    this.metrics = new RoutingMetricsStore(undefined, { now: this.now });
     if (!history) return;
     // Bound startup I/O even for long-lived Paseo installations.
     try {
@@ -775,9 +930,18 @@ export class AdaptiveModelRouter {
           if (!line.includes('"outcome"')) continue;
           try {
             const event = JSON.parse(line);
-            if (event.type === "outcome" && typeof event.modelRef === "string" && parseModelRef(event.modelRef)) {
-              this.metrics.record(event.modelRef, { taskKind: typeof event.taskKind === "string" ? event.taskKind : undefined, success: event.success === true, failure: event.failure === true,
-                reviewPass: event.reviewPass === true, reviewFail: event.reviewFail === true });
+            if (event && event.type === "outcome" && typeof event.modelRef === "string" && parseModelRef(event.modelRef)) {
+              this.metrics.record(event.modelRef, {
+                taskKind: typeof event.taskKind === "string" ? event.taskKind : undefined,
+                role: typeof event.role === "string" ? event.role : undefined,
+                observedAt: typeof event.observedAt === "string" ? event.observedAt : event.timestamp,
+                success: event.success === true, failure: event.failure === true,
+                reviewPass: event.reviewPass === true, reviewFail: event.reviewFail === true,
+                reworkCount: event.reworkCount, effectiveDurationMs: event.effectiveDurationMs,
+                errorCode: typeof event.errorCode === "string" ? event.errorCode : undefined,
+                quotaExhausted: event.quotaExhausted === true,
+                error: typeof event.error === "string" ? event.error : undefined,
+              });
             }
           } catch { /* A partial line must not discard the other observations. */ }
         }
@@ -863,11 +1027,12 @@ export class AdaptiveModelRouter {
     taskKind?: TaskKind,
     allowUnavailable = false,
     preferDifferentFrom?: string,
+    role?: string,
   ): Promise<{ model: ModelDescriptor; tier: TierName }> {
     const candidates = await readRegistryCandidates(registry);
     const tried: string[] = [];
     for (const candidateTier of this.fallbackTierOrder(tier)) {
-      const ranked = rankModelsForTier(candidates, candidateTier, this.config, this.metrics, { taskKind, allowUnavailable })
+      const ranked = rankModelsForTier(candidates, candidateTier, this.config, this.metrics, { taskKind, role, allowUnavailable })
         .filter((candidate) => !this.isModelCooling(modelRef(candidate.model)));
       const available = excludeRefs.length > 0
         ? ranked.filter((candidate) => !excludeRefs.includes(modelRef(candidate.model)))
@@ -885,7 +1050,8 @@ export class AdaptiveModelRouter {
         const preferred = peer ?? first;
         const peers = available.filter(other =>
           other.availabilityRank === preferred.availabilityRank && other.priorityRank === preferred.priorityRank &&
-          other.preferRank === preferred.preferRank && (!peer || other.model.id !== first.model.id) &&
+          other.preferRank === preferred.preferRank && other.reliability === preferred.reliability &&
+          (!peer || other.model.id !== first.model.id) &&
           inferredTier(other.model,this.config) === inferredTier(preferred.model,this.config));
         return {model:this.previewOnly ? preferred.model : ResourceScheduler.choose(peers).model,tier:candidateTier};
       }
@@ -901,16 +1067,16 @@ export class AdaptiveModelRouter {
 
   async resolveModelForTierDetailed(
     tier: TierName,
-    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; taskKind?: TaskKind; allowUnavailable?: boolean } = {},
+    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; taskKind?: TaskKind; role?: string; allowUnavailable?: boolean } = {},
   ): Promise<{ model: ModelDescriptor; tier: TierName }> {
     const registry = options.registry ?? this.registry;
     if (!registry) throw new NoModelRegistryError();
-    return this.resolveModelWithFallback(tier, registry, options.excludeRefs ?? [], options.taskKind, options.allowUnavailable === true);
+    return this.resolveModelWithFallback(tier, registry, options.excludeRefs ?? [], options.taskKind, options.allowUnavailable === true, undefined, options.role);
   }
 
   async resolveModelForTier(
     tier: TierName,
-    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; taskKind?: TaskKind; allowUnavailable?: boolean } = {},
+    options: { registry?: ModelRegistryLike; excludeRefs?: readonly string[]; taskKind?: TaskKind; role?: string; allowUnavailable?: boolean } = {},
   ): Promise<ModelDescriptor> {
     return (await this.resolveModelForTierDetailed(tier, options)).model;
   }
@@ -918,7 +1084,7 @@ export class AdaptiveModelRouter {
   private makeDecision(params: {
     sessionId?: string;
     role?: string;
-    taskKind?: string;
+    taskKind?: TaskKind;
     tier: TierName;
     baseTier?: TierName;
     model: ModelDescriptor;
@@ -956,6 +1122,7 @@ export class AdaptiveModelRouter {
       escalationSteps: params.escalationSteps,
       reasons: params.reasons,
       signals: params.signals,
+      ability: this.metrics.getAbility(modelRef(params.model), { taskKind: params.taskKind, role: params.role }),
       contextUsagePercent: params.contextUsagePercent,
     };
   }
@@ -1087,17 +1254,22 @@ export class AdaptiveModelRouter {
     if (!ref && outcome.provider && outcome.id) ref = `${outcome.provider}/${outcome.id}`;
     if (!ref && outcome.sessionId) ref = this.sessions.get(outcome.sessionId)?.modelRef;
     if (!ref) return undefined;
-    this.updateHealth(ref, outcome);
-    const stats = this.metrics.record(ref, outcome);
-    if (outcome.sessionId) {
-      const state = this.sessions.get(outcome.sessionId);
-      if (state) {
-        if (outcome.failure) state.failures += 1;
-        state.updatedAt = this.now().toISOString();
-      }
+    const session = outcome.sessionId ? this.sessions.get(outcome.sessionId) : undefined;
+    const timestamp = this.now();
+    const recorded: RoutingOutcome = {
+      ...outcome,
+      modelRef: ref,
+      role: outcome.role ?? (session?.modelRef === ref ? session.role : undefined),
+      observedAt: new Date(observationTime(outcome.observedAt, timestamp.getTime())).toISOString(),
+    };
+    this.updateHealth(ref, recorded);
+    const stats = this.metrics.record(ref, recorded);
+    if (session) {
+      if (outcome.failure) session.failures += 1;
+      session.updatedAt = timestamp.toISOString();
     }
-    this.outcomeSink?.(outcome);
-    this.appendLog({ type: "outcome", timestamp: this.now().toISOString(), ...outcome, modelRef: ref });
+    this.outcomeSink?.(recorded);
+    this.appendLog({ type: "outcome", timestamp: timestamp.toISOString(), ...recorded });
     return stats;
   }
 
@@ -1163,7 +1335,7 @@ export class AdaptiveModelRouter {
           return { decision, model: current, state };
         }
         const tierDecision = selectTier(input, this.config);
-        const { model, tier: finalTier } = await this.resolveModelForTierDetailed(existing.tier, { registry, taskKind: input.taskKind });
+        const { model, tier: finalTier } = await this.resolveModelForTierDetailed(existing.tier, { registry, taskKind: input.taskKind, role: input.role ?? existing.role });
         const thinking = resolveThinkingForModel(model, finalTier, this.config, input.role ?? existing.role);
         const state: RouterSessionState = {
           ...existing,
@@ -1211,7 +1383,7 @@ export class AdaptiveModelRouter {
       if (canEscalate) {
         const nextTier = TIER_NAMES[TIER_INDEX[existing.tier] + 1];
         try {
-          const resolved = await this.resolveModelForTierDetailed(nextTier, { registry, taskKind: input.taskKind, excludeRefs: [existing.modelRef] });
+          const resolved = await this.resolveModelForTierDetailed(nextTier, { registry, taskKind: input.taskKind, role: input.role ?? existing.role, excludeRefs: [existing.modelRef] });
           const model = resolved.model;
           tier = resolved.tier;
           escalated = TIER_INDEX[tier] > TIER_INDEX[existing.tier];
@@ -1256,7 +1428,7 @@ export class AdaptiveModelRouter {
 
       if (rotationOnly || escalationRequested) {
         const { model, tier: rotatedTier } = await this.resolveModelForTierDetailed(existing.tier, {
-          registry, taskKind: input.taskKind,
+          registry, taskKind: input.taskKind, role: input.role ?? existing.role,
           excludeRefs: [existing.modelRef],
         });
         const thinking = resolveThinkingForModel(model, rotatedTier, this.config, input.role ?? existing.role);
@@ -1300,7 +1472,7 @@ export class AdaptiveModelRouter {
     }
 
     const tierDecision = selectTier(input, this.config);
-    const {model, tier: actualTier} = await this.resolveModelWithFallback(tierDecision.tier, registry, [], input.taskKind, false, input.preferDifferentFrom);
+    const {model, tier: actualTier} = await this.resolveModelWithFallback(tierDecision.tier, registry, [], input.taskKind, false, input.preferDifferentFrom, input.role);
     const thinking = resolveThinkingForModel(model, actualTier, this.config, input.role);
     let state: RouterSessionState | undefined;
     if (sessionId) {
@@ -1450,7 +1622,7 @@ export class AdaptiveModelRouter {
     const previousTier = state?.tier;
     let model: ModelDescriptor;
     try {
-      const resolved = await this.resolveModelForTierDetailed(tier, { registry, excludeRefs, taskKind: routingInput.taskKind });
+      const resolved = await this.resolveModelForTierDetailed(tier, { registry, excludeRefs, taskKind: routingInput.taskKind, role });
       model = resolved.model;
       if (resolved.tier !== tier) {
         reasons.push(`degraded ${tier} -> ${resolved.tier} for available model`);
@@ -1466,7 +1638,7 @@ export class AdaptiveModelRouter {
         escalations = state.escalations;
         escalated = false;
         reasons.push(`no eligible model in escalated tier; rotated within ${tier}`);
-        model = await this.resolveModelForTier(tier, { registry, excludeRefs, taskKind: routingInput.taskKind });
+        model = await this.resolveModelForTier(tier, { registry, excludeRefs, taskKind: routingInput.taskKind, role });
       } else {
         throw error;
       }

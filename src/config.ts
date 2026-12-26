@@ -1,6 +1,9 @@
 import { existsSync, readFileSync, realpathSync, lstatSync, readdirSync, openSync, closeSync, fsyncSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { acquirePortableLockSyncWait } from "./core/portable-locks.ts";
+import { buildConfigProvenance, configVersion, type ConfigLayer, type DiagnosedLoadedConfig } from "./core/config-snapshot.ts";
+export { configVersion, configDiff, explainConfig } from "./core/config-snapshot.ts";
+export type { ConfigExplanation, ConfigOrigin, ConfigProvenance, DiagnosedLoadedConfig } from "./core/config-snapshot.ts";
 import os from "node:os";
 import path from "node:path";
 
@@ -11,7 +14,6 @@ import {
   type ConductorConfig,
   type ConfigSources,
   type GatesConfig,
-  type LoadedConfig,
   type OrchestratorConfig,
   type RateLimitRule,
   type RateLimitsConfig,
@@ -803,6 +805,25 @@ export function listProfiles(agent:string) {
     .map(f=>f.name.slice(0,-5)).filter(validName).sort();
 }
 
+/** Validate a named pool without returning its patterns or the invalid input. */
+export function validateNamedPool(name: unknown, patterns: unknown): void {
+  if (!validName(name) || !isStringArray(patterns) || patterns.length === 0)
+    throw new ProjectSelectionError(["Invalid named pool name or patterns"]);
+}
+
+/** Strictly validate every entry of a parsed pool table; throws on any bad entry. */
+export function validateNamedPools(value: unknown): void {
+  if (!isPlainObject(value)) throw new ProjectSelectionError(["Invalid named pool table"]);
+  for (const [name, patterns] of Object.entries(value)) validateNamedPool(name, patterns);
+}
+
+/** Read only the named pool table. Missing file means no pools; invalid tables throw. */
+export function listNamedPools(agentDir: string): string[] {
+  const table = readTable(path.join(agentDir, "pi-conductor.pools.json"));
+  validateNamedPools(table);
+  return Object.keys(table).sort();
+}
+
 function readProfile(agent:string,name:unknown) {
   if(!validName(name)) throw new ProjectSelectionError(["Invalid project profile name"]);
   const dir=path.join(agent,"pi-conductor.d");
@@ -817,23 +838,31 @@ function readProfile(agent:string,name:unknown) {
   }
 }
 
-export function loadConfig(options:LoadConfigOptions={}):LoadedConfig {
+export function loadConfig(options:LoadConfigOptions={}):DiagnosedLoadedConfig {
   return loadSelected(options,bindings(options).match);
 }
 
-function loadSelected(options:LoadConfigOptions,binding?:{name:string;file:string}):LoadedConfig {
+/** Validate and preview a prospective binding without writing it. */
+export function validateProfileSelection(options: LoadConfigOptions & { cwd: string }, name: string | null): DiagnosedLoadedConfig {
+  const before = bindings(options);
+  return loadSelected(options, name === null ? undefined : { name, file: before.file });
+}
+
+function loadSelected(options:LoadConfigOptions,binding?:{name:string;file:string}):DiagnosedLoadedConfig {
   const agent=resolveAgentDir(options);
   let pools:Record<string,unknown>|undefined;
   let poolName:string|undefined;
+  const namedPoolLayers=new WeakSet<object>();
   function expandPool(raw:unknown) {
     if(!isPlainObject(raw) || !isPlainObject(raw.routing) || typeof raw.routing.pool!=="string") return;
     const name=raw.routing.pool;
     const file=path.join(agent,"pi-conductor.pools.json");
     pools ??= readTable(file);
     const patterns=Object.hasOwn(pools,name) ? pools[name] : undefined;
-    if(!validName(name) || !isStringArray(patterns) || patterns.length===0)
-      throw new ProjectSelectionError([file+": missing or invalid named pool"]);
-    raw.routing.pool=[...patterns];
+    try { validateNamedPool(name,patterns); }
+    catch { throw new ProjectSelectionError([file+": missing or invalid named pool"]); }
+    raw.routing.pool=[...(patterns as string[])];
+    namedPoolLayers.add(raw);
     poolName=name;
   }
   const userConfigPath = resolveUserConfigPath(options);
@@ -909,22 +938,108 @@ function loadSelected(options:LoadConfigOptions,binding?:{name:string;file:strin
     project: !projectTrusted ? "skipped (untrusted project)" : rawProject === undefined ? "not found" : projectConfigPath,
   };
 
-  return { config, sources, userConfigPath, projectConfigPath };
+  const layers: ConfigLayer[] = [{ value: DEFAULT_CONFIG, source: { layer: "defaults" } }];
+  if (rawUser !== undefined) layers.push({ value: rawUser, source: { layer: "user" }, namedPool: isPlainObject(rawUser) && namedPoolLayers.has(rawUser) });
+  chain.forEach((layer, profileIndex) => layers.push({ value: layer.raw, source: { layer: "profile", profileIndex }, namedPool: namedPoolLayers.has(layer.raw) }));
+  if (rawProject !== undefined) layers.push({ value: rawProject, source: { layer: "project" }, namedPool: isPlainObject(rawProject) && namedPoolLayers.has(rawProject) });
+  return { config, sources, userConfigPath, projectConfigPath, provenance: buildConfigProvenance(layers) };
+}
+
+/**
+ * Opaque to UI: keep this host-owned token private. It contains workspace and
+ * profile names and may be serialized by the host to retain one undo across
+ * restarts. Tokens are not authenticated; accept them only from trusted storage.
+ */
+export interface ProfileRollbackToken {
+  readonly format: 1;
+  readonly root: string;
+  readonly file: string;
+  readonly previous: string | null;
+  readonly current: string | null;
+  readonly bindingIdentity: string;
+  readonly configVersion: string;
+}
+
+export interface PreparedProfileSwitch {
+  readonly preview: DiagnosedLoadedConfig;
+  commit(): DiagnosedLoadedConfig;
+  /** Available only after a successful, non-noop commit. */
+  getRollbackToken(): ProfileRollbackToken;
+}
+
+type SwitchOptions = LoadConfigOptions & { cwd: string };
+
+// Detect replacements and in-place edits, including an A -> B -> A sequence.
+// This intentionally invalidates a token if *any* workspace binding is edited.
+function bindingFileIdentity(file: string): string {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error("Project configuration changed; confirm again");
+  const content = readFileSync(file);
+  const after = lstatSync(file, { bigint: true });
+  const identity = (s: typeof stat) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+  if (identity(stat) !== identity(after)) throw new Error("Project configuration changed; confirm again");
+  return createHash("sha256").update(identity(stat)).update("\0").update(content).digest("hex");
+}
+
+function assertRollbackCurrent(options: SwitchOptions, token: ProfileRollbackToken): void {
+  try {
+    const current = bindings(options);
+    if (current.root !== token.root || current.file !== token.file || (current.match?.name ?? null) !== token.current ||
+        bindingFileIdentity(current.file) !== token.bindingIdentity ||
+        configVersion(loadSelected(options, current.match)) !== token.configVersion) throw new Error();
+  } catch {
+    throw new Error("Project configuration changed; confirm again");
+  }
+}
+
+/**
+ * Prepare undo of the latest committed binding represented by a host-owned
+ * token. This reads and validates only; it never writes until commit(). The
+ * host must confirm preview and re-check session idleness, workspace and live
+ * project trust before committing, exactly as for prepareProfileSwitch.
+ * A changed binding file, configuration, trust setting or workspace rejects the
+ * token. Only the latest token should be retained for each workspace.
+ */
+export function prepareProfileRollback(options: SwitchOptions, token: ProfileRollbackToken): PreparedProfileSwitch {
+  if (!token || token.format !== 1 || typeof token.root !== "string" || typeof token.file !== "string" ||
+      !(token.previous === null || validName(token.previous)) || !(token.current === null || validName(token.current)) ||
+      token.previous === token.current || typeof token.bindingIdentity !== "string" || !/^[a-f0-9]{64}$/.test(token.bindingIdentity) ||
+      typeof token.configVersion !== "string" || !/^[a-f0-9]{64}$/.test(token.configVersion))
+    throw new Error("Invalid profile rollback token");
+  const saved = { ...token };
+  const stableOptions = { ...options, ...(options.env ? { env: { ...options.env } } : {}) };
+  const guard = () => assertRollbackCurrent(stableOptions, saved);
+  guard();
+  return prepareProfileSwitchInternal(stableOptions, saved.previous, guard);
+}
+
+/**
+ * Preview a binding change. The host confirms preview before calling commit;
+ * commit revalidates under the bindings lock. On success getRollbackToken()
+ * supplies a token for prepareProfileRollback without writing a history file.
+ */
+export function prepareProfileSwitch(options: SwitchOptions, name: string | null): PreparedProfileSwitch {
+  const stableOptions = { ...options, ...(options.env ? { env: { ...options.env } } : {}) };
+  return prepareProfileSwitchInternal(stableOptions, name);
 }
 
 // No lock is held across a UI prompt. Re-read under the lock to retain edits
 // to other roots, and refuse a stale confirmation for this workspace.
-export function prepareProfileSwitch(options:LoadConfigOptions & {cwd:string},name:string|null) {
+function prepareProfileSwitchInternal(options: SwitchOptions, name: string | null, guard?: () => void): PreparedProfileSwitch {
   const before=bindings(options);
   const selection=name===null ? undefined : {name,file:before.file};
   const preview=loadSelected(options,selection);
   const confirmed=JSON.stringify(preview);
-  function commit() {
+  let committed = false;
+  let rollbackToken: ProfileRollbackToken | undefined;
+  function commit(): DiagnosedLoadedConfig {
+    if (committed) throw new Error("Profile change already committed");
     const lock=acquirePortableLockSyncWait(before.file+".lock",500);
     if(!lock) throw new Error("Project bindings busy");
     const temp=before.file+".tmp-"+randomUUID();
     let created=false;
     try {
+      guard?.();
       const {file,root,table,match}=bindings(options);
       const next=loadSelected(options,selection);
       if(root!==before.root || file!==before.file || match?.name!==before.match?.name ||
@@ -939,12 +1054,26 @@ export function prepareProfileSwitch(options:LoadConfigOptions & {cwd:string},na
       lock.assertOwned();
       renameSync(temp,file);
       created=false;
+      committed=true;
+      const previous = before.match?.name ?? null;
+      if (previous !== name) {
+        // A failure to capture an identity must not report an already-written
+        // switch as failed. In that case no safe rollback token is available.
+        try {
+          rollbackToken = { format: 1, root, file, previous, current: name,
+            bindingIdentity: bindingFileIdentity(file), configVersion: configVersion(next) };
+        } catch { /* no safe token */ }
+      }
       return next;
     } finally {
       try { if(created) unlinkSync(temp); } finally { lock.release(); }
     }
   }
-  return {preview,commit};
+  function getRollbackToken(): ProfileRollbackToken {
+    if (!rollbackToken) throw new Error("No committed binding change available for rollback");
+    return { ...rollbackToken };
+  }
+  return {preview,commit,getRollbackToken};
 }
 
 /** Validate a fully merged config object and resolve effective cleanup defaults. */

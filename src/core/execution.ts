@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { criticalOrder } from "./pipeline.ts";
+import { canDispatch, canPublish, canReview, type AdmissionState } from "./schedule.ts";
 import type { ResourceScheduler } from "../resources.ts";
 import { roles, type Role } from "./roles.ts";
 
@@ -89,9 +90,10 @@ export async function dispatch<T extends Node>(options: {
   const reviews: Array<(grant:boolean)=>void> = [];
   const prepared: T[] = [];
   const slots = options.reviewers ?? 0;
-  const overlap = options.overlapPublication && !!options.settle;
-  const highWater = overlap ? options.limit + slots : 0;
+  const overlap = Boolean(options.overlapPublication && options.settle);
+  const policy = {limit:options.limit, reviewers:slots, overlapPublication:overlap};
   let workers = 0, reviewers = 0, publishing = false, stopped = false;
+  const state = (): AdmissionState => ({workers, reviewers, waitingReviews:reviews.length, prepared:prepared.length, publishing});
   let failure: {error:unknown}|undefined;
   let wake: (()=>void)|undefined;
   const notify = () => wake?.();
@@ -127,18 +129,17 @@ export async function dispatch<T extends Node>(options: {
     while (!stopped && await options.checkpoint() && !stopped) {
       // A single event pump owns admission. Completion of any stage wakes it;
       // no repeated Promise.race subscriptions to long-lived jobs.
-      if (!publishing && prepared.length) {
+      if (canPublish(state())) {
         publishing=true;
         track(publish(prepared.shift()!));
       }
-      while (reviews.length && reviewers<slots && (!overlap || prepared.length<highWater)) {
+      while (canReview(policy,state())) {
         reviewers++;
         reviews.shift()!(true);
       }
       if ((overlap || (!publishing && !prepared.length)) && !stopped) {
         for (const task of options.ready()) {
-          if (workers>=options.limit || reviews.length>=options.limit ||
-              (overlap && prepared.length+workers+reviews.length+reviewers>=highWater+options.limit)) break;
+          if (!canDispatch(policy,state())) break;
           if (admitted.has(task.id)) continue;
           admitted.add(task.id);
           workers++;
@@ -146,7 +147,7 @@ export async function dispatch<T extends Node>(options: {
         }
       }
       if (!active.size || stopped) break;
-      if (reviews.length && reviewers<slots && (!overlap || prepared.length<highWater)) continue;
+      if (canReview(policy,state())) continue;
       await new Promise<void>(resolve=>{ wake=resolve; });
       wake=undefined;
     }

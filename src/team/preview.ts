@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { criticalOrder } from "../core/pipeline.ts";
+import { simulateSchedule, type StageDurationEstimate } from "../core/schedule.ts";
 import { phaseFor } from "../core/roles.ts";
 import { baseTierForTask, reviewTierForTask } from "../goal/graph.ts";
 import { taskCategory } from "../model-router.ts";
@@ -11,31 +11,8 @@ import { normalizeTeamTasks, planTeamWaves } from "./waves.ts";
 export interface PreviewOptions {
   cwd:string; tasks:unknown; maxConcurrency?:number; readOnly?:boolean;
   worktrees?:boolean; baseRef?:string; autoCommit?:boolean; registry?:ModelRegistryLike;
-}
-
-// A deterministic list schedule using end-to-end duration weights, not an ETA.
-// Dependents are released on simulated completion, never on worker admission.
-function simulate(tasks:TeamTask[],limit:number,weight:(task:TeamTask)=>number) {
-  const pending=new Set(tasks), running=new Map<TeamTask,number>();
-  const done=new Set<string>();
-  const starts=new Map<string,number>();
-  let time=0,peak=0;
-  while(pending.size || running.size) {
-    const ready=[...pending].filter(t=>t.dependencies.every(id=>done.has(id)));
-    for (const task of criticalOrder([...pending],ready,weight)) {
-      if (running.size>=limit) break;
-      pending.delete(task);
-      running.set(task,time+weight(task));
-      starts.set(task.id,time);
-    }
-    if(!running.size) throw new Error("Unresolvable dependencies");
-    peak=Math.max(peak,running.size);
-    time=Math.min(...running.values());
-    for(const [task,end] of running) if(end<=time) {
-      running.delete(task); done.add(task.id);
-    }
-  }
-  return {order:[...starts.keys()],peak,starts,estimatedSpanMs:time};
+  /** Optional per-task stage samples in milliseconds; missing stages use proportional estimates. */
+  stageDurations?:StageDurationEstimate<TeamTask>;
 }
 
 export async function previewTeam(owner:Orchestrator,options:PreviewOptions) {
@@ -48,16 +25,24 @@ export async function previewTeam(owner:Orchestrator,options:PreviewOptions) {
   const worktrees=!readOnly && (options.worktrees ?? config.team.worktrees);
   const requested=options.maxConcurrency ?? config.team.maxConcurrency;
   if(!Number.isSafeInteger(requested) || requested<1) throw new Error("Invalid maxConcurrency");
-  const workers=worktrees || readOnly ? Math.min(requested,config.rateLimits.maxWorkers ?? 5) : 1;
+  const limit=worktrees || readOnly ? requested : 1;
+  const workers=Math.min(limit,config.rateLimits.maxWorkers ?? 5);
   const blockers:string[]=[], warnings:string[]=[];
   if((worktrees || baseRef!==undefined) && spawnSync("git",["rev-parse","--verify","--end-of-options",(baseRef ?? "HEAD")+"^{commit}"],{cwd,timeout:3000,stdio:"ignore"}).status!==0)
     blockers.push("Missing Git baseline; omit baseRef and choose readOnly:true or worktrees:false where appropriate");
   if(waves.length>config.budgets.maxWaves) blockers.push(`Wave budget exceeded: ${waves.length} > ${config.budgets.maxWaves}`);
   if(worktrees && options.autoCommit===false) warnings.push("Uncommitted changes cannot be published");
   const estimate=owner.durationEstimates();
-  const weight=(task:TeamTask)=>estimate?.(task) ?? 60000;
-  const {starts,...schedule}=simulate(tasks,workers,weight);
+  const weights=new Map(tasks.map(task=>[task.id,estimate?.(task) ?? 60000]));
+  const weight=(task:TeamTask)=>weights.get(task.id)!;
   const review=config.review.requireIndependentReview;
+  const reviewerLimit=config.rateLimits.maxReviewers ?? 2;
+  const {starts,...schedule}=simulateSchedule(tasks,{
+    limit,workerCapacity:workers,reviewerSlots:worktrees || readOnly ? reviewerLimit : 0,
+    reviewerCapacity:review ? (worktrees || readOnly ? reviewerLimit : 1) : 0,
+    review,publication:worktrees,overlapPublication:worktrees && limit>1,
+    weight,stageDurations:options.stageDurations,
+  });
   const candidates=[];
   for(const task of tasks) {
     const select=async(role:"worker"|"reviewer",preferDifferentFrom?:string)=>{
@@ -79,5 +64,5 @@ export async function previewTeam(owner:Orchestrator,options:PreviewOptions) {
   return {cwd,mode:readOnly?"readOnly":worktrees?"worktrees":"shared",waves,blockers,warnings,
     capacity:{workers,reviewers:review ? config.rateLimits.maxReviewers ?? 2 : 0,publishers:worktrees?1:0,perProvider:config.rateLimits.maxConcurrentPerProvider ?? 3},
     gates:owner.getGates().requiredKindsList(),schedule,candidates,
-    assumptions:"First attempt only; category weights default to 60s. No live contention, approvals, retries or provider probes simulated."};
+    assumptions:"First attempt only; category weights default to 60s. Missing stage samples use 70/20/10 worker/review/publication shares, renormalized for disabled stages. Bottleneck is the highest modeled stage utilization. No live contention, approvals, retries or provider limits simulated."};
 }

@@ -25,6 +25,12 @@ export interface AgentMessage {
   status: AgentMessageStatus;
   createdAt: string;
   deliveredTo?: string[];
+  /** Per-recipient delivery failures; older records omit these fields. */
+  deadLetterTo?: string[];
+  deadLetterScope?: "message";
+  deliveryAttempts?: Record<string, number>;
+  nextDeliveryAt?: Record<string, string>;
+  replyDeadlineAt?: string;
   deliveredAt?: string;
   acknowledgedAt?: string;
   resolvedAt?: string;
@@ -73,11 +79,50 @@ function address(name: string): string {
 function recipientMatches(message: AgentMessage, recipient: string): boolean {
   const key = address(recipient);
   if (message.to === "all") return address(message.from) !== key;
-  return address(message.to) === key || message.cc.some(name => address(name) === key);
+  return address(message.to) === key || (message.cc ?? []).some(name => address(name) === key);
 }
 
 function priorityRank(priority: AgentMessagePriority): number {
   return priority === "critical" ? 0 : priority === "urgent" ? 1 : 2;
+}
+
+const MAX_DELIVERY_ATTEMPTS = 4;
+const INITIAL_RETRY_DELAY_MS = 100;
+const DEFAULT_CONSULTATION_TIMEOUT_MS = 60_000;
+const MAX_CONSULTATION_TIMEOUT_MS = 300_000;
+
+function timeoutDuration(timeoutMs: number): number {
+  return Number.isFinite(timeoutMs)
+    ? Math.min(MAX_CONSULTATION_TIMEOUT_MS, Math.max(1, timeoutMs))
+    : DEFAULT_CONSULTATION_TIMEOUT_MS;
+}
+
+function isDeadFor(message: AgentMessage, recipient: string): boolean {
+  if (message.status === "dead_letter" && (message.deadLetterScope === "message" || !message.deadLetterTo)) return true;
+  return message.deadLetterTo?.includes(address(recipient)) ?? false;
+}
+
+function isPendingFor(message: AgentMessage, recipient: string): boolean {
+  const key = address(recipient);
+  return message.status !== "resolved" && !isDeadFor(message, key) &&
+    !(message.deliveredTo ?? []).some(name => address(name) === key);
+}
+
+function allRecipientsFinished(message: AgentMessage): boolean {
+  if (message.to === "all") return false;
+  const recipients = new Set([message.to, ...(message.cc ?? [])].map(address));
+  return [...recipients].every(recipient => !isPendingFor(message, recipient));
+}
+
+function isConsultation(message: Pick<AgentMessage, "kind" | "from" | "to">): boolean {
+  return message.kind === "request" && !message.from.startsWith("run:") &&
+    (/^(worker|task):/.test(message.to) ||
+      (/^worker:/.test(message.from) && /^run:[^/]+\/worker:/.test(message.to)));
+}
+
+function isCorrelatedReply(request: AgentMessage, reply: Pick<AgentMessage, "replyTo" | "threadId" | "from" | "to">): boolean {
+  return reply.replyTo === request.id && reply.threadId === request.threadId &&
+    address(reply.from) === address(request.to) && address(reply.to) === address(request.from);
 }
 
 /** Append-only, file-backed inter-agent mailroom. One JSONL file per run. */
@@ -120,8 +165,7 @@ export class MessageStore {
         if (filter.threadId && message.threadId !== filter.threadId) return false;
         if (filter.unreadOnly) {
           if (filter.to) {
-            if (message.status === "resolved" || message.status === "dead_letter" ||
-                message.deliveredTo?.includes(address(filter.to))) return false;
+            if (!isPendingFor(message, filter.to)) return false;
           } else if (message.status !== "queued") return false;
         }
         return true;
@@ -133,7 +177,7 @@ export class MessageStore {
     return this.list({ to: recipient, unreadOnly: options.unreadOnly });
   }
 
-  send(input: SendAgentMessageInput): AgentMessage {
+  send(input: SendAgentMessageInput, options: { replyTimeoutMs?: number } = {}): AgentMessage {
     const body = clean(input.body);
     if (!body) throw new Error("message body is required");
     const from = clean(input.from);
@@ -142,6 +186,7 @@ export class MessageStore {
     const existing = this.readRaw();
     const parent = input.replyTo ? existing.find((item) => item.id === input.replyTo) : undefined;
     const id = `msg-${randomUUID()}`;
+    const createdAt = this.now();
     const message: AgentMessage = {
       id,
       seq: existing.reduce((max, item) => Math.max(max, Number(item.seq) || 0), 0) + 1,
@@ -159,7 +204,10 @@ export class MessageStore {
       ...(input.phase ? { phase: input.phase } : {}),
       requiresReply: input.requiresReply === true || input.kind === "request" || input.kind === "escalation",
       status: "queued",
-      createdAt: this.now().toISOString(),
+      createdAt: createdAt.toISOString(),
+      ...(options.replyTimeoutMs !== undefined
+        ? { replyDeadlineAt: new Date(createdAt.getTime() + timeoutDuration(options.replyTimeoutMs)).toISOString() }
+        : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
     };
     this.append(message);
@@ -172,18 +220,57 @@ export class MessageStore {
     let changed = 0;
     for (const message of this.readRaw()) {
       if (!set.has(message.id)) continue;
-      const already = recipient ? message.deliveredTo?.includes(recipient) ?? false : message.status !== "queued";
+      const already = recipient ? !isPendingFor(message, recipient) : message.status !== "queued";
       if (already) continue;
       if (message.status === "queued") message.status = "delivered";
       message.deliveredAt = this.now().toISOString();
-      if (recipient) message.deliveredTo = [...new Set([...(message.deliveredTo ?? []), recipient])];
+      if (recipient) {
+        message.deliveredTo = [...new Set([...(message.deliveredTo ?? []), recipient])];
+        if (message.nextDeliveryAt) {
+          delete message.nextDeliveryAt[recipient];
+          if (!Object.keys(message.nextDeliveryAt).length) delete message.nextDeliveryAt;
+        }
+        if (message.deadLetterTo?.length && allRecipientsFinished(message) &&
+            message.status === "delivered") message.status = "dead_letter";
+      }
       this.append(message);
       changed += 1;
     }
     return changed;
   }
 
-  deadLetter(id:string) { this.update(id,message=>{message.status="dead_letter";}); }
+  /** Persist each failed push and its next due time, separately for every recipient. */
+  recordDeliveryFailure(id: string, recipient: string): AgentMessage | undefined {
+    recipient = address(recipient);
+    const message = this.readRaw().find(item => item.id === id);
+    if (!message || !recipientMatches(message, recipient) || !isPendingFor(message, recipient)) return undefined;
+    const previous = message.deliveryAttempts?.[recipient];
+    const attempts = (typeof previous === "number" && Number.isFinite(previous) ? previous : 0) + 1;
+    message.deliveryAttempts = { ...(message.deliveryAttempts ?? {}), [recipient]: attempts };
+    if (attempts >= MAX_DELIVERY_ATTEMPTS) {
+      message.deadLetterTo = [...new Set([...(message.deadLetterTo ?? []), recipient])];
+      if (message.nextDeliveryAt) {
+        delete message.nextDeliveryAt[recipient];
+        if (!Object.keys(message.nextDeliveryAt).length) delete message.nextDeliveryAt;
+      }
+      if ((address(message.to) === recipient || allRecipientsFinished(message)) &&
+          (message.status === "queued" || message.status === "delivered")) message.status = "dead_letter";
+    } else {
+      const delay = INITIAL_RETRY_DELAY_MS * 2 ** (attempts - 1);
+      message.nextDeliveryAt = { ...(message.nextDeliveryAt ?? {}),
+        [recipient]: new Date(this.now().getTime() + delay).toISOString() };
+    }
+    this.append(message);
+    return message;
+  }
+
+  deadLetter(id: string): AgentMessage | undefined {
+    return this.update(id, message => {
+      message.status = "dead_letter";
+      message.deadLetterScope = "message";
+      delete message.nextDeliveryAt;
+    });
+  }
 
   acknowledge(id: string, by: string): AgentMessage | undefined {
     return this.update(id, (message) => {
@@ -223,7 +310,7 @@ export class MessageStore {
     const messages = this.readRaw();
     const target = messages.find((message) => message.id === id);
     if (!target) return undefined;
-    const next = { ...target, cc: [...target.cc] };
+    const next = { ...target, cc: [...(target.cc ?? [])] };
     mutator(next);
     this.append(next);
     return next;
@@ -258,62 +345,117 @@ export class MessageBus {
   private readonly now: () => Date;
   private connectionSeq = 0;
   private readonly inFlight = new Set<string>();
+  private readonly retryTimers = new Map<string, { recipient: string; timer: ReturnType<typeof setTimeout> }>();
+  private readonly consultations = new Map<string, { request: AgentMessage; timer: ReturnType<typeof setTimeout> }>();
+  private relay?: (message: AgentMessage) => Promise<void>;
+  private closed = false;
 
-  private relay?: (message:AgentMessage)=>Promise<void>;
+  constructor(filePath: string, options: MessageStoreOptions = {}) {
+    this.filePath = path.resolve(filePath);
+    this.now = options.now ?? (() => new Date());
+    this.store = new MessageStore(this.filePath, { now: this.now });
+  }
 
-  setRelay(relay?: (message:AgentMessage)=>Promise<void>) { this.relay=relay; }
+  setRelay(relay?: (message: AgentMessage) => Promise<void>): void {
+    if (this.closed && relay) throw new Error("Message bus is closed");
+    this.relay = relay;
+  }
 
-  private readonly consultations=new Map<string,{request:AgentMessage;timer:ReturnType<typeof setTimeout>}>();
-
-  closeConsultations() {
+  closeConsultations(): void {
     for (const entry of this.consultations.values()) clearTimeout(entry.timer);
     this.consultations.clear();
   }
 
-  private trackRequest(request:AgentMessage, timeoutMs=60000) {
-    if (this.consultations.size>=64 || this.consultations.has(request.threadId)) throw new Error("Expert request capacity exceeded or duplicate thread");
-    const timer=setTimeout(()=>{
-      this.consultations.delete(request.threadId);
-      try {
-        this.store.deadLetter(request.id);
-        this.send({from:request.from,to:"orchestrator",kind:"escalation",priority:"urgent",
-          taskId:request.taskId,threadId:request.threadId,subject:"Expert reply overdue",
-          body:"No expert reply to "+request.id+". Please advise; original question: "+request.body.slice(0,2000)});
-      } catch { /* A storage failure must not crash the host. */ }
-    },Math.min(300000,Math.max(1,timeoutMs)));
-    timer.unref();
-    this.consultations.set(request.threadId,{request,timer});
+  /** Stop timers and prevent in-flight handlers from scheduling more work. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeConsultations();
+    for (const entry of this.retryTimers.values()) clearTimeout(entry.timer);
+    this.retryTimers.clear();
+    this.subscribers.clear();
+    this.relay = undefined;
   }
 
-  private finishRequest(thread:string) {
-    const entry=this.consultations.get(thread);
+  private assertOpen(): void {
+    if (this.closed) throw new Error("Message bus is closed");
+  }
+
+  private trackRequest(request: AgentMessage, recovering = false): void {
+    if (this.consultations.has(request.threadId)) {
+      if (recovering) return;
+      throw new Error("Expert request capacity exceeded or duplicate thread");
+    }
+    if (recovering && this.consultations.size >= 64) return;
+    if (!recovering && this.consultations.size >= 64) throw new Error("Expert request capacity exceeded or duplicate thread");
+    const savedDeadline = Date.parse(request.replyDeadlineAt ?? "");
+    const created = Date.parse(request.createdAt);
+    // Historical records had no explicit deadline and used the 60 second default.
+    const deadline = Number.isFinite(savedDeadline) ? savedDeadline :
+      (Number.isFinite(created) ? created : this.now().getTime()) + DEFAULT_CONSULTATION_TIMEOUT_MS;
+    const remaining = Math.max(1, deadline - this.now().getTime());
+    const timer = setTimeout(() => {
+      this.consultations.delete(request.threadId);
+      if (this.closed) return;
+      try {
+        const current = this.store.list().find(message => message.id === request.id);
+        if (!current || current.status === "resolved" || isDeadFor(current, current.to) ||
+            this.store.list({ threadId: current.threadId }).some(reply => isCorrelatedReply(current, reply))) return;
+        this.store.deadLetter(request.id);
+        this.send({ from: request.from, to: "orchestrator", kind: "escalation", priority: "urgent",
+          taskId: request.taskId, threadId: request.threadId, subject: "Expert reply overdue",
+          body: "No expert reply to " + request.id + ". Please advise; original question: " + request.body.slice(0, 2000) });
+      } catch { /* A storage failure must not crash the host. */ }
+    }, remaining);
+    timer.unref();
+    this.consultations.set(request.threadId, { request, timer });
+  }
+
+  /** Rehydrate on a subscription event, never by polling the mail file. */
+  private restoreConsultations(): void {
+    const messages = this.store.list();
+    for (const request of messages) {
+      if (!isConsultation(request) || request.status === "resolved" || isDeadFor(request, request.to) ||
+          this.consultations.has(request.threadId)) continue;
+      if (messages.some(reply => isCorrelatedReply(request, reply))) continue;
+      this.trackRequest(request, true);
+    }
+  }
+
+  private finishRequest(thread: string): void {
+    const entry = this.consultations.get(thread);
     if (entry) clearTimeout(entry.timer);
     this.consultations.delete(thread);
   }
 
-  receivePeer(input:SendAgentMessageInput & {threadId:string}):AgentMessage {
-    if (input.kind!=="response") return this.send(input);
-    const match=this.consultations.get(input.threadId)?.request;
-    if (!match || input.from!==match.to || input.to!==match.from) throw new Error("Unmatched expert response");
-    const response=this.reply(match.id,input);
+  receivePeer(input: SendAgentMessageInput & { threadId: string }): AgentMessage {
+    this.assertOpen();
+    if (input.kind !== "response") return this.send(input);
+    const match = this.consultations.get(input.threadId)?.request;
+    if (!match || input.from !== match.to || input.to !== match.from) throw new Error("Unmatched expert response");
+    const response = this.reply(match.id, input);
     if (!response) throw new Error("Missing request");
     return response;
   }
 
-  async sendPeer(input: SendAgentMessageInput, timeoutMs=60000):Promise<AgentMessage> {
+  async sendPeer(input: SendAgentMessageInput, timeoutMs = DEFAULT_CONSULTATION_TIMEOUT_MS): Promise<AgentMessage> {
+    this.assertOpen();
     if (!this.relay || !/^run:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\/worker:[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$/.test(input.to) ||
-        !input.from.startsWith("worker:") || input.cc?.length || Buffer.byteLength(input.body)>8192) throw new Error("Invalid peer memo");
-    const kind=input.kind ?? "memo";
-    if (!["memo","request","response"].includes(kind) || (kind==="response" && !input.threadId)) throw new Error("Invalid expert message");
-    const memo=this.store.send({...input,threadId:kind==="request" ? undefined : input.threadId,kind,requiresReply:kind==="request"});
-    if (kind==="request") this.trackRequest(memo,timeoutMs);
+        !input.from.startsWith("worker:") || input.cc?.length || Buffer.byteLength(input.body) > 8192) throw new Error("Invalid peer memo");
+    const kind = input.kind ?? "memo";
+    if (!["memo", "request", "response"].includes(kind) || (kind === "response" && !input.threadId)) throw new Error("Invalid expert message");
+    if (kind === "request" && this.consultations.size >= 64) throw new Error("Expert request capacity exceeded or duplicate thread");
+    const memo = this.store.send({ ...input, threadId: kind === "request" ? undefined : input.threadId, kind, requiresReply: kind === "request" },
+      kind === "request" ? { replyTimeoutMs: timeoutMs } : {});
+    if (kind === "request") this.trackRequest(memo);
     try {
+      // An IPC failure can be ambiguous. Never automatically resend this message.
       await this.relay(memo);
-      this.store.markDelivered([memo.id],memo.to);
-      return {...memo,status:"delivered"};
+      this.store.markDelivered([memo.id], memo.to);
+      return { ...memo, status: "delivered" };
     } catch (error) {
-      if (kind==="request") this.finishRequest(memo.threadId);
       this.store.deadLetter(memo.id);
+      if (kind === "request") this.finishRequest(memo.threadId);
       throw error;
     }
   }
@@ -322,25 +464,35 @@ export class MessageBus {
     return [...this.subscribers.keys()].filter(key => key.startsWith("worker:"));
   }
 
-  constructor(filePath: string, options: MessageStoreOptions = {}) {
-    this.filePath = path.resolve(filePath);
-    this.now = options.now ?? (() => new Date());
-    this.store = new MessageStore(this.filePath, { now: this.now });
-  }
-
   send(input: SendAgentMessageInput): AgentMessage {
-    const message = this.store.send(input);
-    if(message.kind==="request" && !message.from.startsWith("run:") && /^(worker|task):/.test(message.to)) this.trackRequest(message);
-    if(message.replyTo) this.correlate(message);
-    void this.route(message);
+    this.assertOpen();
+    if (input.replyTo) {
+      const duplicate = this.existingReply(input.replyTo, input.from, input.to, input.threadId);
+      if (duplicate) return duplicate;
+    }
+    const consultation = isConsultation({ kind: input.kind ?? "memo", from: clean(input.from), to: clean(input.to) });
+    if (consultation && (this.consultations.size >= 64 || (input.threadId && this.consultations.has(input.threadId)))) {
+      throw new Error("Expert request capacity exceeded or duplicate thread");
+    }
+    const message = this.store.send(input, consultation ? { replyTimeoutMs: DEFAULT_CONSULTATION_TIMEOUT_MS } : {});
+    if (consultation) this.trackRequest(message);
+    if (message.replyTo) this.correlate(message);
+    void this.route(message).catch(() => { /* Keep pending on storage failure. */ });
     return message;
   }
 
-  private correlate(m:AgentMessage) {
-    const parent=this.consultations.get(m.threadId)?.request;
-    if(parent && m.replyTo===parent.id && address(m.from)===address(parent.to) && address(m.to)===address(parent.from)) {
-      this.finishRequest(m.threadId);
-    }
+  private correlate(message: AgentMessage): void {
+    const parent = this.consultations.get(message.threadId)?.request;
+    if (parent && isCorrelatedReply(parent, message)) this.finishRequest(message.threadId);
+  }
+
+  /** A direct answer to the same request is correlated and delivered only once. */
+  private existingReply(parentId: string, from: string, to: string, threadId?: string): AgentMessage | undefined {
+    const messages = this.store.list();
+    const parent = messages.find(message => message.id === parentId);
+    if (!parent || !parent.requiresReply || (threadId !== undefined && threadId !== parent.threadId) ||
+        address(clean(from)) !== address(parent.to) || address(clean(to)) !== address(parent.from)) return undefined;
+    return messages.find(message => isCorrelatedReply(parent, message));
   }
 
   /** Method-call semantics: a formal request expecting a correlated reply. */
@@ -354,15 +506,22 @@ export class MessageBus {
   }
 
   reply(parentId: string, input: Omit<SendAgentMessageInput, "replyTo" | "threadId">): AgentMessage | undefined {
-    const parent = this.store.list().find((message) => message.id === parentId);
+    this.assertOpen();
+    const duplicate = this.existingReply(parentId, input.from, input.to);
+    if (duplicate) return duplicate;
+    const parent = this.store.list().find(message => message.id === parentId);
     if (!parent) return undefined;
     const reply = this.store.reply(parentId, input);
-    if (reply) { this.correlate(reply); void this.route(reply); }
+    if (reply) {
+      this.correlate(reply);
+      void this.route(reply).catch(() => { /* Keep pending on storage failure. */ });
+    }
     return reply;
   }
 
   /** D-Bus style connection: unique id + well-known name + method/signal helpers. */
   connect(name: string) {
+    this.assertOpen();
     const id = `:1.${++this.connectionSeq}`;
     const unsubscribers = new Set<() => void>();
     return {
@@ -382,16 +541,27 @@ export class MessageBus {
   }
 
   subscribe(recipient: string, handler: MessageHandler, match?: MessageMatch): () => void {
+    this.assertOpen();
     const key = address(clean(recipient));
     if (!key) throw new Error("recipient is required");
     let handlers = this.subscribers.get(key);
+    const wasOffline = !handlers;
     if (!handlers) this.subscribers.set(key, handlers = new Set());
     const entry = { handler, match };
     handlers.add(entry);
-    void this.flush(key).catch(() => { /* Keep pending on storage failure. */ });
+    try { this.restoreConsultations(); } catch { /* Retry recovery on the next subscription. */ }
+    void this.flush(key, wasOffline).catch(() => { /* Keep pending on storage failure. */ });
     return () => {
       handlers?.delete(entry);
-      if (handlers?.size === 0) this.subscribers.delete(key);
+      if (handlers?.size === 0 && this.subscribers.get(key) === handlers) {
+        this.subscribers.delete(key);
+        for (const [retryKey, retry] of this.retryTimers) {
+          if (retry.recipient === key) {
+            clearTimeout(retry.timer);
+            this.retryTimers.delete(retryKey);
+          }
+        }
+      }
     };
   }
 
@@ -425,35 +595,83 @@ export class MessageBus {
     await Promise.all(deliveries);
   }
 
-  private async flush(recipient: string): Promise<void> {
+  private async flush(recipient: string, reconnected: boolean): Promise<void> {
     const entries = this.subscribers.get(recipient);
     if (!entries || entries.size === 0) return;
     const messages = this.store.inbox(recipient, { unreadOnly: true });
     for (const message of messages) {
-      if (!entries.size) break;
-      if (this.store.inbox(recipient, { unreadOnly: true }).some(item => item.id === message.id)) {
-        await this.deliver(recipient, message, entries);
-      }
+      if (this.closed || !entries.size) break;
+      await this.deliver(recipient, message, entries, reconnected);
     }
   }
 
-  private async deliver(recipient: string, message: AgentMessage, entries: Set<{ handler: MessageHandler; match?: MessageMatch }>): Promise<void> {
-    if (message.deliveredTo?.includes(recipient)) return;
-    const matching = [...entries].filter((entry) => this.matches(message, recipient, entry.match));
-    if (matching.length === 0) return;
-    const key = JSON.stringify([recipient, message.id]);
+  private retryKey(recipient: string, id: string): string {
+    return JSON.stringify([recipient, id]);
+  }
+
+  private cancelRetry(key: string): void {
+    const retry = this.retryTimers.get(key);
+    if (retry) clearTimeout(retry.timer);
+    this.retryTimers.delete(key);
+  }
+
+  private scheduleRetry(recipient: string, message: AgentMessage): void {
+    if (this.closed) return;
+    const entries = this.subscribers.get(recipient);
+    if (!entries || ![...entries].some(entry => this.matches(message, recipient, entry.match))) return;
+    const key = this.retryKey(recipient, message.id);
+    if (this.retryTimers.has(key)) return;
+    const due = Date.parse(message.nextDeliveryAt?.[recipient] ?? "");
+    const delay = Number.isFinite(due) ? Math.max(1, due - this.now().getTime()) : 1;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(key);
+      if (this.closed) return;
+      const currentEntries = this.subscribers.get(recipient);
+      if (currentEntries?.size) void this.deliver(recipient, message, currentEntries).catch(() => { /* Keep pending. */ });
+    }, delay);
+    timer.unref();
+    this.retryTimers.set(key, { recipient, timer });
+  }
+
+  private async deliver(recipient: string, snapshot: AgentMessage, entries: Set<{ handler: MessageHandler; match?: MessageMatch }>, reconnected = false): Promise<void> {
+    if (this.closed) return;
+    const key = this.retryKey(recipient, snapshot.id);
     if (this.inFlight.has(key)) return;
+    const message = this.store.inbox(recipient, { unreadOnly: true }).find(item => item.id === snapshot.id);
+    if (!message) { this.cancelRetry(key); return; }
+    const matching = [...entries].filter(entry => this.matches(message, recipient, entry.match));
+    if (matching.length === 0) return;
+    const retriable = message.to !== "all" && !message.to.startsWith("run:") && !recipient.startsWith("run:");
+    const due = Date.parse(message.nextDeliveryAt?.[recipient] ?? "");
+    if (retriable && !reconnected && Number.isFinite(due) && due > this.now().getTime()) {
+      this.scheduleRetry(recipient, message);
+      return;
+    }
+    this.cancelRetry(key);
     this.inFlight.add(key);
     try {
       let accepted = false;
+      let attempted = false;
       for (const entry of matching) {
+        if (this.closed) return;
         if (!entries.has(entry)) continue;
+        attempted = true;
         try {
           const result = await entry.handler(message);
           if (result !== "handled" && result !== false) accepted = true;
-        } catch { /* A rejected steer stays pending for reconnect. */ }
+        } catch { /* A rejected steer is a failed push. */ }
       }
-      if (accepted) this.store.markDelivered([message.id], recipient);
+      if (this.closed) return;
+      if (accepted) {
+        this.store.markDelivered([message.id], recipient);
+      } else if (attempted && retriable) {
+        const failed = this.store.recordDeliveryFailure(message.id, recipient);
+        if (failed && isPendingFor(failed, recipient)) this.scheduleRetry(recipient, failed);
+        else if (failed && address(failed.to) === recipient && isDeadFor(failed, recipient)) {
+          const consultation = this.consultations.get(failed.threadId)?.request;
+          if (consultation?.id === failed.id) this.finishRequest(failed.threadId);
+        }
+      }
     } catch { /* Failed persistence leaves a replayable message. */ }
     finally { this.inFlight.delete(key); }
   }
@@ -470,11 +688,11 @@ export function getMessageBus(filePath: string, options: MessageStoreOptions = {
 }
 
 export function releaseMessageBus(bus: MessageBus): void {
-  bus.closeConsultations();
+  bus.close();
   if (liveBuses.get(bus.filePath) === bus) liveBuses.delete(bus.filePath);
 }
 
 export function resetMessageBusesForTests(): void {
-  for (const bus of liveBuses.values()) bus.closeConsultations();
+  for (const bus of liveBuses.values()) bus.close();
   liveBuses.clear();
 }

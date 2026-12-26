@@ -317,6 +317,8 @@ export interface RoutingDecision {
   escalationSteps: number;
   reasons: string[];
   signals: string[];
+  /** Stable tie-breaking evidence, grouped by task kind and role when supplied. */
+  ability?: ModelAbilitySnapshot;
   contextUsagePercent?: number;
 }
 
@@ -362,7 +364,10 @@ export interface RouterSessionState {
 }
 
 export interface RoutingOutcome {
+  /** Classification of the work whose model is being scored. */
   taskKind?: TaskKind;
+  /** Role of that model, e.g. `worker` even when reporting a worker's review result. */
+  role?: RoleName;
   sessionId?: string;
   modelRef?: string;
   provider?: string;
@@ -371,11 +376,46 @@ export interface RoutingOutcome {
   failure?: boolean;
   reviewPass?: boolean;
   reviewFail?: boolean;
+  /** Prior review reworks for a review pass: 0 means first pass, positive means reworked. */
+  reworkCount?: number;
+  /** Active execution milliseconds for a successful attempt, excluding queue, retry and review waits. */
+  effectiveDurationMs?: number;
+  /** ISO time at which the observation occurred; defaults to the router's recording time. */
+  observedAt?: string;
   thinkingLevel?: string;
   error?: string;
+  /** Set `tool_protocol` with failure=true for model/tool protocol failures. */
   errorCode?: string;
   taskId?: string;
   quotaExhausted?: boolean;
+}
+
+/** Query classification: a missing dimension aggregates it; labelled roles never borrow other roles' data. */
+export interface ModelAbilityQuery {
+  taskKind?: TaskKind;
+  role?: RoleName;
+}
+
+/** Decayed, prior-shrunk capability evidence used within an otherwise equal routing group. */
+export interface ModelAbilitySnapshot {
+  scope: "taskKind+role" | "taskKind" | "role" | "global" | "none";
+  /** True when an unlabelled legacy observation supplied a missing classification. */
+  legacyFallback: boolean;
+  score: number;
+  qualityScore: number;
+  speedScore: number;
+  samples: number;
+  effectiveSamples: number;
+  successes: number;
+  failures: number;
+  reviewPasses: number;
+  reviewFailures: number;
+  firstPasses: number;
+  reworkedPasses: number;
+  protocolFailures: number;
+  durationSamples: number;
+  effectiveDurationSamples: number;
+  averageEffectiveDurationMs?: number;
 }
 
 export interface ModelHealthEntry {
