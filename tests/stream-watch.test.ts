@@ -17,8 +17,8 @@ function fixture(start:StreamFn, queueMs=0, timeouts=policy) {
   let released=0,success=0;
   const abort=new AbortController();
   const run=watchStreams(start,timeouts,{
-    async acquire(){ if(queueMs) await delay(queueMs); },
-    async enterProvider(){ if(queueMs) await delay(queueMs); return ()=>{ released++; }; },
+    async acquire(){ if(queueMs<0) return new Promise<void>(()=>{}); if(queueMs) await delay(queueMs); },
+    async enterProvider(){ if(queueMs>0) await delay(queueMs); return ()=>{ released++; }; },
     onSuccess(){},onRateLimit(){},onStreamSuccess(){success++;},
   },abort.signal,kind=>events.push(kind));
   return {abort,events,stats:()=>[released,success],async consume(){
@@ -81,6 +81,14 @@ test('RPM and slot waiting are outside generation; silence after generation cann
   assert.deepEqual(s.interventions(500000,new Set(['worker:a'])),[]);
   s.observe('a','provider_start',500001);
   assert.equal(s.snapshot(500002)[0].stage,'waiting_model');
+});
+
+test('queue deadline interrupts RPM wait without charging generation or leaking a slot',async()=>{
+  const f=fixture(()=>{throw Error('never generate');},-1,{...policy,providerQueueTimeoutMs:40});
+  await assert.rejects(f.consume(),/conductor_queue_expired/);
+  assert.deepEqual(f.stats(),[1,0]);
+  assert.deepEqual(f.events,['provider_queue','queue_expired']);
+  assert.equal(classifyFailure('conductor_queue_expired').code,'provider_queue');
 });
 
 test('absolute generation cap cannot be extended by drip-fed thinking tokens',async()=>{

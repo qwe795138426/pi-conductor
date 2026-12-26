@@ -2,7 +2,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { RateLimiterLike, RetryConfig } from "../types.ts";
 import { extractRetryAfterMs, isConcurrencyLimit } from "../retry.ts";
 
-export type StreamActivity = "provider_queue" | "provider_start" | "model_slow" | "first_response_stall" | "stream_stall" | "generation_stall" | "queue_slow";
+export type StreamActivity = "provider_queue" | "provider_start" | "model_slow" | "first_response_stall" | "stream_stall" | "generation_stall" | "queue_slow" | "queue_expired";
 
 // Bound the caller's wait even when a transport ignores abort. Remove listeners
 // per event; racing every token against one long-lived promise retains tokens.
@@ -28,6 +28,11 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
     signal.throwIfAborted();
     notify("provider_queue");
     const queued=setTimeout(()=>notify("queue_slow"),60_000);
+    const bound=retry.providerQueueTimeoutMs ?? 90_000;
+    const admission=bound ? setTimeout(()=>{
+      controller.abort(new Error("conductor_queue_expired"));
+      notify("queue_expired");
+    },bound):undefined;
     let leave:(()=>void)|undefined;
     let finished = false, received = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -37,6 +42,7 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
       if (finished) return;
       finished = true;
       clearTimeout(queued);
+      clearTimeout(admission);
       clearTimeout(hard);
       clearTimeout(timer);
       clearTimeout(slow);
@@ -63,13 +69,17 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
     signal.addEventListener("abort", release, { once: true });
     try {
       signal.throwIfAborted();
-      leave = await limiter?.enterProvider?.(model.provider, signal);
-      if(finished) {leave?.();signal.throwIfAborted();}
+      const pending=limiter?.enterProvider?.(model.provider,signal);
+      if(pending) await interruptible(pending.then(slot=>{
+        if(finished) slot(); else leave=slot;
+      }),signal);
+      signal.throwIfAborted();
       // Take the RPM ticket at dispatch, not before a long concurrency queue:
       // queued tickets must not all burst onto the wire together.
-      await limiter?.acquire(model.provider, model.id, signal);
+      if(limiter) await interruptible(limiter.acquire(model.provider,model.id,signal),signal);
       signal.throwIfAborted();
       clearTimeout(queued);
+      clearTimeout(admission);
       notify("provider_start");
       const max = retry.generationTimeoutMs ?? 300_000;
       if(max) hard=setTimeout(()=>expire(true),max);

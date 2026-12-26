@@ -1,7 +1,7 @@
 import type { RetryConfig } from "./types.ts";
 
 export interface FailureClassification {
-  code: "tool_protocol" | "auth_failed" | "quota_exhausted" | "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
+  code: "provider_queue" | "tool_protocol" | "auth_failed" | "quota_exhausted" | "rate_limit" | "timeout" | "cancelled" | "provider_error" | "empty_response" | "unknown";
   retryable: boolean;
   retryAfterMs?: number;
 }
@@ -14,6 +14,7 @@ export function classifyFailure(message?: string, timedOut = false): FailureClas
   const text = message ?? "";
   const retryAfterMs = extractRetryAfterMs(text);
   if (/cancel(?:led|ed)|abort(?:ed)?/i.test(text)) return { code: "cancelled", retryable: false };
+  if (text.includes("conductor_queue_expired")) return {code:"provider_queue",retryable:true};
   if (/conductor_(?:first_response|stream|generation)_stall/.test(text)) return {code:"timeout",retryable:true};
   if (isToolProtocolFailure(text)) return {code:"tool_protocol",retryable:true};
   if (isQuotaExhausted(text)) return { code: "quota_exhausted", retryable: true };

@@ -1306,6 +1306,8 @@ export class AdaptiveModelRouter {
   }
 
   recordOutcome(outcome: RoutingOutcome): ModelReliabilityStats | undefined {
+    // No generation took place: do not penalize model quality or cooldown.
+    if(outcome.errorCode==="provider_queue") return undefined;
     let ref = outcome.modelRef;
     if (!ref && outcome.provider && outcome.id) ref = `${outcome.provider}/${outcome.id}`;
     if (!ref && outcome.sessionId) ref = this.sessions.get(outcome.sessionId)?.modelRef;

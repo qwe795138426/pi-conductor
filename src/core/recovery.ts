@@ -14,7 +14,7 @@ export interface FailureEvidence {
   beforeTools?: boolean;
 }
 
-const codes = new Set<string>(["tool_protocol","quota_exhausted","auth_failed","rate_limit","provider_error","timeout","empty_response","cancelled"]);
+const codes = new Set<string>(["provider_queue","tool_protocol","quota_exhausted","auth_failed","rate_limit","provider_error","timeout","empty_response","cancelled"]);
 
 export function failureOf(result: FailureEvidence): FailureClassification {
   const message = result.error || result.summary || "";

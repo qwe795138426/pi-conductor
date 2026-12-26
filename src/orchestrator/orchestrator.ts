@@ -480,6 +480,7 @@ export class Orchestrator {
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
     const actions: Record<string,string> = {
+      queue_expired:"来源准入等待超时，本次未请求模型",
       generation_stall:"单次生成已达上限，已中止",queue_slow:"等待来源并发或 RPM 已达 60 秒",
       model_slow:"等待模型首个有效响应已达 60 秒",first_response_stall:"首个响应超时，已中止生成",
       stream_stall:"响应流静默超时，已中止生成",cooldown:"候选池冷却，等待最早恢复时间",nudge:"停滞提醒已发送",escalate:"停滞升级，等待人工检查",loop_warning:"重复失败，已引导调整策略",loop_blocked:"重复失败，停止当前尝试",tool_start:"调用", tool_end:"完成", tool_failed:"失败", retry:"重试", model_error:"请求失败", model_response:"模型已回复", turn_start:"请求模型"};

@@ -124,6 +124,7 @@ export interface RetryConfig {
   firstResponseTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
   generationTimeoutMs?: number;
+  providerQueueTimeoutMs?: number;
   quotaCooldownMs: number;
 }
 

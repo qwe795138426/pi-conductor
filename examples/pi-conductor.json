@@ -170,6 +170,7 @@
     "firstResponseTimeoutMs": 120000,
     "streamIdleTimeoutMs": 90000,
     "generationTimeoutMs": 300000,
+    "providerQueueTimeoutMs": 90000,
     "quotaCooldownMs": 300000
   },
   "artifacts": {

@@ -6,6 +6,16 @@ import { AdaptiveRateLimiter, parseRetryAfterHeader } from "../src/rate-limit.ts
 import { makeTempDir } from "./helpers/fakes.ts";
 import { classifyFailure, isQuotaExhausted } from "../src/retry.ts";
 
+test("one default provider Retry-After cannot freeze unrelated providers",async()=>{
+  const limiter=new AdaptiveRateLimiter({default:{rpm:20}},()=>1000);
+  limiter.onRateLimit("a","one",18_885_000);
+  await limiter.acquire("b","two",AbortSignal.timeout(500));
+  const snapshot=limiter.snapshot();
+  assert.equal(snapshot["provider:a"].nextAllowedAt,18_886_000);
+  assert.equal(snapshot["provider:b"].nextAllowedAt,4000);
+  assert.equal(snapshot["provider:b"].rpm,20);
+});
+
 test("adaptive RPM limiter enforces per-provider/model pacing and recovers gradually", async () => {
   let clock = 1_000_000;
   const limiter = new AdaptiveRateLimiter(

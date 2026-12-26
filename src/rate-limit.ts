@@ -169,7 +169,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     const providerRule = this.config.providers?.[provider];
     const rule = modelRule ?? providerRule ?? this.config.default;
     if (!rule || !Number.isFinite(rule.rpm) || rule.rpm <= 0) return undefined;
-    return { key: modelRule ? "model:" + modelKey : providerRule ? "provider:" + provider : "default", rule };
+    return { key: modelRule ? "model:" + modelKey : "provider:" + provider, rule };
   }
 
   private bucket(key: string, rule: RateLimitRule): Bucket {
