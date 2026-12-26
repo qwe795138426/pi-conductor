@@ -10,9 +10,12 @@ import { once } from 'node:events';
 export async function verifyRpc(root, extension) {
   const cwd = path.join(root, 'rpc');
   const agent = path.join(cwd, 'agent');
+  const target = path.join(cwd, '项目 B');
+  mkdirSync(target,{recursive:true});
   mkdirSync(agent, {recursive:true});
   const replies = [
-    ['conductor_goal', {goal:'write result.txt',taskTimeoutMs:16000,maxDurationMs:25000}],
+    ['conductor_plan',{cwd:target,readOnly:true,tasks:[{id:'inspect',title:'inspect tree',acceptanceCriteria:['listed']}]}],
+    ['conductor_goal', {cwd:target,goal:'write result.txt',taskTimeoutMs:16000,maxDurationMs:25000}],
     JSON.stringify({ tasks:[{id:'test',title:'write result',acceptanceCriteria:['result exists'],risk:'low',predictedFiles:['result.txt']}] }),
     ['write', {path:'result.txt',content:'passed'}],
     'TASK_RESULT:\nstatus: done\nsummary: wrote result',
@@ -21,13 +24,15 @@ export async function verifyRpc(root, extension) {
     'finished',
   ];
   let count = 0;
+  const models=[];
   const server = createServer(async (request, response) => {
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const input = JSON.parse(raw);
+    models.push(input.model);
     const reply = replies[count++] ?? 'unexpected request';
     // Keep a real worker waiting across two successive heartbeat ticks.
-    if (count === 4) await new Promise(resolve => setTimeout(resolve, 10800));
+    if (count === 5) await new Promise(resolve => setTimeout(resolve, 10800));
     const tool = Array.isArray(reply);
     const delta = tool ? {tool_calls:[{index:0,id:'call_'+count,type:'function',function:{name:reply[0],arguments:JSON.stringify(reply[1])}}]} : {content:reply};
     response.writeHead(200, {'Content-Type':'text/event-stream'});
@@ -43,10 +48,14 @@ export async function verifyRpc(root, extension) {
   try {
     const localqa = {
       baseUrl:`http://127.0.0.1:${server.address().port}/v1`,api:'openai-completions',apiKey:'offline-only',
-      models:[{id:'local-qa',name:'local-qa',contextWindow:64000,maxTokens:4096}],
+      models:['local-qa','project-qa'].map(id=>({id,name:id,contextWindow:64000,maxTokens:4096})),
     };
     writeFileSync(path.join(agent,'models.json'), JSON.stringify({providers:{localqa}}));
     writeFileSync(path.join(agent,'pi-conductor.json'), JSON.stringify({routing:{include:['localqa']},retry:{enabled:false,maxRetries:0}}));
+    mkdirSync(path.join(agent,'pi-conductor.d'));
+    writeFileSync(path.join(agent,'pi-conductor.projects.json'),JSON.stringify({[cwd]:'host',[target]:'project'}));
+    for(const [name,id] of [['host','local-qa'],['project','project-qa']])
+      writeFileSync(path.join(agent,'pi-conductor.d',name+'.json'),JSON.stringify({routing:{pool:['localqa/'+id]}}));
     const pi = spawn('pi',['--mode','rpc','--offline','--agent-dir',agent,'--no-session','--provider','localqa','--model','local-qa','-e',extension], {
       cwd, env:{HOME:cwd,PATH:process.env.PATH,PI_CODING_AGENT_DIR:agent},stdio:['pipe','pipe','inherit'],
     });
@@ -72,6 +81,11 @@ export async function verifyRpc(root, extension) {
             assert.doesNotMatch(text,/passed|write result.txt/);
           }
         }
+        if (event.type === 'tool_execution_end' && event.toolName === 'conductor_plan') {
+          assert.equal(count,1,'plan must not send inference');
+          assert.equal(event.result.details.candidates[0].worker.model,'localqa/project-qa');
+          assert.deepEqual(event.result.details.blockers,[]);
+        }
         if (event.type === 'tool_execution_end' && event.toolName === 'conductor_goal') {
           assert.ok(!event.isError,JSON.stringify(event.result?.content));
           status = event.result?.details?.status;
@@ -82,8 +96,9 @@ export async function verifyRpc(root, extension) {
       assert.ok(ticks >= 2, 'expected two live heartbeats, received ' + ticks);
       assert.equal(writes,1, "one write completion, no replay on heartbeat");
       assert.equal(count,replies.length);
-      assert.equal(readFileSync(path.join(cwd,'result.txt'),'utf8'),'passed');
-      console.log('RPC goal verified with local provider, write tool and independent review');
+      assert.deepEqual(models,['local-qa','local-qa',...Array(5).fill('project-qa'),'local-qa']);
+      assert.equal(readFileSync(path.join(target,'result.txt'),'utf8'),'passed');
+      console.log('RPC plan + goal verified with separate host and target profiles, write tool and independent review');
     } finally {
       pi.kill();
       await closed;

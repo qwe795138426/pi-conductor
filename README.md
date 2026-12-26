@@ -134,7 +134,7 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 扩展不依赖 TTY；`ctx.ui` 缺失、RPC、`--no-session` 或 print/RPC 模式下，命令、工具和虚拟模型均可注册/运行。
 
 - **cwd 优先级**：`ctx.cwd` > `PASEO_AGENT_CWD` > `process.cwd()`。orchestrator 会在 `session_start` 同步该 cwd，用于相对 `artifacts.root`、相对 `routing.routingLogPath` 和 run 发现；空格和中文路径受测试覆盖。
-- **配置信任**：项目 `.pi/pi-conductor.json` 只有在 `ctx.isProjectTrusted() === true` 时读取；默认 fail-closed 跳过。用户级 `~/.pi/agent/pi-conductor.json`（或 `PI_CODING_AGENT_DIR`）稳定加载；受信任项目配置损坏时跳过项目配置并保留有效用户配置。
+- **配置信任**：项目 `.pi/pi-conductor.json` 只有在 `ctx.isProjectTrusted() === true` 时读取。无信任信息的 Paseo/RPC 可用用户目录的路径绑定，不会据此授予仓库或 MCP 信任。配置损坏时停止自动路由，不悄悄扩大候选池。
 - **linked worktree**：`WorktreeManager` 可以在 Paseo 的 linked worktree 内创建/清理子 worktree，且不会改动父 linked worktree 本身；每个 run 的 worktree 位于 `team.worktreeRoot/<runId>`。
 - **host session**：扩展不写 `PI_SESSION_FILE` 或 `~/.pi/agent/settings.json`；worker 会话默认使用 in-memory `SessionManager`，除非显式配置 `artifacts.persistSessions: true`。
 - **并发 Paseo agents**：goal/team run ID 带随机后缀；artifact 目录为 `<artifactRoot>/<runId>`，worktree 根为 `<worktreeRoot>/<runId>`，分支含 runId。全局路由日志为追加式 JSONL，每个 run 另有自己的 `routing.jsonl`。Linux 下 Goal、恢复和 Team 在当前 Git 工作区持有 `flock` 排他锁；macOS / Windows 使用同一跨平台锁目录协议。其他 Conductor 进程等待锁时可取消。进程退出会释放锁。不同 linked worktree 可独立运行，Team 内部任务仍可并行。
@@ -151,7 +151,66 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 
 ## 配置
 
-配置优先级：**项目 `.pi/pi-conductor.json` > 用户 `~/.pi/agent/pi-conductor.json` > 内置默认值**。对象深度合并，数组整体替换。项目配置仅在项目受信任时读取（扩展通过 `ctx.isProjectTrusted()` 判断；无法确认信任时默认跳过，失败关闭）。项目配置损坏时扩展会给出警告并回退到有效的用户级配置，避免丢掉 `~/.pi/agent/pi-conductor.json`。项目路径在未显式传入 `cwd` 时也会尊重 `PASEO_AGENT_CWD`。完整示例见 `examples/pi-conductor.json`。
+### 0.5：为不同项目选择配置文件和路由池
+
+**最简单的方式**：在已受信任的项目根目录创建 `.pi/pi-conductor.json`。只写需要改变的字段：
+
+```json
+{
+  "routing": { "pool": ["qingniao/*", "sub2api*/gpt-6-luna"] },
+  "team": { "maxConcurrency": 3 }
+}
+```
+
+`routing.pool` 是非空白名单；可写来源、模型 ID、`provider/model` 或通配符。建议写完整的 `来源/模型`，避免同名模型跨来源。它与有效 `routing.include`、`providerInclude`、档位要求和健康限制同时生效。跨层回退、重试、粘性会话与虚拟模型也不能越出池；空池或无可用模型不会借用池外模型。只想改变首选顺序时用 `tiers.*.prefer`，不要设置 pool。
+
+**Paseo / headless 推荐方式**：不修改仓库，在用户目录（默认 `~/.pi/agent`，下称 agentDir）保存以下文件。路径、模型都是示例，替换为自己的实际值。
+
+1. `agentDir/pi-conductor.d/kernel.json`：普通 Conductor 局部配置，能同时设定路由池、档位偏好、预算和并行度。
+
+```json
+{
+  "routing": { "pool": ["sub2api*/gpt-6.3-astra", "qingniao/*"] },
+  "tiers": { "fast": { "prefer": ["qingniao/glm-5.3-flash*"] } },
+  "budgets": { "maxWaves": 20 },
+  "team": { "maxConcurrency": 4 }
+}
+```
+
+2. `agentDir/pi-conductor.projects.json`：绝对项目目录到配置名的映射。多个目录可以共用一个配置；另一个项目也可以指向自己的 `docs.json`。
+
+```json
+{
+  "/work/kernel": "kernel",
+  "/work/docs": "docs"
+}
+```
+
+也可在受信任项目的 `.pi/pi-conductor.json` 写 `{"profile":"kernel","team":{"maxConcurrency":2}}`。配置名仅为文件名（不含 .json），不能使用路径或链接，不递归继承。路径绑定比仓库指定的 profile 优先。匹配规范化后的**精确目录**，不搜索祖先；子目录和独立工作树需分别绑定。不要把 API 密钥放进项目文件或 profile；仍使用宿主的模型注册表和认证。
+
+合并顺序：内置默认值 → 用户 `pi-conductor.json` → 选中 profile → 受信任项目配置。对象递归合并，数组整体替换；例外：`routing.exclude` 累加，不允许替换上层已经限定的 `routing.pool`，可用 `routing.include` 继续收窄。全局配置中建议只设通用偏好和排除规则。不要为使用同一 agentDir 的项目指定互相冲突的来源并发上限。
+
+- `/conductor profile` 查看当前来源、池和排除规则；`/conductor config` 查看有效配置。新增或修改后在空闲时 `/conductor reload`，或新建会话。已有运行不热切换模型池。预算仍在新建/恢复时刷新。
+- `conductor_doctor({cwd})` 查看目标的 configSources、pool、各档候选及 routingDisabled；`conductor_route_preview({cwd,description})` 预演单项路由。工具指定其他 cwd 不继承主项目文件、信任或路由池，只读取全局配置和目标的用户路径绑定。虚拟模型跟随主会话项目；目标任务用各自的路由器。来源名额、健康和默认路由日志仍可共享。
+- 旧版本无法识别 profile / routing.pool；回退前先移除新字段，旧版本不会遵守路径绑定。默认不替用户绑定任何目录。
+
+### 0.5：预演 Team
+
+`/conductor plan tasks.json` 接受任务数组或包含 tasks 和调度选项的对象，也可将下列参数传给 `conductor_plan`：
+
+```json
+{
+  "readOnly": true,
+  "maxConcurrency": 3,
+  "tasks": [
+    {"id":"api","title":"检查接口","acceptanceCriteria":["列出接口"]},
+    {"id":"ui","title":"检查调用方","acceptanceCriteria":["列出调用点"]},
+    {"id":"report","title":"汇总差异","final":true,"acceptanceCriteria":["列出差异"]}
+  ]
+}
+```
+
+返回依赖波次、首轮候选、审批项、并发上限、阻塞原因和加权调度顺序。最多 256 项。不会创建运行、工作树、提交或写路由日志，不调用模型。按类别历史估算，缺样本时每项权重 60 秒；只模拟 worker 容量和依赖，不计实时争用、重试、审批与发布排队。不是工期承诺或执行授权。完整配置示例见 `examples/pi-conductor.json`。
 
 ```json
 {

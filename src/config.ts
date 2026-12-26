@@ -758,11 +758,7 @@ export function resolveProjectConfigPath(options: LoadConfigOptions = {}): strin
   return path.join(cwd, configDir, "pi-conductor.json");
 }
 
-/**
- * Load project -> user -> built-in defaults. Project config wins over user
- * config; both are validated before merging so error messages point at the
- * file that caused the problem.
- */
+/** Selection failures must never silently widen the eligible model pool. */
 export class ProjectSelectionError extends ConfigValidationError {}
 
 function workspaceKey(dir:string):string {
@@ -776,6 +772,9 @@ function workspaceKey(dir:string):string {
 function boundProfile(options:LoadConfigOptions) {
   const file=path.join(resolveAgentDir(options),"pi-conductor.projects.json");
   const errors:string[]=[];
+  const entry=lstatSync(file,{throwIfNoEntry:false});
+  if(!entry) return;
+  if(!entry.isFile() || entry.size>1024*1024) throw new ProjectSelectionError([file+": invalid bindings file"]);
   const table=readConfigFile(file,errors);
   if(errors.length) throw new ProjectSelectionError([file+": invalid workspace bindings"]);
   if(table===undefined) return;
@@ -821,7 +820,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const binding=boundProfile(options);
   const rawProject = projectTrusted ? readConfigFile(projectConfigPath, issues) : undefined;
   const selector=isPlainObject(rawProject) ? rawProject.profile : undefined;
-  const name=binding?.name ?? selector;
+  const name=binding ? binding.name : selector;
   const profile=name===undefined ? undefined : readProfile(resolveAgentDir(options),name);
   if (isPlainObject(rawProject)) delete rawProject.profile;
   if (rawProject !== undefined) {

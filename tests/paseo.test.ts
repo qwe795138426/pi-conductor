@@ -198,6 +198,12 @@ test("Paseo profiles isolate concurrent target pools and fallback, without trans
   await handlers.get("session_start")![0]({},ctx);
   const call=(name:string,cwd:string)=> (tools.get("conductor_"+name)!.execute as ToolExec)(
     name,{cwd,description:"review code",role:"reviewer",risk:"high"},undefined,undefined,ctx);
+  const previewPlan=await (tools.get("conductor_plan")!.execute as ToolExec)("plan",{
+    cwd:peer,readOnly:true,tasks:[{id:"inspect",title:"inspect",acceptanceCriteria:["read"]}]
+  },undefined,undefined,ctx);
+  assert.deepEqual(previewPlan.details.pool,["b/*"]);
+  assert.match(JSON.stringify(previewPlan.details.candidates),/b\/pro/);
+  assert.doesNotMatch(JSON.stringify(previewPlan.details.candidates),/a\/mini/);
   const reports=await Promise.all(Array.from({length:12},(_,i)=>call("route_preview",i%2?peer:host)));
   assert.deepEqual(reports.map(r=>r.details.model),Array.from({length:12},(_,i)=>i%2?"b/pro":"a/mini"));
   const report=await call("doctor",peer);

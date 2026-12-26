@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
@@ -82,12 +83,14 @@ function safeLoadConfig(cwd: string, projectTrusted?: boolean, agentDir?: string
   try {
     return { loaded: loadConfig({ cwd, agentDir, projectTrusted: projectTrusted === true }) };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = error instanceof ProjectSelectionError ? error.message : "Invalid Conductor configuration; routing disabled. Check the selected JSON files.";
     // A broken trusted project config must not disable a valid user-level config.
     if (projectTrusted === true && !(error instanceof ProjectSelectionError)) {
       try {
         const loaded = loadConfig({ cwd, agentDir, projectTrusted: false });
-        return { loaded, error: `${message}\n(project config skipped; using user-level config)` };
+        // Keep diagnostics and budgets, but don't silently widen a malformed local pool.
+        loaded.config.routing.exclude=["*"];
+        return { loaded, error: "Invalid project config (project config skipped; using user-level config for diagnostics only; routing disabled)" };
       } catch {
         // fall through to built-in defaults below
       }
@@ -209,27 +212,31 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   let widget: { update: (snapshot: TuiSnapshot) => void; close: () => void } | undefined;
   let dashboard: ConductorDashboard | undefined;
 
+  const invocation=new AsyncLocalStorage<{ctx?:ExtensionContextLike}>();
+  const pending=new Map<Orchestrator,number>();
   function attach(ownerRun:Orchestrator) {
     const runContexts = new Map<string, ExtensionContextLike>();
     ownerRun.onEvent(event=>{
-      if (event.type==="run_started" && event.runId && activeCtx) runContexts.set(event.runId,activeCtx);
+      const call=invocation.getStore();
+      const context=call ? call.ctx : activeCtx;
+      if (event.type==="run_started" && event.runId && context) runContexts.set(event.runId,context);
       if (event.type==="run_finished" && event.runId) runContexts.delete(event.runId);
       if (ownerRun===orchestrator) refreshWidget();
     });
     ownerRun.setGateApprover(async (request) => {
       const owner = request.runId ? runContexts.get(request.runId) : undefined;
-    const ui = owner?.hasUI === false ? undefined : owner?.ui;
-    if (ui?.confirm) {
-      const ok = await Promise.resolve(
-        ui.confirm(
-          `pi-conductor approval: ${request.kind}`,
-          [request.runId, request.title, request.description, JSON.stringify(request.details ?? {})].filter(Boolean).join("\n"),
-          {signal:request.signal},
-        ),
-      );
-      return { approved: Boolean(ok), approver: "user" };
-    }
-    return { approved: false, reason: "no interactive UI available for approval gate" };
+      const ui = owner?.hasUI === false ? undefined : owner?.ui;
+      if (ui?.confirm) {
+        const ok = await Promise.resolve(
+          ui.confirm(
+            `pi-conductor approval: ${request.kind}`,
+            [request.runId, request.title, request.description, JSON.stringify(request.details ?? {})].filter(Boolean).join("\n"),
+            {signal:request.signal},
+          ),
+        );
+        return { approved: Boolean(ok), approver: "user" };
+      }
+      return { approved: false, reason: "no interactive UI available for approval gate" };
     });
   }
   attach(orchestrator);
@@ -303,7 +310,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     if(extensionOptions.orchestrator && !sessionStarted && !state.loaded.sources.profile && !state.error &&
        !loadedState.loaded.sources.profile) return {owner:orchestrator,state};
     if(projects.size>=24) {
-      const idle=[...projects].find(([,scope])=>!scope.owner.listActiveRuns().length);
+      const idle=[...projects].find(([,scope])=>!pending.has(scope.owner) && !scope.owner.listActiveRuns().length);
       if(!idle) throw new Error("Too many active project scopes");
       projects.delete(idle[0]);
     }
@@ -323,11 +330,22 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     pi.registerTool?.({...definition,async execute(...args) {
       const [,params,,,ctx]=args;
       try {
-        const scope=scopeFor(toolCwd(ctx ?? activeCtx,params.cwd),ctx);
-        if (scope.state.error && !scope.state.loaded.userConfigPath &&
-            !["conductor_doctor","conductor_control","conductor_status","conductor_runs"].includes(definition.name))
-          return errorResult(scope.state.error);
-        return await definition.execute(scope,...args);
+        const cwd=toolCwd(ctx ?? activeCtx,params.cwd);
+        const scope=scopeFor(cwd,ctx);
+        const {owner}=scope;
+        const diagnostic=["conductor_doctor","conductor_status","conductor_runs"].includes(definition.name);
+        const liveControl=definition.name==="conductor_control" &&
+          !["continue","resume-team","continue-team"].includes(String(params.action)) &&
+          (params.action!=="resume" || params.cwd!==undefined || owner.listActiveRuns().length);
+        if(scope.state.error && !diagnostic && !liveControl) return errorResult(scope.state.error);
+        pending.set(owner,(pending.get(owner) ?? 0)+1);
+        try {
+          const resolved=params.cwd===undefined ? params : {...params,cwd};
+          return await invocation.run({ctx},()=>definition.execute(scope,args[0],resolved,args[2],args[3],ctx ?? activeCtx));
+        } finally {
+          const count=pending.get(owner)!-1;
+          if(count) pending.set(owner,count); else pending.delete(owner);
+        }
       } catch(error) {return errorResult(error);}
     }});
   }
@@ -339,7 +357,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   function applyLoadedConfig(ctx: ExtensionContextLike): void {
     const cwd = resolveContextCwd(ctx);
     const trusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() === true : false;
-    if ([...projects.values()].some(p=>p.owner.listActiveRuns().length)) throw new Error("Cannot replace active project configurations");
+    if (pending.size || [...projects.values()].some(p=>p.owner.listActiveRuns().length)) throw new Error("Cannot replace active project configurations");
     if(orchestrator.listActiveRuns().length) throw new Error("Cannot replace configuration during active runs");
     projects.clear();
     sessionStarted=true;
@@ -395,6 +413,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       const { subcommand, rest } = splitSubcommand(args);
       const notify = (message: string, level = "info") => ctx.ui?.notify?.(message, level);
 
+      if (configError && ["plan","goal","team","continue"].includes(subcommand)) {
+        notify(configError,"error");
+        return;
+      }
       if (subcommand === "help") {
         notify(
           [
@@ -417,7 +439,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             "  gates                              show approval gate policy and decision history",
             "  help                               show this help",
             "",
-            "Tools: conductor_goal, conductor_team, conductor_status, conductor_runs, conductor_control",
+            "Tools: conductor_plan, conductor_goal, conductor_team, conductor_status, conductor_runs, conductor_control, conductor_doctor, conductor_route_preview",
           ].join("\n"),
           "info",
         );
@@ -706,7 +728,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           lockBackend: process.platform === "linux" ? "flock+portable" : "portable",
           budgets: state.error ? state.loaded.config.budgets : orchestrator.configForRun(cwd).budgets,
           configSources:state.loaded.sources, pool:state.loaded.config.routing.pool ?? null,
-          configWarning: Boolean(state.error), routingDisabled:!!state.error && !state.loaded.userConfigPath, hostRuntimeExposed: Boolean(registry?.runtime), pools,
+          configWarning: Boolean(state.error), routingDisabled:Boolean(state.error), configIssue:state.error, hostRuntimeExposed: Boolean(registry?.runtime), pools,
           observedModels: Object.keys(orchestrator.getRouter().getMetrics().snapshot()).length, rateLimits: orchestrator.getRateLimiter().snapshot(),
           concurrency: orchestrator.getRateLimiter().concurrencySnapshot(),
           resources: orchestrator.resources.snapshot(), maintenance: orchestrator.maintenance,
@@ -789,9 +811,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             onProgress: typeof onUpdate === "function" ? reportProgress : undefined,
           };
           const result = await orchestrator.runGoal(options);
-          const snapshot = snapshotFromGoalState(result.state);
-          dashboard?.update(snapshot);
-          widget?.update(snapshot);
+          if (state===loadedState) {
+            const snapshot = snapshotFromGoalState(result.state);
+            dashboard?.update(snapshot);
+            widget?.update(snapshot);
+          }
           const completed = result.state.tasks.filter((task) => task.status === "completed").length;
           const summary = `goal ${result.state.status} (run ${result.state.runId}): ${completed}/${result.state.tasks.length} task(s) completed`;
           return {
@@ -859,9 +883,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             onProgress: typeof onUpdate === "function" ? reportProgress : undefined,
           };
           const result = await orchestrator.runTeam(options);
-          const snapshot = snapshotFromTeamState(result.state);
-          dashboard?.update(snapshot);
-          widget?.update(snapshot);
+          if (state===loadedState) {
+            const snapshot = snapshotFromTeamState(result.state);
+            dashboard?.update(snapshot);
+            widget?.update(snapshot);
+          }
           const summary = `team ${result.state.status} (run ${result.state.runId}): ${result.state.waves.length} wave(s), ${result.state.tasks.filter((task) => task.status === "completed").length}/${result.state.tasks.length} task(s) completed`;
           return {
             content: [{ type: "text", text: `${summary}\nreport: ${result.reportPath}${result.state.error ? `\nerror: ${result.state.error}` : ""}` }],
