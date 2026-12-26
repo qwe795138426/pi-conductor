@@ -1472,7 +1472,11 @@ test("a goal deadline aborts a running worker even with a longer task limit", as
         return {status:"done",summary:"too late"};
       },
     });
-    const result = await runGoal({config:configWith(() => {}),goal:"deadline",cwd:temp.dir,runners,maxDurationMs:150,taskTimeoutMs:10000});
+    // Do not let CI checkout/snapshot latency consume the deadline before
+    // the worker even starts. The worker is interrupted by the real timer.
+    const epoch=Date.now();
+    const now=()=>new Date(epoch+(stopped?151:0));
+    const result = await runGoal({config:configWith(() => {}),goal:"deadline",cwd:temp.dir,runners,now,maxDurationMs:150,taskTimeoutMs:10000});
     assert.equal(stopped,true);
     assert.equal(result.state.status,"timeout");
   } finally { temp.cleanup(); }
