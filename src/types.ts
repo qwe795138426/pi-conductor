@@ -104,6 +104,8 @@ export interface RateLimitsConfig {
 }
 
 export interface RateLimiterLike {
+  /** Zero consumes a ticket; positive delay consumes none. */
+  tryAcquire?(provider:string,model:string,signal?:AbortSignal):number;
   enterProvider?(provider: string, signal?: AbortSignal): Promise<() => void>;
   onConcurrencyLimit?(provider: string, retryAfterMs?: number): void;
   onStreamSuccess?(provider: string): void;

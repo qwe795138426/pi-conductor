@@ -21,6 +21,21 @@ test("Supervisor intervenes once per idle stage, never restarts a write or nudge
   assert.deepEqual(s.interventions(500000,live),[]);
 });
 
+test("competing processes with different model rules consume one shared provider ticket",async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const source=`
+    import {ResourceScheduler} from "${new URL("../src/resources.ts",import.meta.url).href}";
+    import {AdaptiveRateLimiter} from "${new URL("../src/rate-limit.ts",import.meta.url).href}";
+    const m=process.argv[2];
+    const limiter=new AdaptiveRateLimiter({default:{rpm:60},models:{["p/"+m]:{rpm:5}}},()=>100000,new ResourceScheduler(process.argv[1]));
+    const wait=limiter.tryAcquire("p",m);
+    console.log(JSON.stringify([wait,limiter.snapshot()["model:p/"+m].nextAllowedAt]));
+  `;
+  const results=await Promise.all(["a","b","c"].map(async m=>JSON.parse((await promisify(execFile)(process.execPath,
+    ["--input-type=module","-e",source,temp.dir,m],{timeout:10000})).stdout)));
+  assert.deepEqual(results.sort((a,b)=>a[0]-b[0]),[[0,112000],[1000,0],[1000,0]]);
+});
+
 test("shared RPM and gateway backoff survive a child process exit; unrelated provider remains runnable",async t=>{
   const temp=makeTempDir();t.after(temp.cleanup);
   const clock=100000;

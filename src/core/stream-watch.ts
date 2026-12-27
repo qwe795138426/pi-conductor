@@ -1,6 +1,6 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { RateLimiterLike, RetryConfig } from "../types.ts";
-import { extractRetryAfterMs, isConcurrencyLimit } from "../retry.ts";
+import { extractRetryAfterMs, isConcurrencyLimit, sleepWithAbort } from "../retry.ts";
 
 export type StreamActivity = "provider_queue" | "provider_start" | "model_slow" | "first_response_stall" | "stream_stall" | "generation_stall" | "queue_slow" | "queue_expired";
 
@@ -83,7 +83,15 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
           if(finished) slot(); else leave=slot;
         }),signal);
         signal.throwIfAborted();
-        if(limiter) await interruptible(limiter.acquire(model.provider,model.id,signal),signal);
+        if(limiter?.tryAcquire) {
+          const wait=limiter.tryAcquire(model.provider,model.id,signal);
+          if(wait>0) {
+            // A slow model must not monopolize stream capacity while asleep.
+            const slot=leave;leave=undefined;slot?.();
+            await sleepWithAbort(wait,signal);
+            continue;
+          }
+        } else if(limiter) await interruptible(limiter.acquire(model.provider,model.id,signal),signal);
         signal.throwIfAborted();
         // Commit admission on the last synchronous edge before stream().
         // Do not reset the queue deadline or reuse a stale RPM ticket.

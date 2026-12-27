@@ -100,12 +100,29 @@ test('RPM and slot waiting are outside generation; silence after generation cann
 test('a peer starting cooldown during RPM pacing invalidates the admission ticket',async()=>{
   const {AdaptiveRateLimiter}=await import('../src/rate-limit.ts');
   const limiter=new AdaptiveRateLimiter({default:{rpm:600}});
-  const acquire=limiter.acquire.bind(limiter);
-  limiter.acquire=async(...args)=>{await acquire(...args);limiter.onConcurrencyLimit('offline',5000);};
+  const acquire=limiter.tryAcquire.bind(limiter);
+  limiter.tryAcquire=(...args)=>{const wait=acquire(...args);limiter.onConcurrencyLimit('offline',5000);return wait;};
   let sent=0;
   const guarded=watchStreams(()=>{sent++;throw Error('unexpected request');},{...policy,providerQueueTimeoutMs:65},limiter);
   await assert.rejects(Promise.resolve(guarded(model,context)),/conductor_queue_expired/);
   assert.equal(sent,0);
+  assert.equal(limiter.concurrencySnapshot().offline.active,0);
+  assert.equal(limiter.concurrencySnapshot().offline.queued,0);
+});
+
+test('a model RPM wait gives its only stream slot back to an eligible sibling',async()=>{
+  const {AdaptiveRateLimiter}=await import('../src/rate-limit.ts');
+  const limiter=new AdaptiveRateLimiter({maxConcurrentPerProvider:1,models:{'offline/silent':{rpm:1}}});
+  await limiter.acquire('offline','silent');
+  const cancel=new AbortController();
+  const blocked=watchStreams(()=>{throw Error('unexpected request');},policy,limiter,cancel.signal);
+  const queued=Promise.resolve(blocked(model,context));
+  await delay(15);
+  try {
+    assert.equal(limiter.concurrencySnapshot().offline.active,0);
+    const sibling=await limiter.enterProvider('offline',AbortSignal.timeout(500));
+    sibling();
+  } finally {cancel.abort();await assert.rejects(queued,{name:'AbortError'});}
   assert.equal(limiter.concurrencySnapshot().offline.active,0);
   assert.equal(limiter.concurrencySnapshot().offline.queued,0);
 });

@@ -171,13 +171,14 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     }
   }
 
-  private resolve(provider: string, model: string): { key: string; rule: RateLimitRule } | undefined {
-    const modelKey = provider + "/" + model;
-    const modelRule = this.config.models?.[modelKey];
-    const providerRule = this.config.providers?.[provider];
-    const rule = modelRule ?? providerRule ?? this.config.default;
-    if (!rule || !Number.isFinite(rule.rpm) || rule.rpm <= 0) return undefined;
-    return { key: modelRule ? "model:" + modelKey : "provider:" + provider, rule };
+  private rules(provider:string,model:string) {
+    const ref=provider+"/"+model;
+    const rules:{key:string;rule:RateLimitRule}[]=[];
+    const source=this.config.providers?.[provider] ?? this.config.default;
+    const specific=this.config.models?.[ref];
+    if(source && Number.isFinite(source.rpm) && source.rpm>0) rules.push({key:"provider:"+provider,rule:source});
+    if(specific && Number.isFinite(specific.rpm) && specific.rpm>0) rules.push({key:"model:"+ref,rule:specific});
+    return rules;
   }
 
   private bucket(key: string, rule: RateLimitRule): Bucket {
@@ -193,21 +194,38 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     return bucket;
   }
 
-  async acquire(provider: string, model: string, signal?: AbortSignal): Promise<void> {
-    const resolved = this.resolve(provider, model);
-    if (!resolved) return;
-    const bucket = this.bucket(resolved.key, resolved.rule);
-    for (;;) {
+  // Always lock provider then model. Never advance one clock while waiting
+  // for the other. Failure during persistence may waste a ticket, but cannot
+  // dispatch a request unless both updates succeeded.
+  tryAcquire(provider:string,model:string,signal?:AbortSignal):number {
+    signal?.throwIfAborted();
+    const rules=this.rules(provider,model);
+    const held:Bucket[]=[];
+    let delay=0;
+    const enter=(index:number):void=>{
+      const scope=rules[index];
+      if(scope) {
+        const bucket=this.bucket(scope.key,scope.rule);
+        this.updateBucket(scope,bucket,b=>{
+          held.push(b);
+          enter(index+1);
+        });
+        return;
+      }
       signal?.throwIfAborted();
-      const now = this.now();
-      let wait = 0;
-      this.updateBucket(resolved,bucket,b=>{
-        wait=b.nextAllowedAt-now;
-        if(wait<=0) b.nextAllowedAt=now+60000/Math.max(1,b.rpm);
-      });
-      if(wait<=0) return;
-      const ok = await sleepWithAbort(wait, signal);
-      if (!ok) throw new Error("cancelled while waiting for provider RPM limit");
+      const now=this.now();
+      for(const b of held) delay=Math.max(delay,b.nextAllowedAt-now);
+      if(!delay) for(const b of held) b.nextAllowedAt=now+60000/Math.max(1,b.rpm);
+    };
+    enter(0);
+    return delay;
+  }
+
+  async acquire(provider: string, model: string, signal?: AbortSignal): Promise<void> {
+    for (;;) {
+      const wait=this.tryAcquire(provider,model,signal);
+      if(!wait) return;
+      if(!await sleepWithAbort(wait,signal)) throw new Error("cancelled while waiting for provider RPM limit");
     }
   }
 
@@ -222,7 +240,8 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   }
 
   onRateLimit(provider: string, model: string, retryAfterMs?: number): void {
-    const resolved = this.resolve(provider, model);
+    // A model-specific 429 alone is not evidence against its siblings.
+    const resolved = this.rules(provider, model).at(-1);
     if (!resolved) return;
     const bucket = this.bucket(resolved.key, resolved.rule);
     const reduce=(b:Bucket)=>{
@@ -234,8 +253,10 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   }
 
   onSuccess(provider: string, model: string): void {
-    const resolved = this.resolve(provider, model);
-    if (!resolved) return;
+    for(const resolved of this.rules(provider,model)) this.success(resolved);
+  }
+
+  private success(resolved:{key:string;rule:RateLimitRule}) {
     const bucket = this.bucket(resolved.key, resolved.rule);
     if(resolved.rule.adaptive===false) return;
     try {

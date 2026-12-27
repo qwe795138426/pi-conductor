@@ -23,7 +23,11 @@ test("adaptive RPM limiter enforces per-provider/model pacing and recovers gradu
     () => clock,
   );
   await limiter.acquire("p", "fast");
+  assert.equal(limiter.tryAcquire("p","slow"),6000);
+  assert.equal(limiter.snapshot()["model:p/slow"].nextAllowedAt,0);
+  clock+=6000;
   await limiter.acquire("p", "slow");
+  assert.equal(limiter.tryAcquire("p","fast"),6000);
   assert.equal(limiter.snapshot()["provider:p"].rpm, 10);
   assert.equal(limiter.snapshot()["model:p/slow"].rpm, 60);
   limiter.onRateLimit("p", "fast", 5_000);
@@ -34,6 +38,24 @@ test("adaptive RPM limiter enforces per-provider/model pacing and recovers gradu
   assert.equal(limiter.snapshot()["provider:p"].rpm, 3);
   assert.equal(parseRetryAfterHeader("7"), 7000);
   assert.equal(parseRetryAfterHeader("invalid"), undefined);
+});
+
+test("dual RPM admission never spends source capacity on a model still cooling",async()=>{
+  let now=100_000;
+  const limiter=new AdaptiveRateLimiter({default:{rpm:60},models:{"p/a":{rpm:10}}},()=>now);
+  await limiter.acquire("p","a");
+  now+=1000;
+  assert.equal(limiter.tryAcquire("p","a"),5000);
+  limiter.onRateLimit("p","a",30_000);
+  assert.equal(limiter.tryAcquire("p","a"),30_000);
+  assert.equal(limiter.tryAcquire("p","b"),0);
+  assert.equal(limiter.snapshot()["provider:p"].rpm,60);
+  assert.equal(limiter.snapshot()["model:p/a"].rpm,5);
+  assert.equal(limiter.tryAcquire("q","a"),0);
+  const cancel=new AbortController();
+  const waiting=limiter.acquire("p","a",cancel.signal);
+  cancel.abort();await assert.rejects(waiting,/cancelled/);
+  assert.equal(limiter.snapshot()["provider:p"].nextAllowedAt,102_000);
 });
 
 test("five workers share FIFO provider slots and a gateway rejection shrinks the window", async()=>{
