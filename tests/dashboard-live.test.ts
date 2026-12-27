@@ -2,13 +2,28 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,readdirSync,realpathSync} from 'node:fs';
+import {mkdirSync,readdirSync,realpathSync,writeFileSync,readFileSync,unlinkSync,linkSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {defaultConfig} from '../src/config.ts';
 import {listenControl,sendControl} from '../src/core/control.ts';
 import {Orchestrator} from '../src/orchestrator/orchestrator.ts';
-import {controlBoard,observeBoards,type Board} from '../paseo-conductor/server/core/live.ts';
+import {controlBoard,observeBoards,readHistory,type Board} from '../paseo-conductor/server/core/live.ts';
+import {rememberRun,recentRuns} from '../paseo-conductor/server/core/history.ts';
 import {makeTempDir} from './helpers/fakes.ts';
+
+test('history bounds and projects records, rejecting linked files without editing their target',t=>{
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const row={runId:'safe',mode:'goal' as const,status:'blocked',ended:100,durationMs:30,done:1,total:3,turns:45,tokens:1234,secret:'PRIVATE'};
+  for(let n=0;n<30;n++) rememberRun(tmp.dir,{...row,runId:'run-'+n});
+  const rows=recentRuns(tmp.dir);
+  assert.equal(rows.length,24);assert.equal(rows.at(-1)?.runId,'run-6');
+  assert.equal(rows[0].runId,'run-29');assert(!JSON.stringify(rows).includes('PRIVATE'));
+  const file=path.join(tmp.dir,'recent.json'),foreign=path.join(tmp.dir,'other.json');
+  unlinkSync(file);writeFileSync(foreign,'[]',{mode:0o600});linkSync(foreign,file);
+  assert.throws(()=>recentRuns(tmp.dir),/Unsafe/);
+  assert.throws(()=>rememberRun(tmp.dir,row),/Unsafe/);
+  assert.equal(readFileSync(foreign,'utf8'),'[]');
+});
 
 for(const transport of ['tcp','unix'] as const) test('panel instance is mandatory for wrapped '+transport+' actions',{skip:transport==='unix'&&process.platform!=='linux'},async t=>{
   const tmp=makeTempDir(); t.after(tmp.cleanup);
@@ -61,6 +76,11 @@ test('workspace event stream, privacy, live control, clean teardown and stale pa
     await wait(()=>active.boards.length===0);
     await assert.rejects(controlBoard(agentDir,cwd,instance,{action:'cancel'}));
     assert.equal(foreign,0);
+    const recent=readHistory(agentDir,cwd);
+    assert.equal(recent.length,1);
+    assert.deepEqual([recent[0].runId,recent[0].status,recent[0].done],["board-test","complete",1]);
+    assert(!JSON.stringify(recent).includes('PRIVATE'));
+    assert.deepEqual(readHistory(agentDir,other),[]);
     const base=path.join(agentDir,'.pi-conductor-live');
     for(const dir of readdirSync(base)) assert.deepEqual(readdirSync(path.join(base,dir)),[]);
   } finally {close();closeOther();release();host.cancelRun('board-test');await run;}

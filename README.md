@@ -133,6 +133,12 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 - **运行中追加需求**：仅有一个活跃 goal/team 时，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
 - `/conductor goal` 与 `/conductor team` 也会转发 `ctx.signal`，cwd 解析规则见下节 Paseo/headless。
 
+### 开发版：任务监督与最近运行
+
+- Worker 的直接 edit/write 参数若超出已声明的预测路径，会在回合结束时收到一次范围核对提示。剩余回合约四分之一时，提醒优先补齐证据。两者都不是权限检查，不会替代文件审计或停止合法返工，也不解析 shell 指令。日志不记录目标路径和工具输出。
+- 工作区看板的「查看最近运行」按需读取最多 24 条摘要。只记录启用看板后结束的运行，不扫描项目文件、不导入旧任务。存储在 `<agentDir>/.pi-conductor-history`，可用 `PI_CONDUCTOR_HISTORY=0` 关闭新记录。只有对应开发版的 Paseo 插件才提供此入口。
+- 用量按本次执行统计，SDK 已上报的 Token 按角色和物理模型汇总，未上报时不估算。不是账单或配额余额，恢复前的回合不重复计入本次。摘要只包含运行 ID、类型、状态、时间、任务计数、回合和 Token 数，不含正文。写入冲突或异常退出时可能缺失，正式证据以运行目录为准。
+
 ### 0.9.0：中断保护、准入和监督
 
 - **同请求重提交恢复**（仅 Linux，默认关闭）：在 `conductor_team` 首次调用和宿主意外退出后的重提交中都传 `"readOnly":true,"recoverInterrupted":true,"runId":"inspect-42"` 和完整相同的任务图、预算选项。仅支持内置 worker、独立评审和干净且有提交的 Git 分支。需要仓库外的私有 agentDir。不是定时扫描：打开项目、查看状态或 IPC 断开都不会启动推理。

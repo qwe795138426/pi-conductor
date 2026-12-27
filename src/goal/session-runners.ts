@@ -22,6 +22,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionGoalRunnerOptions {
+  onUsage?:(role:string,usage:import("../orchestrator/usage.ts").TokenUsageSnapshot,model?:string)=>void;
   inspectionOnly?: boolean;
   config: ConductorConfig;
   router?: AdaptiveModelRouter;
@@ -156,6 +157,8 @@ async function runSession(
   });
 
   const output = new SessionOutput(event => options.onActivity?.({...event, role, taskId}));
+  output.onUsage=usage=>options.onUsage?.(role,usage,sessionResult.capabilities.model?.ref);
+  if(role==="worker") output.setWorkerScope(request.cwd,(request as WorkerRequest).task.predictedFiles);
   if (role === "worker") output.declaredChecks = (request as WorkerRequest).task.checks;
   const sessionId = `${request.runId}:${role}:${taskId ?? "goal"}`;
   const recipient = taskId ? `${role}:${taskId}` : role;

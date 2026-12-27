@@ -1404,6 +1404,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     throw new GoalStateError("cannot continue a completed goal");
   }
   const nowDate = now();
+  const previousTurns=state.totalTurns;
   const checkpointStatus = state.status;
   state.limits = resolveGoalLimits(options.config, {
     maxDurationMs: options.maxDurationMs ?? state.limits.maxDurationMs,
@@ -1457,7 +1458,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     recordEvent(ctx, { type: "task_recovered", taskId: item.taskId, message: item.message });
   }
   persist(ctx);
-  return executeGoal(ctx);
+  return {...await executeGoal(ctx),previousTurns};
 }
 
 export async function resumeGoal(options: ResumeGoalOptions): Promise<GoalRunResult> {
@@ -1474,6 +1475,7 @@ async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResu
   });
   let state = store.loadState();
   verifyGoalRecovery(store, state, options);
+  const previousTurns=state.totalTurns;
   if (isTerminalGoalStatus(state.status)) {
     throw new GoalStateError(`cannot resume terminal goal with status ${state.status}`);
   }
@@ -1522,7 +1524,7 @@ async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResu
     recordEvent(ctx, { type: "task_recovered", taskId: recovered.taskId, message: recovered.message });
   }
   persist(ctx);
-  return executeGoal(ctx);
+  return {...await executeGoal(ctx),previousTurns};
 }
 
 export function goalArtifactPaths(options: {

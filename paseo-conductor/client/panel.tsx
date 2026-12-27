@@ -2,10 +2,10 @@ import {useRpc,useSubscription,type PluginWorkspacePanelProps} from '@getpaseo/p
 import {useMutation} from '@tanstack/react-query';
 import {useEffect,useState} from 'react';
 import {View,Text,ScrollView,TextInput,Pressable} from 'react-native';
-import {control,live,type Board} from '../shared/contract';
+import {control,live,history,type Board} from '../shared/contract';
 
 type Props=PluginWorkspacePanelProps;
-const labels:Record<string,string>={waiting_provider:'来源排队',waiting_model:'等待模型',waiting_input:'等待回复',waiting_resource:'资源排队',
+const labels:Record<string,string>={complete:'完成',timeout:'超时',budget_exhausted:'预算用尽',unmet:'未达标',escalated:'已升级',paused:'暂停',cancelled:'已取消',waiting_provider:'来源排队',waiting_model:'等待模型',waiting_input:'等待回复',waiting_resource:'资源排队',
   tool:'工具执行',running:'运行中',cooldown:'冷却中',reviewing:'评审中',publishing:'发布中',executing:'执行中',completed:'完成',pending:'待调度',
   rework:'返工',recovering:'恢复中',blocked:'阻塞',failed:'失败',prepared:'待发布',replanning:'重规划'};
 const stage=(s:string)=>Object.hasOwn(labels,s)?labels[s]:s;
@@ -59,6 +59,25 @@ function Run({board:b,theme,workspaceId,now}:{board:Board;theme:Props['theme'];w
   </View>;
 }
 
+function History({workspaceId,theme}:Pick<Props,'workspaceId'|'theme'>) {
+  const request=useRpc(history);
+  const query=useMutation({mutationFn:request,retry:false});
+  const c=theme.colors;
+  const muted={color:c.foregroundMuted,fontSize:theme.fontSize?.sm??12};
+  return <View style={{gap:10}}>
+    <Pressable accessibilityRole="button" disabled={query.isPending} onPress={()=>query.mutate({workspaceId})}
+      style={{alignSelf:'flex-start',paddingHorizontal:12,paddingVertical:8,borderRadius:7,borderWidth:1,borderColor:c.foregroundMuted}}>
+      <Text style={{color:c.foreground}}>{query.isPending?'读取中…':query.data?'刷新最近运行':'查看最近运行'}</Text>
+    </Pressable>
+    {query.isError&&<Text style={muted}>历史不可用，请检查工作区和插件版本。</Text>}
+    {query.data&&<Text style={muted}>{query.data.length?'最近 '+query.data.length+' 次 · 时长及用量按本次执行统计，Token 仅含模型已上报部分。':'暂无历史摘要，旧运行不会自动导入。'}</Text>}
+    {query.data?.map((r,i)=><View key={i} style={{backgroundColor:c.surface1,padding:12,borderRadius:9,gap:4}}>
+      <Text selectable style={{color:c.foreground}}>{r.mode.toUpperCase()} · {stage(r.status)} · {r.done}/{r.total}　{r.runId}</Text>
+      <Text style={muted}>{new Date(r.ended).toLocaleString()} · {seconds(r.durationMs)} · {r.turns} 回合 · {r.tokens?r.tokens.toLocaleString()+' Token':'未上报 Token'}</Text>
+    </View>)}
+  </View>;
+}
+
 function Workspace({workspaceId,theme,layout}:Props) {
   const [boards,setBoards]=useState<Board[]|null>(null);
   const [now,setNow]=useState(Date.now);
@@ -70,6 +89,7 @@ function Workspace({workspaceId,theme,layout}:Props) {
     {subscription.status==='error'?<Text style={{color:c.foreground}}>无法订阅，请检查工作区和 Pi 用户目录。</Text>:boards?.length?
       boards.map(board=><Run key={board.instance} board={board} workspaceId={workspaceId} theme={theme} now={now}/>):
       <Text style={{color:c.foregroundMuted}}>{boards?'此工作区暂无在线运行。请在相同目录使用 0.8.0 以上版本启动 Goal 或 Team。':'正在连接工作区…'}</Text>}
+    <History workspaceId={workspaceId} theme={theme}/>
   </ScrollView>;
 }
 export function Panel(props:Props){return <Workspace key={props.workspaceId} {...props}/>;}

@@ -423,6 +423,7 @@ export interface ResumeGoalOptions extends GoalRunOptions {
 }
 
 export interface GoalRunResult {
+  previousTurns?:number;
   state: GoalState;
   runDir: string;
   statePath: string;

@@ -1,6 +1,7 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,mkdirSync,openSync,opendirSync,readFileSync,realpathSync,renameSync,unlinkSync,watch,writeFileSync} from 'node:fs';
 import path from 'node:path';
+import {recentRuns,rememberRun,type RunDigest} from './history.ts';
 import {captureWorkspaceIdentity,sendControl,type ControlCommand,type ControlTarget} from './control.ts';
 
 // Only ephemeral telemetry. Commands never go through a file and no client
@@ -14,12 +15,15 @@ export type Board = {
 };
 const maxBytes=768*1024;
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-function directory(agentDir:string,cwd:string) {
+export function readHistory(agentDir:string,cwd:string) {
+  return recentRuns(directory(agentDir,cwd,true));
+}
+function directory(agentDir:string,cwd:string,history=false) {
   const identity=captureWorkspaceIdentity(cwd);
   const key=createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   const root=path.resolve(agentDir);
   if(root===identity.cwd || root.startsWith(identity.cwd+path.sep)) throw new Error('Telemetry inside workspace disabled');
-  const base=path.join(root,'.pi-conductor-live');
+  const base=path.join(root,history?'.pi-conductor-history':'.pi-conductor-live');
   const dir=path.join(base,key);
   for(const p of [root,base,dir]) {
     if(p!==root) try {mkdirSync(p,{mode:0o700});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST') throw e;}
@@ -86,6 +90,12 @@ export function publishBoard(target:ControlTarget,instance:string,project:()=>Om
   }
   emit();
   return {
+    record(item:Omit<RunDigest,'runId'>) {
+      try {
+        if(!closed && process.env.PI_CONDUCTOR_HISTORY!=="0" && directory(target.agentDir,target.cwd)===dir)
+          rememberRun(directory(target.agentDir,target.cwd,true),{...item,runId:target.runId});
+      } catch { /* Missing history must never fail or replay completed work. */ }
+    },
     update(){ if(!closed && !timer) timer=setTimeout(emit,250).unref(); },
     close(){ closed=true;clearTimeout(timer);try{if(snapshot(file,instance)?.pid===process.pid) unlinkSync(file);}catch{} },
   };

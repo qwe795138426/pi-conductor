@@ -16,6 +16,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionTeamRunnerOptions {
+  onUsage?:(role:string,usage:import("../orchestrator/usage.ts").TokenUsageSnapshot,model?:string)=>void;
   beforeResponse?:()=>void;
   runId?:string;
   config: ConductorConfig;
@@ -112,8 +113,11 @@ async function promptSession(
 
 function collectSessionText(session: {
   subscribe?: (listener: (event: unknown) => void) => () => void;
-}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void, limit?:number): { beforeTools: () => boolean; getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
+}, onActivity?: (event: import("../types.ts").RunActivityEvent) => void, limit?:number,
+  onUsage?:SessionOutput["onUsage"],worker?:TeamWorkerRequest): { beforeTools: () => boolean; getText: () => string; answer: () => string; getTurns: () => number; describeFailure: () => string; unsubscribe: () => void } {
   const output = new SessionOutput(onActivity);
+  output.onUsage=onUsage;
+  if(worker) output.setWorkerScope(worker.cwd,[...worker.task.predictedFiles,...(worker.task.generatedFiles??[])]);
   const unsubscribe = output.subscribe(session,limit);
   return { beforeTools: () => !output.toolStarted, getText: () => output.text, answer: () => output.answer(), getTurns: () => output.turns, describeFailure: () => output.describeFailure(), unsubscribe };
 }
@@ -186,7 +190,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.` +
         (restricted ? " Inspect only. Return findings as text; do not modify files or start processes." : ""),
     });
-    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"worker", taskId:request.task.id}), request.remainingTurns ?? options.config.budgets.maxTurnsPerTask);
+    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"worker", taskId:request.task.id}), request.remainingTurns ?? options.config.budgets.maxTurnsPerTask,usage=>options.onUsage?.("worker",usage,created.capabilities.model?.ref),request);
     const messageBus = request.artifactDir && typeof created.session.steer === "function"
       ? getMessageBus(messageFilePath(request.artifactDir))
       : undefined;
@@ -299,7 +303,7 @@ export function createSessionArbiter(options: SessionTeamRunnerOptions): Arbiter
       systemPrompt:
         "You are a pi-conductor semantic merge arbiter. Resolve overlapping edits in the git working tree, preserve both intents, stage resolved files, and leave no unmerged paths. Do not create unrelated changes.",
     });
-    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"arbiter", taskId:request.taskId}),request.remainingTurns);
+    const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"arbiter", taskId:request.taskId}),request.remainingTurns,usage=>options.onUsage?.("arbiter",usage,created.capabilities.model?.ref));
     try {
       const { timedOut, aborted } = await promptSession(
         created.session,

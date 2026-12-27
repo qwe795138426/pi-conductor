@@ -49,7 +49,7 @@ import {
 } from "./observability.ts";
 import { policyCapabilityOverrides, resolveAllRolePolicies, resolveRolePolicy } from "./roles.ts";
 import { ORCHESTRATOR_ROLES, type ActiveRunInfo, type HandoffArtifact, type OrchestrationMode, type OrchestratorEvent, type OrchestratorGoalOptions, type OrchestratorMetadata, type OrchestratorOptions, type RunActivity, type OrchestratorPolicyOverrides, type OrchestratorTeamOptions, type OrchestratorTeamRecoveryOptions, type ResolvedRolePolicy, type RoleResolutionContext } from "./types.ts";
-import { UsageLedger } from "./usage.ts";
+import { UsageLedger,type TokenUsageSnapshot } from "./usage.ts";
 
 import { phaseFor } from "../core/roles.ts";
 import { listenControl, sendControl, captureWorkspaceIdentity, matchesWorkspaceIdentity, type ControlCommand, type WorkspaceIdentity } from "../core/control.ts";
@@ -483,6 +483,8 @@ export class Orchestrator {
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
     const actions: Record<string,string> = {
+      scope_warning:"尝试修改预测范围外的文件，已提示核对目标",
+      budget_warning:"剩余回合有限，已提示优先补齐验收证据",
       exploration_warning:"重复读取没有新证据，已提示调整验证方法",
       exploration_escalated:"重复探索仍无进展，已提示列出缺口并求助",
       queue_expired:"来源准入等待超时，本次未请求模型",
@@ -546,6 +548,14 @@ export class Orchestrator {
       case "steer": return this.steerRun(command.message, runId);
       case "reply": return this.replyToRequest(runId, command.messageId, command.message);
     }
+  }
+
+  private recordHistory(runId:string,mode:"goal"|"team",startedAt:string,state:{status:string;tasks:GraphTask[]},turns:number,tokens:number) {
+    const board=this.boards.get(runId);
+    if(!board) return;
+    const ended=this.now().getTime();
+    const {done,total}=dashboardGraph(state.tasks);
+    board.record({mode,status:state.status,done,total,ended,durationMs:Math.max(0,ended-Date.parse(startedAt)),turns,tokens});
   }
 
   private async openRun(info: Pick<ActiveRunInfo, "mode" | "runId" | "controller"> & { cwd: string },
@@ -725,8 +735,25 @@ export class Orchestrator {
   }
 
   private sessionOptions(runId:string, mode:"goal"|"team", cwd:string, config:ConductorConfig, inspectionOnly=false) {
+    // Aggregate by selected physical model, not untrusted response metadata.
+    const usage=new Map<string,{role:string;model?:string;value:TokenUsageSnapshot}>();
     return {
         inspectionOnly,runId,
+        onUsage:(role:string,value:TokenUsageSnapshot,model?:string)=>{
+          const group=role+":"+(model??"");
+          const total=usage.get(group)?.value;
+          if(!total) usage.set(group,{role,model,value:{...value}});
+          else for(const key of Object.keys(total) as (keyof TokenUsageSnapshot)[]) total[key]+=value[key];
+        },
+        flushUsage:()=>{
+          let tokens=0;
+          for(const {role,model,value} of usage.values()) {
+            this.usage.record({...value,role,model,runId,turns:0,requests:0});
+            tokens+=value.totalTokens;
+          }
+          usage.clear();
+          return tokens;
+        },
         trustedMcpRoot: this.trustedMcpRoot === cwd ? cwd : undefined,
         config,
         router: this.router,
@@ -754,7 +781,8 @@ export class Orchestrator {
     const runConfig = this.configForRun(cwd);
 
     const execution = this.execution(runId,!options.runners);
-    const raw = options.runners ?? createSessionGoalRunners(this.sessionOptions(runId,"goal",cwd,runConfig));
+    const session=this.sessionOptions(runId,"goal",cwd,runConfig);
+    const raw = options.runners ?? createSessionGoalRunners(session);
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     if (!resumeDir && !continueDir) this.maintain(runConfig,runDir,options.signal);
@@ -799,7 +827,8 @@ export class Orchestrator {
           ? await resumeGoal({ ...runOptions, runDir: resumeDir })
           : await runGoal(runOptions);
       if(result.state.status==="complete") this.recordDurations(runId,cwd,result.state.tasks,startedAt);
-      const newTurns = Math.max(0, result.state.totalTurns - this.usage.summary({runId}).turns);
+      const newTurns = Math.max(0, result.state.totalTurns - (result.previousTurns??0));
+      this.recordHistory(runId,"goal",startedAt,result.state,newTurns,session.flushUsage());
       const usageRecord = this.usage.record({
         runId,
         role: "orchestrator",
@@ -1068,6 +1097,7 @@ export class Orchestrator {
           });
         }
       }
+      this.recordHistory(runId,"team",startedAt,result.state,totalTurns,session.flushUsage());
       this.usage.record({
         runId,
         role: "orchestrator",

@@ -52,7 +52,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
         const help = {type:"toolCall" as const,id:"ask1",name:"request_help",arguments:{question:"Which API version?"}};
         const message: AssistantMessage = {
           role:"assistant",api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),
-          usage:{...cost,totalTokens:0,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
+          usage:{...cost,input:11,output:6,totalTokens:17,cost:{...cost,total:0}}, stopReason:index === 1 ? "toolUse" : "stop",
           content:index === 1 ? [tool,help] : [{type:"text",text}],
         };
         if (verifying && (index === 6 || (index === 9 && hasReviewSandbox()))) {
@@ -142,6 +142,13 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     assert.equal(result.state.status,"complete", JSON.stringify({calls,error:result.state.error,completion:result.state.completion}));
     assert.deepEqual(calls,failFirst ? ["pro","mini","pro","pro","pro","pro"] : ["pro","mini","mini","pro","pro"]);
     assert.equal(readFileSync(path.join(cwd,"result.txt"),"utf8"),"offline");
+    if(!failFirst) {
+      const usage=runner.getUsage().summary({runId:result.state.runId});
+      assert.equal(usage.totalTokens,17*calls.length);
+      assert.equal(usage.byRole.worker.totalTokens,34);
+      assert.equal(usage.byModel["offline-test/mini"].totalTokens,34);
+      assert.equal(usage.turns,result.state.totalTurns);
+    }
     const stats = runner.getRouter().getMetrics();
     assert.equal(stats.get("offline-test/mini").failures, Number(failFirst));
     assert.equal(stats.get(failFirst ? "offline-test/pro" : "offline-test/mini").reviewPasses,1);

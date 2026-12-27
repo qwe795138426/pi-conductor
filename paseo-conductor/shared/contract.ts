@@ -15,6 +15,9 @@ const board=z.object({
 });
 export type Board=z.infer<typeof board>;
 export const live=defineSubscription({name:'conductor.live',input:target,event:z.object({boards:z.array(board).max(16)})});
+const digest=z.object({runId:z.string().max(256),mode:z.enum(['team','goal']),status:id,ended:count,durationMs:count,
+  done:count,total:count,turns:count,tokens:count}).strict();
+export const history=defineRpc({name:'conductor.history',input:target,output:z.array(digest).max(24)});
 const message=z.string().trim().min(1).max(2000);
 const command=z.union([z.object({action:z.enum(['pause','resume','cancel'])}).strict(),
   z.object({action:z.literal('steer'),message}).strict(),

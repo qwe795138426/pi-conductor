@@ -14,6 +14,8 @@ function safeFailure(error?: string): string {
 
 /** Pi sends final assistant content as blocks. Only the last turn is an answer. */
 import { createHash } from "node:crypto";
+import path from "node:path";
+import { extractUsageFromAssistantMessage,type TokenUsageSnapshot } from "./orchestrator/usage.ts";
 import { ExplorationWatch } from "./core/exploration.ts";
 
 // Keep only ephemeral fingerprints. Ignore parallel failures in the same
@@ -26,6 +28,14 @@ function fingerprint(value:unknown) {
 }
 
 export class SessionOutput {
+  onUsage?:(usage:TokenUsageSnapshot)=>void;
+  private scope?:{cwd:string;allowed:string[]};
+  private outsideScope=false;
+  private reminded=false;
+  private deadlineHint=false;
+  setWorkerScope(cwd:string,paths:readonly string[]) {
+    this.scope={cwd,allowed:paths.filter(Boolean).map(file=>path.resolve(cwd,file))};
+  }
   private readonly exploration = new ExplorationWatch();
   private readonly pendingTools = new Map<string,string>();
   private turnFailure?:string;
@@ -50,6 +60,13 @@ export class SessionOutput {
     const id=e.toolCallId;
     if(typeof id!=="string") return;
     if(e.type==="tool_execution_start" && typeof e.toolName==="string" && e.args!==undefined) {
+      if(this.scope?.allowed.length && (e.toolName==="edit" || e.toolName==="write")) {
+        const file=(e.args as {path?:unknown}|null)?.path;
+        if(typeof file==="string") {
+          const target=path.resolve(this.scope.cwd,file);
+          if(!this.scope.allowed.some(root=>root===target || target.startsWith(root+path.sep))) this.outsideScope=true;
+        }
+      }
       const key=fingerprint([e.toolName,e.args]);
       this.exploration.start(id,e.toolName,key);
       if(key && this.pendingTools.size<128) this.pendingTools.set(id,key);
@@ -126,6 +143,19 @@ export class SessionOutput {
       this.receive(event);
       if (event && typeof event==="object") this.detectLoop(event as Record<string,unknown>,session);
       const turn = event as {type?:string; message?:{stopReason?:string}} | undefined;
+      if(this.scope && turn?.type==="turn_end" && turn.message?.stopReason==="toolUse" && !this.stalled && this.turns<limit) {
+        let hint:string|undefined;
+        if(this.outsideScope && !this.reminded) {
+          this.reminded=true;
+          this.activity("scope_warning");
+          hint="An edit or write was attempted outside the predicted paths. Check the original scope and acceptance criteria before more changes. Do not overwrite user work. Request clarification if needed.";
+        } else if(!this.deadlineHint && limit>=8 && this.turns>=Math.floor(limit*0.75)) {
+          this.deadlineHint=true;
+          this.activity("budget_warning");
+          hint="Only "+(limit-this.turns)+" turns remain. Prioritize missing acceptance evidence and reserve time to report results. If blocked, explain what is left; do not claim unverified success.";
+        }
+        if(hint) void Promise.resolve().then(()=>session.steer?.(hint!)).catch(()=>{});
+      }
       if (turn?.type === "turn_end" && this.turns >= limit && turn.message?.stopReason === "toolUse") {
         this.budgetReached = true;
         void Promise.resolve(session.abort?.()).catch(() => {});
@@ -214,6 +244,8 @@ export class SessionOutput {
     if (record.type !== "message_end") return;
     const message = record.message as Record<string, unknown> | undefined;
     if (message?.role !== "assistant") return;
+    const usage=extractUsageFromAssistantMessage(message);
+    if(usage) try {this.onUsage?.(usage);} catch { /* accounting cannot interrupt a tool */ }
     if (typeof message.stopReason === "string") this.lastStopReason = message.stopReason;
     this.failed = message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "length";
     const warning = typeof message.content === "string" ? message.content : Array.isArray(message.content)

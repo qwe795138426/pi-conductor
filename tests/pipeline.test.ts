@@ -96,6 +96,25 @@ test("unchanged successful read cycles guide then escalate without stopping or d
   assert.equal(events.filter(e=>e.includes("exploration_escalated")).length,1);
 });
 
+test("worker scope and budget nudges are one-shot hints, not authorization or leaked paths",async()=>{
+  const {SessionOutput}=await import("../src/session-output.ts");
+  const hints:string[]=[],events:string[]=[];
+  const output=new SessionOutput(e=>events.push(JSON.stringify(e)));
+  output.setWorkerScope(process.cwd(),["src"]);
+  let send!:(event:unknown)=>void;
+  output.subscribe({subscribe(fn){send=fn;return ()=>{};},steer(s){hints.push(s);}},12);
+  for(let i=0;i<11;i++) {
+    const args={path:i<3?"src/allowed":"src/../private-target"};
+    send({type:"tool_execution_start",toolName:"edit",args,toolCallId:"e"});
+    send({type:"tool_execution_end",toolName:"edit",toolCallId:"e",result:"private-output",isError:false});
+    send({type:"turn_end",message:{stopReason:"toolUse"}});
+    await Promise.resolve();
+    assert.equal(hints.length,i<3?0:i<8?1:2);
+  }
+  assert.equal(output.stalled,false);
+  assert.doesNotMatch(JSON.stringify([hints,events]),/private-|allowed/);
+});
+
 test("a parallel success in the fifth turn prevents premature loop termination",async()=>{
   const {SessionOutput}=await import("../src/session-output.ts");
   const output=new SessionOutput();
