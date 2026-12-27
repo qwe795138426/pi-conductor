@@ -434,13 +434,16 @@ test("runTeam enforces per-task timeout and turn budgets", async () => {
     assert.match(timedOut.state.tasks[0].error ?? "", /timed out/);
     assert.match(readFileSync(timedOut.eventsPath, "utf8"), /task_timeout/);
 
+    const successes:boolean[]=[];
     const overTurns = await runTeam({
       config,
       tasks: [task("T1")],
       repoRoot: repo.repo,
       runId: "waves-turns",
-      worker: async () => ({ status: "done", summary: "many turns", turns: 3 }),
+      onOutcome:event=>{if(event.success)successes.push(event.success);},
+      worker: async () => ({ status: "done", summary: "many turns", model:"offline/example", turns: 3 }),
     });
+    assert.deepEqual(successes,[]);
     assert.equal(overTurns.state.status, "failed");
     assert.match(overTurns.state.tasks[0].error ?? "", /turn budget exceeded/);
     assert.match(readFileSync(overTurns.eventsPath, "utf8"), /task_budget_exceeded/);

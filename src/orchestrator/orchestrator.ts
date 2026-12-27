@@ -20,6 +20,7 @@ import { createSessionGoalRunners } from "../goal/session-runners.ts";
 import { createGoalRunId, GoalStore, resolveGoalRunDir } from "../goal/store.ts";
 import { continueTeam, resumeTeam, runTeam } from "../team/engine.ts";
 import { createSessionTeamRunners } from "../team/session-runners.ts";
+import { teamAnchor } from "../team/checkpoint-anchor.ts";
 import { InterruptedReaders } from "../team/interruption.ts";
 import { normalizeTeamTasks } from "../team/waves.ts";
 import { createTeamRunId, resolveTeamRunDir, TeamStore, validateTeamRunId, teamGraphDigest } from "../team/store.ts";
@@ -978,7 +979,7 @@ export class Orchestrator {
       const report=session.onActivity;
       session.onActivity=event=>{interruption.receipt.activity(event.taskId,event.kind);report(event);};
     }
-    const runners = createSessionTeamRunners(session);
+    const runners = createSessionTeamRunners({...session,beforeResponse:interruption?()=>interruption.receipt.close():undefined});
     const worker = options.worker ?? runners.worker;
     const arbiter = options.arbiter ?? runners.arbiter;
     const runDir = resolveTeamRunDir({ repoRoot, runId, config: this.config,
@@ -1005,6 +1006,7 @@ export class Orchestrator {
       const approve = this.gates.hook();
       const runOptions: TeamRunOptions & { runId: string } = {
         interruption,
+        anchor:options.worker?undefined:teamAnchor(this.agentDir,repoRoot,runId),
         config: runConfig,
         tasks: options.tasks,
         repoRoot,

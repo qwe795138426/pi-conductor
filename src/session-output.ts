@@ -28,11 +28,16 @@ function fingerprint(value:unknown) {
 export class SessionOutput {
   private readonly exploration = new ExplorationWatch();
   private readonly pendingTools = new Map<string,string>();
+  private turnFailure?:string;
+  private mixedResults=false;
   private lastFailure?: {key:string;turn:number;count:number};
   stalled=false;
 
   private detectLoop(e:Record<string,unknown>,session:{steer?(s:string):unknown;abort?():unknown}) {
     if(e.type==="turn_end") {
+      const key=this.mixedResults || this.pendingTools.size ? undefined : this.turnFailure;
+      this.mixedResults=false;this.turnFailure=undefined;
+      this.finishFailures(key,session);
       const action=this.exploration.finish();
       if(action) {
         this.activity(action==="guide"?"exploration_warning":"exploration_escalated");
@@ -54,6 +59,10 @@ export class SessionOutput {
     this.pendingTools.delete(id);
     this.exploration.end(id,e.isError===false && e.result!==undefined?fingerprint(e.result):undefined);
     const key=request && e.isError===true && e.result!==undefined && fingerprint([request,e.result]);
+    if(!key || (this.turnFailure && this.turnFailure!==key)) this.mixedResults=true;
+    else this.turnFailure=key;
+  }
+  private finishFailures(key:string|undefined,session:{steer?(s:string):unknown;abort?():unknown}) {
     if(!key) { this.lastFailure=undefined; return; }
     const prior=this.lastFailure;
     if(prior?.turn===this.turns) return;

@@ -81,6 +81,21 @@ test("unchanged successful read cycles guide then escalate without stopping or d
   assert.equal(events.filter(e=>e.includes("exploration_escalated")).length,1);
 });
 
+test("a parallel success in the fifth turn prevents premature loop termination",async()=>{
+  const {SessionOutput}=await import("../src/session-output.ts");
+  const output=new SessionOutput();
+  let dispatch!:(e:unknown)=>void,aborts=0;
+  output.subscribe({subscribe(fn){dispatch=fn;return ()=>{};},abort(){aborts++;}});
+  for(let i=0;i<5;i++){
+    dispatch({type:"tool_execution_start",toolCallId:"a",toolName:"read",args:{path:"a"}});
+    if(i===4) dispatch({type:"tool_execution_start",toolCallId:"b",toolName:"read",args:{path:"b"}});
+    dispatch({type:"tool_execution_end",toolCallId:"a",isError:true,result:"missing"});
+    if(i===4) dispatch({type:"tool_execution_end",toolCallId:"b",isError:false,result:"found"});
+    dispatch({type:"turn_end"});
+  }
+  await Promise.resolve();assert.equal(aborts,0);assert.equal(output.stalled,false);
+});
+
 test("repeated tool failures steer once, stop without replay, never report arguments",async()=>{
   const {SessionOutput}=await import("../src/session-output.ts");
   const events:unknown[]=[];

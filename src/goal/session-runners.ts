@@ -2,6 +2,7 @@ import { classifyFailure } from "../retry.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
 import { getMessageBus, messageFilePath, formatMessageForPrompt, type AgentMessage } from "../messaging.ts";
+import { trackWriter } from "../core/drain.ts";
 import { createIsolatedWorkerSession, resolveCapabilityGrants } from "../session.ts";
 import type { ConductorConfig, ModelDescriptor, ModelRegistryLike, PiSdkLike, RoleConfig } from "../types.ts";
 import { GoalOutputError, buildGoalReviewerPrompt, buildPlannerPrompt, buildReviewerPrompt, buildWorkerPrompt, extractStructuredOutput, parseTaskResultBlock } from "./prompts.ts";
@@ -191,6 +192,7 @@ async function runSession(
         }
       });
       const promptPromise = Promise.resolve(sessionResult.session.prompt?.(promptText));
+      if(!sessionResult.capabilities.readOnly) trackWriter(promptPromise);
       unsubscribeBus = messageBus?.subscribe(recipient, async (message: AgentMessage) => {
         return sessionResult.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
       });

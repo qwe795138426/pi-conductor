@@ -16,6 +16,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionTeamRunnerOptions {
+  beforeResponse?:()=>void;
   runId?:string;
   config: ConductorConfig;
   router?: AdaptiveModelRouter;
@@ -63,12 +64,15 @@ async function selectModel(
   return { model, thinkingLevel };
 }
 
+import { trackWriter } from "../core/drain.ts";
+
 async function promptSession(
   session: { prompt?: (...args: unknown[]) => unknown },
   prompt: string,
   timeoutMs: number,
   signal?: AbortSignal,
   onStarted?: () => void,
+  writable=true,
 ): Promise<{ timedOut: boolean; aborted: boolean }> {
   if (signal?.aborted) return {aborted:true, timedOut:false};
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -90,6 +94,7 @@ async function promptSession(
       }
     });
     const promptPromise = Promise.resolve(session.prompt?.(prompt));
+    if(writable) trackWriter(promptPromise);
     onStarted?.();
     const outcome = await Promise.race([
       promptPromise.then(() => "done" as const),
@@ -169,6 +174,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       trustedMcpRoot: options.trustedMcpRoot,
       modelRuntime: options.modelRuntime,
       modelRegistry: options.modelRegistry,
+      beforeResponse:options.beforeResponse,
       onStreamActivity: (kind,provider) => options.onActivity?.({role:"worker",taskId:request.task.id,kind,detail:provider}),
       rateLimiter: options.rateLimiter,
       signal: request.signal,
@@ -190,7 +196,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         unsubscribeBus = messageBus?.subscribe(`worker:${request.task.id}`, async (message: AgentMessage) => {
           return created.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
         });
-      });
+      },!created.capabilities.readOnly);
       if (aborted) {
         return {
           status: "failed",

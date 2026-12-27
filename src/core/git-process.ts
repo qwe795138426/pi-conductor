@@ -28,7 +28,7 @@ export function publicationGit(cwd:string,signal:AbortSignal,args:string[]):Prom
         try{process.kill(-child.pid!,sig);}catch{if(child.exitCode===null) child.kill(sig);}
       };
       kill('SIGTERM');
-      force=setTimeout(()=>kill('SIGKILL'),350);
+      force=setTimeout(()=>{force=undefined;kill('SIGKILL');},350);
     };
     const abort=()=>stop(signal.reason instanceof Error?signal.reason:new Error('Git publication cancelled'));
     signal.addEventListener('abort',abort,{once:true});
@@ -40,7 +40,13 @@ export function publicationGit(cwd:string,signal:AbortSignal,args:string[]):Prom
     child.on('error',error=>{failure??=error;});
     child.once('close',code=>{
       signal.removeEventListener('abort',abort);
-      clearTimeout(force);
+      // A hook can close its pipes, ignore TERM and outlive the Git leader.
+      // Never cancel escalation merely because the leader emitted close.
+      if(force) {
+        clearTimeout(force);
+        try {process.kill(-child.pid!,'SIGKILL');}
+        catch(e) {if((e as NodeJS.ErrnoException).code!=='ESRCH') failure??=new Error('Git hook cleanup failed');}
+      }
       if(failure) reject(failure);
       else if(code!==0) reject(new Error(`Git ${args[0]} failed (exit ${code})`));
       else resolve(Buffer.concat(chunks).toString('utf8'));

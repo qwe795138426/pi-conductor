@@ -9,6 +9,7 @@ import {ModelRuntime,ModelRegistry} from '@earendil-works/pi-coding-agent';
 import {createAssistantMessageEventStream,type Api,type Model} from '@earendil-works/pi-ai';
 import {defaultConfig} from '../src/config.ts';
 import {Orchestrator} from '../src/orchestrator/orchestrator.ts';
+import {teamGraphDigest,teamRunPolicyDigest} from '../src/team/store.ts';
 import {createTempGitRepo} from './helpers/team-git.ts';
 
 const args={runId:'crash-test',readOnly:true,recoverInterrupted:true,taskTimeoutMs:15000,tasks:[{id:'scan',title:'inspect',scope:'inspect',acceptanceCriteria:['checked'],risk:'low' as const,blastRadius:'small' as const,suggestedTier:'standard' as const,dependencies:[],predictedFiles:[],checks:[]}]};
@@ -58,6 +59,13 @@ if(process.argv[2]==='--interrupted-reader' && process.send){
   writeFileSync(messageFile,'{}');await assert.rejects(host.runTeam(args),/Cannot prove/);unlinkSync(messageFile);
   const saved=readFileSync(state,'utf8');writeFileSync(state,JSON.stringify({...JSON.parse(saved),paused:true}));
   await assert.rejects(host.runTeam(args),/Cannot prove/);writeFileSync(state,saved);
+  const forged=JSON.parse(saved);
+  forged.tasks[0].scope="changed";
+  forged.taskGraphDigest=teamGraphDigest(forged.tasks);
+  forged.runPolicyDigest=teamRunPolicyDigest(forged);
+  writeFileSync(state,JSON.stringify(forged));
+  await assert.rejects(host.resumeTeam(args.runId),/private Team checkpoint anchor/);
+  writeFileSync(state,saved);
   assert.equal(calls.length,0);
   const result=await host.runTeam(args);assert.equal(result.state.status,'complete',result.state.error??result.state.tasks[0].error);
   assert.equal(calls.length,2);assert.equal(result.state.tasks[0].attempts,2);

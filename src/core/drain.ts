@@ -12,7 +12,6 @@ export function trackWriter<T>(work:Promise<T>):Promise<T> {
   }
   return work;
 }
-export function drainingWrites(){return !!leases.getStore()?.size;}
 
 export async function withWriteLease<T>(work:()=>Promise<T>,release:()=>void) {
   const pending=new Set<Promise<unknown>>();

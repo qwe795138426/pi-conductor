@@ -31,7 +31,7 @@ for(const git of [true,false]) test(`deadline reports promptly but retains write
 test('a hanging pre-commit hook cannot block cancellation or finish after abort',{skip:process.platform==='win32',timeout:6000},async t=>{
   const tmp=createTempGitRepo();t.after(tmp.cleanup);
   const hook=path.join(tmp.repo,'.git/hooks/pre-commit');
-  writeFileSync(hook,'#!/bin/sh\necho ready > started\nsleep 1\necho late > late\n',{mode:0o700});
+  writeFileSync(hook,"#!/bin/sh\n(trap '' TERM; echo ready > started; sleep 1; echo late > late) </dev/null >/dev/null 2>&1 &\nwait\n",{mode:0o700});
   const cancel=new AbortController();
   const pending=publicationGit(tmp.repo,cancel.signal,['commit','--allow-empty','-m','do not commit']);
   for(let n=0;n<100&&!existsSync(path.join(tmp.repo,'started'));n++)await delay(15);

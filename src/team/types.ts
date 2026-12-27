@@ -306,6 +306,7 @@ export interface MergeReport {
 }
 
 export interface TeamRunOptions {
+  anchor?:ReturnType<typeof import("./checkpoint-anchor.ts").teamAnchor>;
   interruption?:{receipt:import("./interruption.ts").InterruptedReaders;graph:string};
   config: ConductorConfig;
   tasks: TeamTask[];

@@ -75,10 +75,10 @@ export class InterruptedReaders {
     if(consume) {unlinkSync(this.file);this.closed=true;}
   }
   close() {
-    this.closed=true;
     if(this.armed) {
       try {unlinkSync(this.file);} catch(e) {if((e as NodeJS.ErrnoException).code!=='ENOENT') throw e;}
       this.armed=false;
     }
+    this.closed=true;
   }
 }

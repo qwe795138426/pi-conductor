@@ -756,12 +756,13 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
   const result = await sdk.createAgentSession(createOptions);
   const agent = (result.session as {agent?: {streamFunction?: import("@earendil-works/pi-agent-core").StreamFn}}).agent;
   if (agent?.streamFunction) {
-    agent.streamFunction = watchStreams(agent.streamFunction, retry, options.rateLimiter, options.signal, options.onStreamActivity);
+    agent.streamFunction = watchStreams(agent.streamFunction, retry, options.rateLimiter, options.signal, options.onStreamActivity,options.beforeResponse);
     guarded = true;
   }
   const diagnostics = extractDiagnostics(result.extensionsResult);
   let capabilitiesPath: string | undefined;
   try {
+    if(!guarded) options.beforeResponse?.();
     if ((grants.mcpToolPatterns.length > 0 || grants.extensions.length > 0 || hasInlineExtensions) && typeof result.session.bindExtensions === "function") {
       try {
         await result.session.bindExtensions({});

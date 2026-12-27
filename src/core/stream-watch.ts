@@ -17,7 +17,7 @@ function interruptible<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> 
 
 /** Wrap one isolated agent, not the shared runtime. Only actual generation is timed. */
 export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: RateLimiterLike,
-  outer?: AbortSignal, activity?: (event: StreamActivity, provider: string) => void): StreamFn {
+  outer?: AbortSignal, activity?: (event: StreamActivity, provider: string) => void,beforeResponse?:()=>void): StreamFn {
   return async (model, context, options) => {
     const notify = (event: StreamActivity) => { try { activity?.(event,model.provider); } catch { /* diagnostics only */ } };
     const controller = new AbortController();
@@ -56,6 +56,14 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
       // backoff, owns this failure and checks whether any tool ran first.
       controller.abort(new Error("conductor_" + kind));
       notify(kind);
+    };
+    let accepted=false;
+    // Unlike telemetry, receipt invalidation is mandatory before the SDK
+    // can see a response, schedule tools or decide on a retry.
+    const accept=()=>{
+      if(accepted) return;
+      try {beforeResponse?.();accepted=true;}
+      catch {controller.abort(new Error("conductor_receipt_revocation_failed"));throw controller.signal.reason;}
     };
     const progress = () => {
       if (finished) return;
@@ -98,6 +106,7 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
           signal.throwIfAborted();
           const message = await interruptible(response.result(), signal);
           signal.throwIfAborted();
+          accept();
           if (message.stopReason === "error" && isConcurrencyLimit(message.errorMessage)) {
             limiter?.onConcurrencyLimit?.(model.provider, extractRetryAfterMs(message.errorMessage));
             return { ...message, errorMessage: "Rate limit: " + message.errorMessage };
@@ -117,6 +126,7 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
             signal.throwIfAborted();
             if (next.done) { await wrapped.result(); return; }
             const event = next.value;
+            accept();
             // Empty deltas, synthetic starts and SSE keepalives are not progress.
             if (event.type === "done" || event.type === "error") await wrapped.result();
             else if (("delta" in event && event.delta) || event.type === "toolcall_end" ||

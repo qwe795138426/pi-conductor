@@ -170,6 +170,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     if (recoveryMode === "resume" && restored.status !== "running") throw new TeamEngineError(`use continueTeam for ${restored.status} checkpoints`);
     if (recoveryMode === "continue" && restored.status === "running") throw new TeamEngineError("use resumeTeam for interrupted or paused checkpoints");
     if (restored.worktrees !== worktreesEnabled || Boolean(restored.readOnly) !== Boolean(options.readOnly)) throw new TeamEngineError("recovery workspace mode mismatch");
+    options.anchor?.verify(restored);
     store.verifyCheckpoint(restored, config.team.worktreeRoot);
     const policy = restored.runPolicy!;
     if (policy.autoCommit !== autoCommit) throw new TeamEngineError("recovery autoCommit policy mismatch");
@@ -310,6 +311,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
   const persist = (): void => {
     state.updatedAt = now().toISOString();
     store.saveAll(state);
+    options.anchor?.save(state);
     options.interruption?.receipt.checkpoint(state);
     options.onGraph?.(state.tasks);
   };
@@ -637,7 +639,8 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       persist();
       return;
     }
-    if (result.model && result.status !== "blocked" && result.status !== "partial") {
+    if (result.model && result.status !== "blocked" && result.status !== "partial" &&
+        (!workerSucceeded(result) || taskState.turns<=state.limits.maxTurnsPerTask)) {
       const failure = !workerSucceeded(result);
       options.onOutcome?.({ modelRef: result.model, role:"worker",errorCode:result.errorCode,pendingReview:!!options.reviewer && !failure,
         effectiveDurationMs:result.startedAt && result.endedAt ? Date.parse(result.endedAt)-Date.parse(result.startedAt) : undefined,
@@ -1253,6 +1256,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     state.updatedAt=now().toISOString();
     if(state.status!=="complete" && state.status!=="running") state.phase="stopped";
     store.saveAll(state);
+    options.anchor?.save(state);
   }
 
   return {

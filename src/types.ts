@@ -548,6 +548,7 @@ export interface PiSdkLike {
 
 export interface WorkerSessionOptions {
   reviewChecks?: boolean;
+  beforeResponse?:()=>void;
   onStreamActivity?: (event: import("./core/stream-watch.ts").StreamActivity, provider: string) => void;
   config: ConductorConfig;
   role: RoleName;

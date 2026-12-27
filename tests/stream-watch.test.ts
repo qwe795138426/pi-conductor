@@ -28,6 +28,20 @@ function fixture(start:StreamFn, queueMs=0, timeouts=policy) {
   }};
 }
 
+test('a failed receipt revocation prevents even the first response event or direct result from reaching the SDK',async()=>{
+  for(const direct of [false,true]) {
+    const run=watchStreams(()=>{
+      const raw=createAssistantMessageEventStream();
+      raw.push({type:'start',partial:message});raw.push({type:'done',reason:'stop',message});raw.end();return raw;
+    },policy,undefined,undefined,undefined,()=>{throw Error('read-only filesystem');});
+    const stream=await run(model,context);
+    await assert.rejects(async()=>{
+      if(direct) await stream.result();
+      else for await(const _event of stream) assert.fail('leaked event');
+    },/receipt_revocation_failed/);
+  }
+});
+
 test('configuration rejects overflowing timers and permits disabling one clock',()=>{
   assert.equal(defaultConfig().retry.firstResponseTimeoutMs,120000);
   assert.equal(defaultConfig().retry.streamIdleTimeoutMs,90000);
