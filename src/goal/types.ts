@@ -392,6 +392,7 @@ export type ApprovalGateHook = (
 ) => Promise<ApprovalGateDecision> | ApprovalGateDecision;
 
 export interface GoalRunOptions {
+  anchor?:ReturnType<typeof import("../core/checkpoint-anchor.ts").goalAnchor>;
   config: ConductorConfig;
   goal: string;
   acceptanceCriteria?: string[];

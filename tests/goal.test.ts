@@ -48,6 +48,7 @@ import type {
 } from "../src/goal/index.ts";
 import type { ConductorConfig, RunProgressUpdate } from "../src/types.ts";
 import { createFakeSdk, makeTempDir } from "./helpers/fakes.ts";
+import { goalAnchor } from "../src/core/checkpoint-anchor.ts";
 import { createTempGitRepo, git } from "./helpers/team-git.ts";
 
 function configWith(mutator: (config: ConductorConfig) => void): ConductorConfig {
@@ -1345,6 +1346,51 @@ for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes r
     assert.deepEqual(log.reviewer[0].workerArtifactPaths,[artifact]);
     assert.equal(result.state.tasks[0].workerAttempts,1);
   } finally {temp.cleanup();}
+});
+
+for(const variant of ["pass","reject","during","before"] as const) test("verified dirty Goal continues review without replay: "+variant,async t=>{
+  const repo=createTempGitRepo();t.after(repo.cleanup);
+  const config=configWith(c=>{c.retry.enabled=false;});
+  const runId="review-proof",policy={commit:false,pool:["offline/*"]};
+  const anchor=goalAnchor(repo.dir,repo.repo,runId,policy);
+  const args={cwd:repo.repo,runId,config,goal:"review interrupted",anchor};
+  let writes=0,reviews=0;
+  const {runners}=fakeRunners({
+    planner:async()=>({tasks:[task({predictedFiles:["feature.txt"]})]}),
+    worker:async()=>{writes++;repo.write("feature.txt","original");return {status:"done",summary:"written",turns:2};},
+    reviewer:async req=>{
+      if(++reviews===1) {
+        if(variant==="before") repo.write("feature.txt","unrelated");
+        return {status:"failed",errorCode:"quota_exhausted",error:"quota exhausted",summary:"quota exhausted",turns:1};
+      }
+      if(variant==="during") repo.write("feature.txt","unrelated");
+      return variant==="reject"?review("reject"):verifiedReview(req);
+    },
+  });
+  const initial=await runGoal({...args,runners});
+  assert.equal(initial.state.status,"blocked",initial.state.error);
+  const retry={...args,runners,runDir:initial.runDir};
+  assert.equal(initial.state.tasks[0].turns,3);
+  await assert.rejects(continueGoal({...retry,anchor:goalAnchor(repo.dir,repo.repo,runId,{...policy,commit:true})}),/private Goal checkpoint anchor/);
+  if(variant==="before") {
+    await assert.rejects(continueGoal(retry),/Unproven post-worker workspace/);
+    assert.equal(reviews,1);
+  } else {
+    repo.write("feature.txt","changed after stop");
+    await assert.rejects(continueGoal(retry),/workspace changed/);
+    repo.write("feature.txt","original");
+    const saved=readFileSync(initial.statePath,"utf8");
+    writeFileSync(initial.statePath,JSON.stringify({...JSON.parse(saved),totalTurns:99}));
+    await assert.rejects(continueGoal(retry),/private Goal checkpoint anchor/);
+    writeFileSync(initial.statePath,saved);
+    const result=await continueGoal(retry);
+    assert.equal(result.state.status,variant==="pass"?"complete":"blocked",result.state.error);
+    assert.equal(reviews,2);
+    assert(result.state.tasks[0].turns>=4);
+    assert.match(readFileSync(initial.eventsPath,"utf8"),/review_resumed/);
+  }
+  assert.equal(writes,1);
+  assert.equal(repo.read("feature.txt"),variant==="before"||variant==="during"?"unrelated":"original");
 });
 
 test("Goal task and final reviews use the same structured retry protocol with independent limits",async()=>{

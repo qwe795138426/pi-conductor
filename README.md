@@ -65,13 +65,17 @@ pi install ./pi-conductor
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
 - `conductor_doctor` 显示工作目录、Git、锁后端（`flock+portable` 或 `portable`）、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
 - `conductor_route_preview` 接受 `{"description":"修复文档拼写","role":"worker","risk":"low"}`，预览新任务的模型、思考等级和路由依据。不会改变运行中会话的模型选择或写入路由日志。
-- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "resume-team" | "continue-team" | "cancel" | "steer" | "reply", cwd?, runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交，需要时显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal。每次启动、`continue` 或从磁盘 `resume` 时重新读取 `budgets`，受信任项目配置优先；不改变并行运行中的预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。
+- `conductor_control` 接受 `{ action: "pause" | "resume" | "continue" | "resume-team" | "continue-team" | "cancel" | "steer" | "reply", cwd?, runId?, messageId?, message?, commit? }`。Paseo 重启后，在原工作区用 `conductor_runs` 查找已暂停的 Goal，再调用 `{"action":"resume","runId":"原运行 ID"}`。暂停期间不消耗时间预算。恢复时默认关闭自动提交；内置 Goal 必须沿用初始提交策略，原本启用时请显式设置 `commit: true`。`resume` 恢复已暂停的 Goal。`continue` 可继续失败、预算耗尽或意外中断的 Goal。每次启动、`continue` 或从磁盘 `resume` 时重新读取 `budgets`，受信任项目配置优先；不改变并行运行中的预算。已取消的 Goal 需明确指定运行 ID，自动选择会跳过它。
 
 工具默认不会被 worker 递归调用：`session.ts` 会把 `conductor*`、`subagent*`、`goal*`、`pi_long_task` 等编排工具排除，除非角色配置显式点名。
 
 ### 0.2 升级和恢复边界
 
 配置无需迁移。旧版任务目录原样保留；升级前让活跃的旧宿主完成其任务。0.1 Goal 只有未执行、工作区干净且能验证任务图的检查点可自动迁移。已执行的旧检查点没有新版证据，**不能直接在 0.2 续跑**。请用原版本核查或收尾，勿修改状态文件绕过检查。降级也不能把 0.2 检查点交给旧引擎。
+
+**开发版恢复兼容性**：内置 Goal 也使用仓库外的私有检查点摘要（`<agentDir>/.conductor-goal-anchors`），绑定运行状态、角色授权、审批要求、项目信任、模型池及提交策略。升级前请在原版处理仍需恢复的旧 Goal；缺少摘要、配置漂移或两处落盘不一致时拒绝恢复。预算仍可按原入口调整。自定义 runner 必须自行提供可信的恢复边界。
+
+已写入且独立评审因可重试的通信故障失败时，可用 `continue` 只补评审。需要原 worker 及失败审核证据、写完时固定的工作区快照和当前内容一致；不重置已消耗的审核回合。脏工作区存在其他待写任务、需要自动提交但缺少提交前基线、补审过程中内容改变，或补审后仍需返工时，停止并保留现场，不自动重复写入。
 
 Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快照，而不是承诺每次强杀都能恢复。恢复必须通过工作区身份、任务图、产物和当前文件核对；Git 有未提交变更时可能禁止恢复可写任务。快照排除本次运行目录，限制 Git 枚举 2000 项、非 Git 512 项、单文件 8 MiB、累计读取 32 MiB（含重复读取）。大型项目、敏感路径、外部忽略规则、符号链接或无法安全核验的状态可能没有快照；**运行仍能执行，但会拒绝自动恢复**。请保留工作区和报告，人工复核后再单独规划剩余任务。检查点只用于可信项目，不是对抗恶意本机用户的签名。
 

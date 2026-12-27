@@ -20,7 +20,7 @@ import { createSessionGoalRunners } from "../goal/session-runners.ts";
 import { createGoalRunId, GoalStore, resolveGoalRunDir } from "../goal/store.ts";
 import { continueTeam, resumeTeam, runTeam } from "../team/engine.ts";
 import { createSessionTeamRunners } from "../team/session-runners.ts";
-import { teamAnchor } from "../team/checkpoint-anchor.ts";
+import { goalAnchor,teamAnchor } from "../core/checkpoint-anchor.ts";
 import { InterruptedReaders } from "../team/interruption.ts";
 import { normalizeTeamTasks } from "../team/waves.ts";
 import { createTeamRunId, resolveTeamRunDir, TeamStore, validateTeamRunId, teamGraphDigest } from "../team/store.ts";
@@ -765,6 +765,11 @@ export class Orchestrator {
     const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress);
     try {
       const runOptions = {
+        anchor: options.runners ? undefined : goalAnchor(this.agentDir,cwd,runId,{
+          roles:this.rolePoliciesForMode("goal"),review:runConfig.review,
+          gates:this.gates.requiredKindsList().sort(),autoApprove:this.gates["autoApprove"],
+          trusted:this.trustedMcpRoot===cwd,pool:runConfig.routing.pool,commit:!!options.commit,
+        }),
         config: runConfig,
         goal: options.goal,
         acceptanceCriteria: options.acceptanceCriteria,

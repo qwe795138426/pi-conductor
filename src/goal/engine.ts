@@ -95,6 +95,7 @@ interface EngineContext {
   now: () => Date;
   controller?: GoalController;
   executionGateApproved: boolean;
+  reviewOnly?:boolean;
   commitBaseline?: { taskId: string; dirty: Set<string> };
 }
 
@@ -182,7 +183,10 @@ function recordEvent(
 
 function persist(ctx: EngineContext, checkpoint: "progress" | "recovery" = "progress"): void {
   ctx.state.updatedAt = nowIso(ctx);
+  if(ctx.options.anchor && ctx.state.tasks.some(t=>t.status==="reviewing" && !t.readOnly && t.published===undefined))
+    checkpoint="recovery";
   ctx.store.saveAll(ctx.state, checkpoint);
+  ctx.options.anchor?.save(ctx.state);
   ctx.options.onGraph?.(ctx.state.tasks);
 }
 
@@ -573,6 +577,10 @@ async function approveExecution(ctx: EngineContext, taskId: string): Promise<voi
 
 async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () => Promise<boolean>): Promise<void> {
   let task = getTask(ctx.state, taskId);
+  if(ctx.reviewOnly && !task.readOnly) {
+    stopWith(ctx,"blocked","Recovered changes require inspection before another writable attempt");
+    return;
+  }
   if (task.turns >= ctx.state.limits.maxTurnsPerTask) {
     stopWith(ctx,"budget_exhausted","turn budget exhausted before worker for " + taskId);
     return;
@@ -832,6 +840,14 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
     return;
   }
 
+  if(ctx.reviewOnly && !task.readOnly) {
+    const saved=ctx.state as RecoverableGoalState;
+    const current=workspaceSnapshot(ctx.state.cwd,ctx.state.runDir,saved.workspace);
+    if(!current || JSON.stringify(current)!==JSON.stringify(saved.reviewBaseline?.snapshot)) {
+      stopWith(ctx,"blocked","Workspace changed during recovered review; inspection required");
+      return;
+    }
+  }
   if (workerResult.model && (review.decision === "pass" || review.decision === "reject")) {
     ctx.options.onOutcome?.({ modelRef: workerResult.model, role:"worker",reworkCount:task.reworkCount,effectiveDurationMs:workerResult.effectiveDurationMs, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
   }
@@ -1084,7 +1100,12 @@ async function runLoop(ctx: EngineContext): Promise<void> {
         if (realpathSync(file) !== path.join(realpathSync(ctx.state.runDir), path.relative(ctx.state.runDir, file))) {
           throw new GoalStateError("Worker artifact outside run directory");
         }
-        const saved = JSON.parse(readFileSync(file, "utf8"));
+        const content=readFileSync(file);
+        const state=ctx.state as RecoverableGoalState;
+        const key=interrupted.id+":worker-attempt:"+interrupted.workerAttempts;
+        if(state.strictEvidence && state.evidence?.[key]!==createHash("sha256").update(content).digest("hex"))
+          throw new GoalStateError("Worker artifact changed before resumed review");
+        const saved = JSON.parse(content.toString("utf8"));
         if (saved.taskId !== interrupted.id || saved.attempt !== interrupted.workerAttempts ||
             !saved.result || !workerSucceeded(saved.result) || typeof saved.result.summary !== "string") {
           throw new GoalStateError("Worker artifact does not match interrupted review");
@@ -1229,7 +1250,17 @@ async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {
   return executeGoal(ctx);
 }
 
+function retryableReview(task:GoalTaskState) {
+  return task.status==="blocked" && task.lastWorkerStatus==="done" && task.lastReview?.decision==="failed" && reviewFailure(task.lastReview).retryable;
+}
+
+function reviewOnlyRecovery(state:GoalState,options:ResumeGoalOptions) {
+  return !!options.anchor && state.tasks.some(t=>!t.readOnly && (t.status==="reviewing" || retryableReview(t))) &&
+    !!(state as RecoverableGoalState).workspaceSnapshot?.dirty;
+}
+
 function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeGoalOptions): void {
+  options.anchor?.verify(state);
   const cwd = path.resolve(options.cwd ?? process.cwd());
   if (path.resolve(state.cwd) !== cwd || path.resolve(state.runDir) !== store.paths.runDir ||
       (options.runId && state.runId !== options.runId) || state.goal !== options.goal) {
@@ -1292,7 +1323,21 @@ function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeG
   };
   for (const task of state.tasks) {
     const reviewing = task.status === "reviewing" && task.lastWorkerStatus === "done";
-    const retryingReview = task.status === "blocked" && task.lastWorkerStatus === "done" && task.lastReview?.decision === "failed" && reviewFailure(task.lastReview).retryable;
+    const retryingReview = retryableReview(task);
+    if (retryingReview) {
+      const savedReview=artifact(task,"review");
+      if(savedReview.taskId!==task.id || savedReview.attempt!==task.workerAttempts ||
+         JSON.stringify(savedReview.review)!==JSON.stringify(task.lastReview))
+        throw new GoalStateError("Invalid failed review evidence for "+task.id);
+    }
+    if(options.anchor && !task.readOnly && (reviewing || retryingReview)) {
+      const pin=saved.reviewBaseline;
+      if(!pin || pin.id!==task.id || pin.attempt!==task.workerAttempts ||
+          !pin.snapshot || JSON.stringify(pin.snapshot)!==JSON.stringify(snapshot) || task.published!==undefined) {
+        throw new GoalStateError("Unproven post-worker workspace for "+task.id);
+      }
+      if(options.commit) throw new GoalStateError("Cannot resume publication without the original pre-task Git baseline");
+    }
     if (task.status === "completed" || reviewing || retryingReview) {
       const worker = artifact(task, "worker-attempt");
       if (worker.taskId !== task.id || worker.attempt !== task.workerAttempts || !worker.result || !workerSucceeded(worker.result)) throw new GoalStateError(`invalid worker evidence for ${task.id}`);
@@ -1328,7 +1373,8 @@ function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeG
   }
   const cannotExecute = state.tasks.length > 0 && taskGraphWaves(state.tasks).length > options.config.budgets.maxWaves;
   // A non-Git directory has no clean index: the verified content digest above is its baseline.
-  if (!cannotExecute && snapshot.head !== "no-git" && snapshot.dirty && state.tasks.some(t => t.status !== "completed" && t.status !== "reviewing" && !t.readOnly)) {
+  if (!cannotExecute && snapshot.head !== "no-git" && snapshot.dirty && state.tasks.some(t =>
+      t.status !== "completed" && t.status !== "reviewing" && !t.readOnly && !(options.anchor && retryableReview(t)))) {
     throw new GoalStateError("dirty workspace cannot safely resume writable tasks");
   }
 }
@@ -1374,11 +1420,10 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
   for (const task of state.tasks) {
     if (task.status === "completed") continue;
     const previous = task.status;
-    if (previous === "reviewing" && task.lastWorkerStatus === "done") { task.turns = 0; continue; }
+    if (previous === "reviewing" && task.lastWorkerStatus === "done") continue;
     if (previous === "blocked" && task.lastWorkerStatus === "done" && task.lastReview?.decision === "failed" &&
         reviewFailure(task.lastReview).retryable) {
       task.status = "reviewing";
-      task.turns = 0;
       task.blockedReason = undefined;
       if (task.lastReview.model && !task.lastReview.errorCode && isToolProtocolFailure(task.lastReview.summary)) {
         options.onOutcome?.({modelRef:task.lastReview.model,failure:true,taskKind:"review",errorCode:"tool_protocol"});
@@ -1407,6 +1452,7 @@ async function continueGoalLocked(options: ResumeGoalOptions): Promise<GoalRunRe
     controller: options.controller,
     executionGateApproved: false,
   };
+  ctx.reviewOnly=reviewOnlyRecovery(state,options);
   for (const item of recovered) {
     recordEvent(ctx, { type: "task_recovered", taskId: item.taskId, message: item.message });
   }
@@ -1471,6 +1517,7 @@ async function resumeGoalLocked(options: ResumeGoalOptions): Promise<GoalRunResu
     controller: options.controller,
     executionGateApproved: false,
   };
+  ctx.reviewOnly=reviewOnlyRecovery(state,options);
   for (const recovered of recoveredTasks) {
     recordEvent(ctx, { type: "task_recovered", taskId: recovered.taskId, message: recovered.message });
   }

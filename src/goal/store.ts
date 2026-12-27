@@ -102,7 +102,9 @@ export function resolveGoalLimits(
   };
 }
 
-export type RecoverableGoalState = GoalState & { workspace?: WorkspaceIdentity; initialWorkspaceBase?: string | null; workspaceSnapshot?: WorkspaceSnapshot; taskGraphDigest?: string; strictEvidence?: boolean; evidence?: Record<string, string> };
+export type RecoverableGoalState = GoalState & {
+  reviewBaseline?:{id:string;attempt:number;snapshot?:WorkspaceSnapshot};
+  workspace?: WorkspaceIdentity; initialWorkspaceBase?: string | null; workspaceSnapshot?: WorkspaceSnapshot; taskGraphDigest?: string; strictEvidence?: boolean; evidence?: Record<string, string> };
 
 export function goalGraphDigest(state: GoalState): string {
   const tasks = state.tasks.map(task => ({id:task.id, title:task.title, scope:task.scope,
@@ -476,6 +478,12 @@ export class GoalStore {
     // Progress writes invalidate prior proof; never attach an older digest to a new state.
     saved.workspaceSnapshot = checkpoint === "recovery" && saved.workspace
       ? workspaceSnapshot(state.cwd, state.runDir, saved.workspace) : undefined;
+    const reviewing=state.tasks.find(task=>!task.readOnly && task.status==="reviewing" && task.lastWorkerStatus==="done");
+    if(checkpoint==="recovery" && reviewing && (saved.reviewBaseline?.id!==reviewing.id ||
+        saved.reviewBaseline.attempt!==reviewing.workerAttempts)) {
+      // Keep the original post-worker snapshot even across failed reviews.
+      saved.reviewBaseline={id:reviewing.id,attempt:reviewing.workerAttempts,snapshot:saved.workspaceSnapshot};
+    }
     this.init();
     atomicWrite(this.paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
   }
