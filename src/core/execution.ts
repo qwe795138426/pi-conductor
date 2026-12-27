@@ -1,3 +1,4 @@
+import { trackWriter } from "./drain.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { criticalOrder } from "./pipeline.ts";
 import { WriteReservations, canDispatch, canPublish, canReview, type AdmissionState } from "./schedule.ts";
@@ -178,6 +179,7 @@ export async function withDeadline<T>(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
   queueBudgetMs?:number;
+  mayWrite?:boolean;
   timeout: () => Error;
   cancelled: () => Error;
   subscribe?: (cancel: () => void) => (() => void) | undefined;
@@ -219,10 +221,11 @@ export async function withDeadline<T>(options: {
     if (timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timer = setTimeout(() => controller.abort(options.timeout()), timeoutMs);
     }
-    const result = await Promise.race([interrupted, Promise.resolve().then(() => {
+    const operation = Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return queueClock.run(waiting,()=>start(controller.signal));
-    })]);
+    });
+    const result = await Promise.race([interrupted,options.mayWrite ? trackWriter(operation) : operation]);
     controller.signal.throwIfAborted();
     return result;
   } catch (error) {

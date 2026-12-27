@@ -89,6 +89,13 @@ export class SessionOutput {
     return parts.join("; ");
   }
 
+  private stopAutomaticRetry() {
+    // A gateway concurrency refusal resumes the same rejected turn in Pi.
+    // Never let ambiguous 5xx or transport failures silently re-enter a
+    // session after a tool call. Role recovery owns the replay decision.
+    return stopBackoff(this.lastError) || (this.toolStarted && !isConcurrencyLimit(this.lastError));
+  }
+
   budgetReached = false;
 
   subscribe(session: { subscribe?(receive: (event: unknown) => void): () => void; abortRetry?(): void; abort?(): unknown; steer?(s:string):unknown }, limit = Infinity): () => void {
@@ -100,7 +107,7 @@ export class SessionOutput {
         this.budgetReached = true;
         void Promise.resolve(session.abort?.()).catch(() => {});
       }
-      if ((event as {type?: string} | null)?.type === "auto_retry_start" && stopBackoff(this.lastError)) {
+      if (turn?.type === "auto_retry_start" && this.stopAutomaticRetry()) {
         // Pi creates the backoff controller after emitting auto_retry_start.
         queueMicrotask(() => session.abortRetry?.());
       }
@@ -113,7 +120,7 @@ export class SessionOutput {
     if (record.type === "auto_retry_start") {
       const attempt = typeof record.attempt === "number" && Number.isFinite(record.attempt) ? Math.max(1, Math.floor(record.attempt)) : 1;
       if (typeof record.errorMessage === "string" && record.errorMessage.trim()) this.lastError = record.errorMessage;
-      if (stopBackoff(this.lastError)) {
+      if (this.stopAutomaticRetry()) {
         this.failed = true;
         this.text = "";
         return;

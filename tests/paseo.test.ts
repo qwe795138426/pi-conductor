@@ -530,7 +530,7 @@ test("Paseo minimal goal/team flows run without UI from a linked worktree with s
       worker: async (request) => {
         if (request.goal.includes("CANCEL_GOAL")) {
           goalStartedResolve();
-          return await new Promise<never>(() => {});
+          return await new Promise<never>((_,reject)=>request.signal!.addEventListener("abort",()=>reject(request.signal!.reason),{once:true}));
         }
         return { status: "done", summary: "goal done", turns: 1 };
       },
@@ -561,7 +561,7 @@ test("Paseo minimal goal/team flows run without UI from a linked worktree with s
     }) => {
       if (request.taskId === "TCANCEL") {
         teamStartedResolve();
-        return await new Promise<never>(() => {});
+        return await new Promise<never>((_,reject)=>request.signal!.addEventListener("abort",()=>reject(request.signal!.reason),{once:true}));
       }
       writeFileSync(path.join(request.cwd, "team.txt"), `team ${request.runId}\n`, "utf8");
       return { status: "done" as const, summary: "team done", turns: 1 };

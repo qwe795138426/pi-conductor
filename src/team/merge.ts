@@ -109,7 +109,7 @@ function validateBranchOrRef(value: string, label: string): string {
 function mergeHook<T>(ctx: MergeContext, label: string, start: (signal:AbortSignal) => Promise<T>): Promise<T> {
   const {signal, timeoutMs} = ctx.options;
   return withDeadline({
-    signal, timeoutMs,
+    signal, timeoutMs,mayWrite:true,
     timeout: () => new MergeError(`${label} timed out after ${timeoutMs}ms`),
     cancelled: () => new MergeError(`${label} cancelled`),
   }, start);

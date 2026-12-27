@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { devNull, homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { tryAcquirePortableLockSync } from "./core/portable-locks.ts";
+import { withWriteLease } from "./core/drain.ts";
+import { tryAcquirePortableLockSync, cleanupLockPath } from "./core/portable-locks.ts";
 
 /** Checkpoint paths are data: never follow a symlink inside the configured root. */
 export function assertCheckpointPath(root: string, target: string): void {
@@ -413,41 +414,53 @@ export function lockCheckpoint(runDir: string): (relocated?: string) => void {
 }
 
 // A linked worktree has its own git dir. The kernel releases the lock on process exit.
-export async function withCheckoutLock<T>(cwd: string, signal: AbortSignal | undefined, work: () => Promise<T>, controller?: import("./goal/types.ts").GoalController): Promise<T> {
+export async function withCheckoutLock<T>(cwd: string, signal: AbortSignal | undefined, work: () => Promise<T>, controller?: import("./goal/types.ts").GoalController, waitMs=30_000): Promise<T> {
   const cancel = new AbortController();
   const unsubscribe = controller?.onEvent(event => {
     if (event.type === "cancel") cancel.abort(new Error(event.message || "cancelled waiting for checkout lock"));
   });
   try {
-    return await acquireCheckout(cwd,signal ? AbortSignal.any([signal,cancel.signal]) : cancel.signal,work);
+    if(controller?.isCancelled()) cancel.abort(new Error("cancelled waiting for checkout lock"));
+    const combined=signal ? AbortSignal.any([signal,cancel.signal]) : cancel.signal;
+    const until=performance.now()+Math.min(30_000,waitMs>0 ? waitMs : 30_000);
+    return await acquireCheckout(cwd,combined,work,until);
   } finally { unsubscribe?.(); }
 }
 
-async function acquireCheckout<T>(cwd:string,signal:AbortSignal,work:()=>Promise<T>):Promise<T> {
-  const git = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd, encoding: "utf8",env:{...process.env,LC_ALL:"C"} });
+async function acquireCheckout<T>(cwd:string,signal:AbortSignal,work:()=>Promise<T>,until:number):Promise<T> {
+  const wait=async()=>{
+    signal.throwIfAborted();
+    const remaining=until-performance.now();
+    if(remaining<=0) throw new Error("Checkout wait expired: another run owns this workspace or a previous writer is still draining");
+    await delay(Math.min(100,Math.ceil(remaining)),undefined,{signal});
+    if(performance.now()>=until) throw new Error("Checkout wait expired: workspace still locked");
+  };
+  const git = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd, timeout:5000,killSignal:"SIGKILL",encoding: "utf8",env:{...process.env,LC_ALL:"C"} });
   if (git.error) throw git.error;
   if (git.status !== 0 && !git.stderr.includes("not a git repository")) throw new Error(git.stderr);
-  if (git.status !== 0) return work();
-  const lockDir = path.join(git.stdout.trimEnd(), "pi-conductor.lock.d");
-  if (process.platform !== "linux") {
+  // Non-Git directories used to bypass cross-run locking entirely.
+  const lockDir = git.status===0 ? path.join(git.stdout.trimEnd(),"pi-conductor.lock.d") : cleanupLockPath(cwd)+".checkout";
+  if (git.status!==0 || process.platform !== "linux") {
     for (;;) {
-      signal.throwIfAborted();
+      // An uncontended run may persist a pre-cancelled terminal state,
+      // as on the flock path. Never wait for a contended lock on abort.
       const handle = tryAcquirePortableLockSync(lockDir, { staleMs: 60_000, heartbeatMs: 5_000 });
-      if (handle) {
-        try { return await work(); } finally { handle.release(); }
-      }
-      await delay(200, undefined, { signal });
+      if (handle) return withWriteLease(work,()=>handle.release());
+      await wait();
     }
   }
   const fd = openSync(path.join(git.stdout.trimEnd(), "pi-conductor.lock"), "a", 0o600);
+  let transferred=false;
   try {
     for (;;) {
       // flock inherits our open file description on fd 3. Keep fd open until work settles.
       const attempt = spawnSync("flock", ["-n", "-E", "75", "3"], { stdio: ["ignore", "ignore", "pipe", fd] });
-      if (attempt.status === 0) return await work();
+      if (attempt.status === 0) {
+        transferred=true;
+        return withWriteLease(work,()=>closeSync(fd));
+      }
       if (attempt.status !== 75) throw attempt.error ?? new Error("Cannot acquire checkout lock: " + attempt.stderr);
-      signal?.throwIfAborted();
-      await delay(200, undefined, { signal });
+      await wait();
     }
-  } finally { closeSync(fd); }
+  } finally { if(!transferred) closeSync(fd); }
 }

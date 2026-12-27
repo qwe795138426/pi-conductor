@@ -218,17 +218,24 @@ interface Waiter { run:string; grant:()=>void }
 class FairPool {
   active=0;
   readonly queue:Waiter[]=[];
-  private readonly lastServed = new Map<string,number>();
-  private sequence = 0;
+  private round:string[]=[];
+  private last?:string;
   limit:number;
   constructor(limit:number) { this.limit=limit; }
   private drain() {
     while (this.active<this.limit && this.queue.length) {
-      // Least recently served run first; FIFO among tasks of the same run.
-      const i=this.queue.reduce((best,w,index)=>
-        (this.lastServed.get(w.run) ?? 0)<(this.lastServed.get(this.queue[best].run) ?? 0)?index:best,0);
+      // Freeze the current round: newcomers must not continually bypass
+      // an older run with a backlog. Within each run keep task FIFO.
+      if(!this.round.length) {
+        const ids=new Set(this.queue.map(w=>w.run));
+        if(this.last && ids.delete(this.last)) ids.add(this.last);
+        this.round=[...ids];
+      }
+      const id=this.round.shift()!;
+      const i=this.queue.findIndex(w=>w.run===id);
+      if(i<0) continue;
       const [next]=this.queue.splice(i,1);
-      this.lastServed.set(next.run,++this.sequence);
+      this.last=id;
       next.grant();
     }
   }
@@ -238,6 +245,7 @@ class FairPool {
       const cancel=()=>{
         const i=this.queue.indexOf(waiter);
         if (i>=0) this.queue.splice(i,1);
+        if (!this.queue.some(w=>w.run===run)) this.round=this.round.filter(id=>id!==run);
         reject(signal?.reason);
       };
       const waiter={run,grant:()=>{
@@ -245,7 +253,7 @@ class FairPool {
         this.active++;
         resolve(()=>{
           this.active--;
-          if (!this.queue.some(w=>w.run===run)) this.lastServed.delete(run);
+          if (!this.queue.length) this.round=[];
           this.drain();
         });
       }};

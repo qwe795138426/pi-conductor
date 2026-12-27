@@ -115,6 +115,14 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     } catch (error) { local(); throw error; }
   }
 
+  // RPM pacing may have slept past a peer's concurrency rejection.
+  // Do not wait inside this check: the caller must relinquish its slot first.
+  canDispatch(provider:string):boolean {
+    const gate=this.gate(provider);
+    this.syncGate(provider,gate);
+    return gate.until<=this.now() && gate.active<=gate.limit;
+  }
+
   onConcurrencyLimit(provider: string, retryAfterMs = 0): void {
     const gate = this.gate(provider);
     if(this.resources) {

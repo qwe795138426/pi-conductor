@@ -671,7 +671,8 @@ test("Orchestrator forwards progress events and signal cancellation cleans up ac
         worker: async (request) => {
           observedSignal = request.signal;
           startedResolve();
-          return await new Promise<never>(() => {});
+          // This checkout is deliberately reused below: the first writer must exit.
+          return await new Promise<never>((_,reject)=>request.signal!.addEventListener("abort",()=>reject(request.signal!.reason),{once:true}));
         },
         reviewer: async () => ({ status: "done", data: passReview(), turns: 1 }),
         goalReviewer: async () => ({ status: "done", data: completeGoalReview(), turns: 1 }),

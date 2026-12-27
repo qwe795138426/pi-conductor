@@ -36,6 +36,19 @@ test("two runs balance equal peers without promoting a lower preference",async()
   } finally {temp.cleanup();}
 });
 
+test("late arrivals cannot repeatedly jump ahead of a backlogged run",async t=>{
+  const temp=makeTempDir(); t.after(temp.cleanup);
+  const pool=new ResourceScheduler(temp.dir,{maxWorkers:1});
+  const seen:string[]=[],pending:Promise<void>[]=[];
+  const submit=(id:string)=>pending.push(pool.run("worker",id,undefined,async()=>{
+    seen.push(id);
+    if(id!=="old" && seen.length<8)submit("new"+seen.length);
+  }));
+  submit("old");submit("old");submit("other");
+  for(const promise of pending) await promise;
+  assert.deepEqual(seen.slice(0,3),["old","other","old"]);
+});
+
 test("job capacity is fair between runs, independent of review, and abortable",async()=>{
   const temp=makeTempDir();
   try {

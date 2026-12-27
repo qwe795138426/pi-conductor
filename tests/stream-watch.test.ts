@@ -83,6 +83,19 @@ test('RPM and slot waiting are outside generation; silence after generation cann
   assert.equal(s.snapshot(500002)[0].stage,'waiting_model');
 });
 
+test('a peer starting cooldown during RPM pacing invalidates the admission ticket',async()=>{
+  const {AdaptiveRateLimiter}=await import('../src/rate-limit.ts');
+  const limiter=new AdaptiveRateLimiter({default:{rpm:600}});
+  const acquire=limiter.acquire.bind(limiter);
+  limiter.acquire=async(...args)=>{await acquire(...args);limiter.onConcurrencyLimit('offline',5000);};
+  let sent=0;
+  const guarded=watchStreams(()=>{sent++;throw Error('unexpected request');},{...policy,providerQueueTimeoutMs:65},limiter);
+  await assert.rejects(Promise.resolve(guarded(model,context)),/conductor_queue_expired/);
+  assert.equal(sent,0);
+  assert.equal(limiter.concurrencySnapshot().offline.active,0);
+  assert.equal(limiter.concurrencySnapshot().offline.queued,0);
+});
+
 test('queue deadline interrupts RPM wait without charging generation or leaking a slot',async()=>{
   const f=fixture(()=>{throw Error('never generate');},-1,{...policy,providerQueueTimeoutMs:40});
   await assert.rejects(f.consume(),/conductor_queue_expired/);

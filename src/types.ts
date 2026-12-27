@@ -107,6 +107,7 @@ export interface RateLimiterLike {
   enterProvider?(provider: string, signal?: AbortSignal): Promise<() => void>;
   onConcurrencyLimit?(provider: string, retryAfterMs?: number): void;
   onStreamSuccess?(provider: string): void;
+  canDispatch?(provider:string):boolean;
   acquire(provider: string, model: string, signal?: AbortSignal): Promise<void>;
   onSuccess(provider: string, model: string): void;
   onRateLimit(provider: string, model: string, retryAfterMs?: number): void;

@@ -1,3 +1,4 @@
+import { publicationGit } from "../core/git-process.ts";
 import { roles } from "../core/roles.ts";
 import { dispatch, withDeadline } from "../core/execution.ts";
 import { chargedTurns, recovery, workerSucceeded, guardedResult } from "../core/recovery.ts";
@@ -250,11 +251,12 @@ function consumeSteering(ctx: EngineContext): string[] {
   return messages;
 }
 
-async function runWithTimeout<T>(ctx: EngineContext, start: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> {
+async function runWithTimeout<T>(ctx: EngineContext, start: (signal: AbortSignal) => Promise<T>, label: string,mayWrite=false): Promise<T> {
   if (checkAbort(ctx, label)) throw new RunAbortedError(cancellationReason(ctx));
   const remaining = Date.parse(ctx.state.deadlineAt) - ctx.now().getTime();
   return withDeadline({
     timeoutMs: Math.max(1, Math.min(ctx.state.limits.taskTimeoutMs || Infinity, remaining)),
+    mayWrite,
     queueBudgetMs: Math.max(0,Math.min(ctx.config.rateLimits.queueBudgetMs ?? 30000, remaining-(ctx.state.limits.taskTimeoutMs || Infinity))),
     signal: ctx.options.signal,
     timeout: () => new RunnerTimeoutError(label),
@@ -464,12 +466,12 @@ async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<
   if (task.readOnly || task.published === true || ctx.state.goalReview?.needsVerification) return;
   task.published = false;
   persist(ctx);
-  const hook = ctx.options.gitCommit ?? (() => defaultGitCommit(ctx, task));
+  const hook = ctx.options.gitCommit ?? (({signal}:{signal:AbortSignal}) => defaultGitCommit(ctx,task,signal));
   let outcome: { hash?: string; error?: string; skipped?: boolean };
   try {
     outcome = await runWithTimeout(ctx, async signal => hook({
       signal, task, state: ctx.state, cwd: ctx.state.cwd, runId: ctx.state.runId,
-    }), "commit");
+    }), "commit",true);
   } catch (error) {
     outcome = { error: error instanceof Error ? error.message : String(error) };
   }
@@ -489,23 +491,17 @@ async function commitTaskIfEnabled(ctx: EngineContext, taskId: string): Promise<
   persist(ctx);
 }
 
-function gitOutput(cwd: string, ...args: string[]): string {
-  const result = spawnSync("git", ["--literal-pathspecs", ...args], { cwd, encoding: "utf8" });
-  if (result.status !== 0) throw result.error ?? new Error(result.stderr.trim() || "git command failed");
-  return result.stdout;
-}
-
-function dirtyFiles(cwd: string): Set<string> {
-  const status = gitOutput(cwd, "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z");
-  const root = gitOutput(cwd, "rev-parse", "--show-toplevel").trimEnd();
+async function dirtyFiles(cwd:string,signal:AbortSignal):Promise<Set<string>> {
+  const status=await publicationGit(cwd,signal,["status","--porcelain=v1","--no-renames","--untracked-files=all","-z"]);
+  const root=(await publicationGit(cwd,signal,["rev-parse","--show-toplevel"])).trimEnd();
   return new Set(status.split("\0").filter(Boolean).map((entry) => path.resolve(root, entry.slice(3))));
 }
 
-function defaultGitCommit(ctx: EngineContext, task: GoalTaskState) {
+async function defaultGitCommit(ctx: EngineContext, task: GoalTaskState,signal:AbortSignal) {
   const { cwd, runId, runDir } = ctx.state;
   const baseline = ctx.commitBaseline;
   if (!baseline || baseline.taskId !== task.id) return { skipped: true, error: "missing pre-task Git snapshot" };
-  const dirty = dirtyFiles(cwd);
+  const dirty = await dirtyFiles(cwd,signal);
   const files = [...new Set(task.predictedFiles)].filter((file) => {
     const absolute = path.resolve(cwd, file);
     return !path.isAbsolute(file) && absolute.startsWith(cwd + path.sep) &&
@@ -521,15 +517,15 @@ function defaultGitCommit(ctx: EngineContext, task: GoalTaskState) {
   }
   if (!files.length) return { skipped: true };
   // --only leaves unrelated index entries intact. New files need an index entry first.
-  const added = gitOutput(cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", ...files).split("\0").filter(Boolean);
-  if (added.length) gitOutput(cwd, "add", "--intent-to-add", "--", ...added);
+  const added = (await publicationGit(cwd,signal,["ls-files", "--others", "--exclude-standard", "-z", "--", ...files])).split("\0").filter(Boolean);
+  if (added.length) await publicationGit(cwd,signal,["add","--intent-to-add","--",...added]);
   try {
-    gitOutput(cwd, "commit", "--only", "-m", `pi-conductor(${runId}): ${task.id} ${task.title}`, "--", ...files);
+    await publicationGit(cwd,signal,["commit","--only","-m",`pi-conductor(${runId}): ${task.id} ${task.title}`,"--",...files]);
   } catch (error) {
-    if (added.length) gitOutput(cwd, "reset", "--quiet", "--", ...added);
+    if (added.length && !signal.aborted) await publicationGit(cwd,signal,["reset","--quiet","--",...added]);
     throw error;
   }
-  return { hash: gitOutput(cwd, "rev-parse", "HEAD").trim() };
+  return { hash: (await publicationGit(cwd,signal,["rev-parse","HEAD"])).trim() };
 }
 
 async function approveExecution(ctx: EngineContext, taskId: string): Promise<void> {
@@ -586,9 +582,10 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     ctx.commitBaseline = undefined;
     if (!task.workerAttempts) {
       try {
-        ctx.commitBaseline = { taskId, dirty: dirtyFiles(ctx.state.cwd) };
+        ctx.commitBaseline = { taskId, dirty: await runWithTimeout(ctx,signal=>dirtyFiles(ctx.state.cwd,signal),"Git baseline") };
       } catch {
-        // Fail closed when the initial checkout cannot be inspected.
+        if(!checkAbort(ctx,"Git baseline")) stopWith(ctx,"blocked","Cannot inspect pre-task Git baseline");
+        return;
       }
     }
   }
@@ -637,7 +634,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
         if (raw.status !== undefined || (raw.text && parseTaskResultBlock(raw.text))) return raw;
         return {...raw, status:"failed", error:raw.error || "Missing TASK_RESULT status", errorCode:"tool_protocol", retryable:false};
       }),
-      "worker",
+      "worker",!base.capabilities.readOnly,
     );
   } catch (error) {
     if (error instanceof RunAbortedError) {
@@ -676,6 +673,10 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     savedEvidence.evidence[`${taskId}:worker-attempt:${task.workerAttempts}`] = createHash("sha256").update(readFileSync(workerArtifact)).digest("hex");
   }
   if (turnBudgetExceeded(ctx, getTask(ctx.state, taskId))) return;
+  if (workerResult.timedOut && !base.capabilities.readOnly && workerResult.beforeTools!==true) {
+    if(!checkAbort(ctx,"after worker")) stopWith(ctx,"timeout","Writable worker timed out; inspect before continuing");
+    return;
+  }
   if (task.turns >= ctx.state.limits.maxTurnsPerTask && !workerSucceeded(workerResult)) {
     stopWith(ctx,"budget_exhausted","turn budget exhausted for " + taskId);
     return;
@@ -1182,7 +1183,7 @@ async function executeGoal(ctx: EngineContext): Promise<GoalRunResult> {
 }
 
 export async function runGoal(options: GoalRunOptions): Promise<GoalRunResult> {
-  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => runGoalLocked(options), options.controller);
+  return withCheckoutLock(options.cwd ?? process.cwd(), options.signal, () => runGoalLocked(options), options.controller,options.maxDurationMs);
 }
 
 async function runGoalLocked(options: GoalRunOptions): Promise<GoalRunResult> {

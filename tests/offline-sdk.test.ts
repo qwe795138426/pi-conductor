@@ -24,6 +24,7 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
     let refuseQuota = false;
     let reviewer403 = false;
     let refuseConcurrency = false;
+    let afterWrite503=false;
     let stall: "first"|"partial"|"afterWrite"|"review"|undefined;
     const stalledModels: string[] = [];
     const prompts: string[] = [];
@@ -74,6 +75,12 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
           stalledModels.push(model.id);
           calls.pop();
           stall=undefined;
+          return stream;
+        }
+        if(afterWrite503 && index===2){
+          afterWrite503=false;
+          stream.push({type:"error",reason:"error",error:{...message,content:[],stopReason:"error",errorMessage:"503 service unavailable"}});
+          stream.end();
           return stream;
         }
         if (refuseConcurrency && index === 2) {
@@ -254,6 +261,15 @@ for (const failFirst of [false, true]) test(`offline SDK runs a goal with a real
             assert.notEqual(calls[scenario==="review"?3:1],old,"must rotate physical model");
           }
         }
+        calls.length=1;
+        afterWrite503=true;
+        const uncertain=new Orchestrator({cwd,agentDir:path.join(cwd,"after-write-503"),config});
+        uncertain.setRegistry(new ModelRegistry(runtime) as never);
+        const interrupted=await uncertain.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});
+        assert.equal(interrupted.state.status,"failed");
+        assert.equal(calls.length,3,"no SDK or role retry after ambiguous post-write failure");
+        assert.equal(interrupted.state.tasks[0].attempts,1);
+        assert.equal(readFileSync(path.join(interrupted.runDir,"work.log"),"utf8").match(/完成 · write/g)?.length,1);
         calls.length=1;
         refuseQuota=true;
         const rotated=await runner.runTeam({repoRoot:repo.repo,worktrees:true,tasks:JSON.parse(replies[0]).tasks,taskTimeoutMs:4000});

@@ -69,15 +69,19 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
     signal.addEventListener("abort", release, { once: true });
     try {
       signal.throwIfAborted();
-      const pending=limiter?.enterProvider?.(model.provider,signal);
-      if(pending) await interruptible(pending.then(slot=>{
-        if(finished) slot(); else leave=slot;
-      }),signal);
-      signal.throwIfAborted();
-      // Take the RPM ticket at dispatch, not before a long concurrency queue:
-      // queued tickets must not all burst onto the wire together.
-      if(limiter) await interruptible(limiter.acquire(model.provider,model.id,signal),signal);
-      signal.throwIfAborted();
+      for (;;) {
+        const pending=limiter?.enterProvider?.(model.provider,signal);
+        if(pending) await interruptible(pending.then(slot=>{
+          if(finished) slot(); else leave=slot;
+        }),signal);
+        signal.throwIfAborted();
+        if(limiter) await interruptible(limiter.acquire(model.provider,model.id,signal),signal);
+        signal.throwIfAborted();
+        // Commit admission on the last synchronous edge before stream().
+        // Do not reset the queue deadline or reuse a stale RPM ticket.
+        if(!leave || limiter?.canDispatch?.(model.provider)!==false) break;
+        const stale=leave; leave=undefined; stale();
+      }
       clearTimeout(queued);
       clearTimeout(admission);
       notify("provider_start");

@@ -76,7 +76,8 @@ export async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<
       resolve(ok);
     };
     const onAbort = () => finish(false);
-    const timer = setTimeout(() => finish(true), ms);
+    // Node converts an oversized timeout to 1ms, causing a hot RPM loop.
+    const timer = setTimeout(() => finish(true), Math.min(ms,2_147_483_647));
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }

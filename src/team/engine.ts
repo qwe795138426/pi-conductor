@@ -62,27 +62,6 @@ class TeamEngineError extends Error {
   }
 }
 
-const sharedRepoLocks = new Map<string, Promise<void>>();
-
-async function acquireSharedRepoLock(repoRoot: string): Promise<() => void> {
-  const key = path.resolve(repoRoot);
-  const previous = sharedRepoLocks.get(key) ?? Promise.resolve();
-  let releaseCurrent!: () => void;
-  const current = new Promise<void>((resolve) => {
-    releaseCurrent = resolve;
-  });
-  const queued = previous.then(() => current);
-  sharedRepoLocks.set(key, queued);
-  await previous;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    releaseCurrent();
-    if (sharedRepoLocks.get(key) === queued) sharedRepoLocks.delete(key);
-  };
-}
-
 function tryResolveHead(repoRoot: string, ref = "HEAD"): string | undefined {
   const result = runGit(["rev-parse", "--verify", `${ref}^{commit}`], { cwd: repoRoot, allowFailure: true });
   if (result.status !== 0) return undefined;
@@ -116,7 +95,7 @@ function taskCapabilities(options: TeamRunOptions): RoleGrants {
 
 export async function runTeam(options: TeamRunOptions): Promise<TeamRunResult> {
   const root = options.repoRoot ?? options.cwd ?? process.cwd();
-  return withCheckoutLock(root, options.signal, () => runTeamLocked(options), options.controller);
+  return withCheckoutLock(root, options.signal, () => runTeamLocked(options), options.controller,options.taskTimeoutMs);
 }
 
 export type ResumeTeamOptions = Omit<TeamRunOptions, "tasks" | "runId"> & { runId: string };
@@ -148,7 +127,7 @@ async function recoverTeam(options: ResumeTeamOptions, mode: "resume" | "continu
       }, mode, saved);
     }
     finally { release(); }
-  }, options.controller);
+  }, options.controller,options.taskTimeoutMs);
 }
 
 async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | "continue", restored?: RecoverableTeamState): Promise<TeamRunResult> {
@@ -404,10 +383,10 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     return "team run cancelled";
   };
 
-  const runWorkerWithTimeout = async <T>(start: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> => {
+  const runWorkerWithTimeout = async <T>(start: (signal: AbortSignal) => Promise<T>, label: string,mayWrite=false): Promise<T> => {
     if (isCancelled()) throw new TeamAbortedError(cancellationReason());
     return withDeadline({
-      signal: mergeSignal,
+      signal: mergeSignal,mayWrite,
       timeoutMs: taskTimeoutMs,
       queueBudgetMs:config.rateLimits.queueBudgetMs ?? 30000,
       timeout: () => new TeamTimeoutError(`${label} timed out after ${taskTimeoutMs}ms`),
@@ -451,6 +430,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
   };
 
   const cleanedTaskIds = new Set<string>();
+  const pendingTrees=new Set<string>();
   const cleanupTaskWorktree = (
     taskState: TeamTaskState,
     waveIndex: number,
@@ -458,6 +438,10 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
   ): void => {
     if (!manager || !taskState.worktreePath || cleanedTaskIds.has(taskState.id)) return;
     cleanedTaskIds.add(taskState.id);
+    if(pendingTrees.has(taskState.id)) {
+      recordEvent({type:"worktree_retained",waveIndex,taskId:taskState.id,message:"Interrupted writer; retained for inspection"});
+      return;
+    }
     try {
       const dirty = runGit(["status", "--porcelain", "--untracked-files=all", "-z"], { cwd: taskState.worktreePath });
       if (dirty.stdout.length) {
@@ -591,7 +575,11 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       result = await runWorkerWithTimeout(signal=>runAttempts<TeamWorkerResult>({
         role:"worker",config:config.retry,signal,readOnly:capabilities.readOnly,
         maxAttempts:config.budgets.maxAttemptsPerTask,remaining:state.limits.maxTurnsPerTask-taskState.turns,
-        execute:(attempt,remainingTurns)=>options.worker({...request,signal,attempt,remainingTurns}),
+        execute:async(attempt,remainingTurns)=>{
+          if(worktree && !inspectOnly) pendingTrees.add(task.id);
+          try {return await options.worker({...request,signal,attempt,remainingTurns});}
+          finally {pendingTrees.delete(task.id);}
+        },
         failed:response=>response.status === "failed",
         onRetry:(notice,response,consumed)=>{
           if (response.model) options.onOutcome?.({modelRef:response.model,role:"worker",taskKind:taskCategory(task),failure:true,
@@ -601,7 +589,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
           recordEvent({type:"task_retry_scheduled",taskId:task.id,waveIndex,message:"Rotating worker",details:{...notice}});
           persist();
         },
-      }),"task "+task.id);
+      }),"task "+task.id,!inspectOnly);
     } catch (error) {
       if (error instanceof TeamAbortedError) {
         result = {
@@ -646,6 +634,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
         taskKind:taskCategory(task), success: !failure, failure, quotaExhausted: result.errorCode === "quota_exhausted" });
     }
     if (timedOut || result.timedOut) {
+      if(!inspectOnly && !worktreesEnabled) {state.status="timeout";state.phase="stopped";state.error="Shared writer timed out; inspect before continuing";}
       taskState.status = "failed";
       taskState.error = result.error ?? `task ${task.id} timed out after ${taskTimeoutMs}ms`;
       taskState.completedAt = now().toISOString();
@@ -832,13 +821,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     persist();
   };
 
-  let releaseSharedRepoLock: (() => void) | undefined;
   try {
-    if (!worktreesEnabled) {
-      // Without isolated worktrees every task writes the shared repo root; serialize
-      // whole runs in this process so concurrent agents cannot interleave writers.
-      releaseSharedRepoLock = await acquireSharedRepoLock(repoRoot);
-    }
     let currentBaseRef: string | undefined;
     const requestedBase = options.baseRef ?? "HEAD";
     currentBaseRef = restored ? state.currentBaseRef : tryResolveHead(repoRoot, requestedBase);
@@ -1252,18 +1235,12 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     state.error = error instanceof Error ? error.message : String(error);
     recordEvent({ type: "team_failed", message: state.error });
   } finally {
-    try {
-      for (const taskState of state.tasks) {
-        cleanupTaskWorktree(taskState, taskState.waveIndex);
-      }
-      unsubscribeMailbox();
-      unsubscribeController?.();
-      state.updatedAt = now().toISOString();
-      if (state.status !== "complete" && state.status !== "running") state.phase = "stopped";
-      store.saveAll(state);
-    } finally {
-      releaseSharedRepoLock?.();
-    }
+    for (const taskState of state.tasks) cleanupTaskWorktree(taskState,taskState.waveIndex);
+    unsubscribeMailbox();
+    unsubscribeController?.();
+    state.updatedAt=now().toISOString();
+    if(state.status!=="complete" && state.status!=="running") state.phase="stopped";
+    store.saveAll(state);
   }
 
   return {
