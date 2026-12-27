@@ -178,6 +178,8 @@ export interface OrchestratorGoalOptions {
 }
 
 export interface OrchestratorTeamOptions {
+  /** Repeat the same read-only request after host death; never starts on session load. */
+  recoverInterrupted?:boolean;
   tasks: TeamTask[];
   repoRoot?: string;
   cwd?: string;

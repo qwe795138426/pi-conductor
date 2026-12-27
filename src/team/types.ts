@@ -306,6 +306,7 @@ export interface MergeReport {
 }
 
 export interface TeamRunOptions {
+  interruption?:{receipt:import("./interruption.ts").InterruptedReaders;graph:string};
   config: ConductorConfig;
   tasks: TeamTask[];
   repoRoot?: string;

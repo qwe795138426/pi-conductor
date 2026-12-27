@@ -20,7 +20,9 @@ import { createSessionGoalRunners } from "../goal/session-runners.ts";
 import { createGoalRunId, GoalStore, resolveGoalRunDir } from "../goal/store.ts";
 import { continueTeam, resumeTeam, runTeam } from "../team/engine.ts";
 import { createSessionTeamRunners } from "../team/session-runners.ts";
-import { createTeamRunId, resolveTeamRunDir, TeamStore, validateTeamRunId } from "../team/store.ts";
+import { InterruptedReaders } from "../team/interruption.ts";
+import { normalizeTeamTasks } from "../team/waves.ts";
+import { createTeamRunId, resolveTeamRunDir, TeamStore, validateTeamRunId, teamGraphDigest } from "../team/store.ts";
 import type { TeamRunOptions, TeamRunResult } from "../team/types.ts";
 import type {
   ConductorConfig,
@@ -923,14 +925,7 @@ export class Orchestrator {
     // the checkpoint under both locks before it can dispatch any runner.
     const store = new TeamStore({ repoRoot, runId, config: this.config, artifactRoot });
     const saved = store.loadState();
-    // Host-side logs and handoffs are outside the engine's task evidence checks.
-    for (const file of ["messages.jsonl", "routing.jsonl", "usage.json", "orchestrator.json", "handoffs"]) {
-      assertCheckpointPath(store.runDir, path.join(store.runDir, file));
-    }
-    const handoffs = path.join(store.runDir, "handoffs");
-    if (existsSync(handoffs)) {
-      for (const name of readdirSync(handoffs)) assertCheckpointPath(store.runDir, path.join(handoffs, name));
-    }
+    this.checkTeamOutputs(store);
     return this.executeTeamRun({
       runId, repoRoot, cwd: repoRoot, artifactRoot, tasks: [],
       readOnly: saved.readOnly === true, worktrees: saved.worktrees,
@@ -941,14 +936,46 @@ export class Orchestrator {
     }, mode);
   }
 
+  private checkTeamOutputs(store:TeamStore) {
+    // Host-side logs and handoffs are outside the engine's task evidence checks.
+    for (const file of ["messages.jsonl", "routing.jsonl", "usage.json", "orchestrator.json", "handoffs"]) {
+      assertCheckpointPath(store.runDir, path.join(store.runDir, file));
+    }
+    const handoffs = path.join(store.runDir, "handoffs");
+    if (existsSync(handoffs)) {
+      for (const name of readdirSync(handoffs)) assertCheckpointPath(store.runDir, path.join(handoffs, name));
+    }
+  }
+
   private async executeTeamRun(options: OrchestratorTeamOptions, recovery?: "resume" | "continue"): Promise<TeamRunResult> {
     const runId = options.runId ?? createTeamRunId(this.now);
     const repoRoot = path.resolve(options.repoRoot ?? options.cwd ?? this.cwd);
     const controller = options.controller ?? new GoalController();
     const runConfig = this.configForRun(repoRoot);
 
+    let interruption:TeamRunOptions["interruption"];
+    if(options.recoverInterrupted) {
+      if(!options.runId || runId!==validateTeamRunId(runId) || !options.readOnly || options.autoCommit || options.worktrees ||
+        options.runDir || options.baseRef || options.worker || options.reviewer || options.arbiter || options.escalate ||
+        options.regenerateGeneratedFiles || !runConfig.review.requireIndependentReview || !runConfig.retry.enabled ||
+        runConfig.budgets.maxAttemptsPerTask<2 || runConfig.budgets.maxTurnsPerTask<3 || runConfig.retry.maxRetries<1)
+        throw new Error("Interrupted recovery requires a named, built-in readOnly Team with independent review and retry budget");
+      const graph=teamGraphDigest(normalizeTeamTasks(options.tasks));
+      const receipt=new InterruptedReaders(this.agentDir,repoRoot,runId,[runConfig,graph,options.maxConcurrency,options.maxWaves,options.taskTimeoutMs]);
+      interruption={receipt,graph};
+      const store=new TeamStore({repoRoot,runId,config:runConfig,artifactRoot:options.artifactRoot??this.artifactRoot});
+      if(existsSync(store.statePath)) {
+        this.checkTeamOutputs(store);
+        receipt.verify(store.loadState(),graph);
+        recovery="resume";
+      }
+    }
     const execution = this.execution(runId,!options.worker);
     const session = this.sessionOptions(runId,"team",repoRoot,runConfig,options.readOnly);
+    if(interruption) {
+      const report=session.onActivity;
+      session.onActivity=event=>{interruption.receipt.activity(event.taskId,event.kind);report(event);};
+    }
     const runners = createSessionTeamRunners(session);
     const worker = options.worker ?? runners.worker;
     const arbiter = options.arbiter ?? runners.arbiter;
@@ -960,6 +987,9 @@ export class Orchestrator {
     const finish = await this.openRun({ runId, mode: "team", controller, cwd: repoRoot }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
     const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
+    const revoke=()=>interruption?.receipt.close();
+    const off=interruption?controller.onEvent(revoke):undefined;
+    if(interruption) options.signal?.addEventListener("abort",revoke,{once:true});
     try {
       const review = options.reviewer ?? (!options.worker && runConfig.review.requireIndependentReview
         ? createSessionGoalRunners(session).reviewer : undefined);
@@ -972,6 +1002,7 @@ export class Orchestrator {
       const gates = gatePolicy();
       const approve = this.gates.hook();
       const runOptions: TeamRunOptions & { runId: string } = {
+        interruption,
         config: runConfig,
         tasks: options.tasks,
         repoRoot,
@@ -1070,8 +1101,12 @@ export class Orchestrator {
       if (result.state.status === "complete") intermediates.compact();
       return result;
     } finally {
-      intermediates.close();
-      await finish();
+      off?.();
+      options.signal?.removeEventListener("abort",revoke);
+      try {revoke();} finally {
+        intermediates.close();
+        await finish();
+      }
     }
   }
 

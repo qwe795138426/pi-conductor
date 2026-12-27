@@ -66,7 +66,7 @@ export type RecoverableTeamState = TeamState & {
   evidence?: Record<string, {worker: string; review?: string}>;
 };
 
-export function teamGraphDigest(tasks: TeamState["tasks"]): string {
+export function teamGraphDigest(tasks: import("./types.ts").TeamTask[]): string {
   return createHash("sha256").update(JSON.stringify(normalizeTeamTasks(tasks))).digest("hex");
 }
 

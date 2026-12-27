@@ -117,7 +117,8 @@ async function runSession(
   const selected = await selectModel(options, role, { ...request, prompt: promptText }, taskId, reworkAttempt);
   const readOnlyRole = role === "planner" || role === "reviewer" || role === "goal-reviewer";
   const roleOverride = roleOverrideFor(options, role);
-  const inspectOnly = (role === "worker" || role === "reviewer") && (request as WorkerRequest).task.readOnly;
+  const inspectOnly = (role === "worker" || role === "reviewer") &&
+    (options.inspectionOnly || (request as WorkerRequest).task.readOnly);
   const capabilityOverrides: Partial<RoleConfig> | undefined = inspectOnly ? {
     ...roleOverride, readOnly:true, network:false, mcp:[], extensions:[],
     tools:(roleOverride?.tools ?? request.capabilities?.tools ?? options.config.roles[role].tools ?? []).filter(t=>["read","grep","find","ls"].includes(t)),

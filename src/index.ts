@@ -952,6 +952,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         readOnly: Type.Optional(Type.Boolean({description:"Parallel inspection of current files without Git HEAD. No shell, edits, MCP, extensions, worktrees or commits."})),
         worktrees: Type.Optional(Type.Boolean({ description: "Isolated git worktrees require commits. False serializes shared writes." })),
         autoCommit: Type.Optional(Type.Boolean({ description: "Auto-commit worker changes inside worktrees" })),
+        recoverInterrupted: Type.Optional(Type.Boolean({description:"Linux: opt in on both calls to restart the same readOnly Team after a crash before any response. Requires explicit runId, unchanged policy and clean Git checkout."})),
         taskTimeoutMs: Type.Optional(Type.Number({ description: "Per-worker timeout in milliseconds" })),
       }),
       async execute({owner:orchestrator,state}, _toolCallId, params, signal, onUpdate, ctx) {
@@ -962,7 +963,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const cwd = toolCwd(ctx, params.cwd);
           const options: OrchestratorTeamOptions = {
             tasks: params.tasks as TeamTask[],
-            repoRoot: cwd, cwd, readOnly: params.readOnly === true,
+            repoRoot: cwd, cwd, readOnly: params.readOnly === true, recoverInterrupted:params.recoverInterrupted===true,
             runId: typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined,
             baseRef: typeof params.baseRef === "string" && params.baseRef.trim() ? params.baseRef.trim() : undefined,
             maxConcurrency: parseNumberOption(params.maxConcurrency),

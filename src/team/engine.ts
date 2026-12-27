@@ -184,9 +184,11 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
       throw new TeamEngineError(policy.reviewRequired ? "recovery requires the original reviewer" : "recovery reviewer policy mismatch");
     }
     if (options.baseRef && tryResolveHead(repoRoot, options.baseRef) !== restored.baseRef) throw new TeamEngineError("requested recovery baseline mismatch");
+    if(options.interruption) options.interruption.receipt.verify(restored,options.interruption.graph);
     const started = new Set(restored.events.filter(event => event.type === "task_started").map(event => event.taskId));
     for (const task of restored.tasks) {
       if (task.status === "completed") continue;
+      if(options.interruption && task.status==="running" && options.readOnly && !worktreesEnabled && started.has(task.id)) continue;
       if (task.attempts !== 0 || task.turns !== 0 || task.startedAt || task.published !== undefined || started.has(task.id) ||
           task.worktreePath || task.branch || task.commit || task.merge || restored.evidence?.[task.id]) {
         throw new TeamEngineError(`cannot replay interrupted or failed worker ${task.id}`);
@@ -195,6 +197,13 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     }
   } else if (existsSync(store.statePath)) throw new Error("Team run already exists: " + runId);
   const previousTurns = restored && new Map(restored.tasks.map(task => [task.id, task.turns]));
+  if(restored && options.interruption) {
+    options.interruption.receipt.verify(restored,options.interruption.graph,true);
+    for(const task of restored.tasks) if(task.status==="running") {
+      task.turns++; // conservatively account the lost first turn
+      store.appendEvent(restored,{type:"interrupted_reader_restarted",taskId:task.id,message:"Verified host exit before first response; charged interrupted turn"},now);
+    }
+  }
   const tasks = normalizeTeamTasks(restored?.tasks ?? options.tasks);
   const wavePlans = planTeamWaves(tasks);
   const taskStateById = new Map<string, TeamTaskState>();
@@ -301,6 +310,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
   const persist = (): void => {
     state.updatedAt = now().toISOString();
     store.saveAll(state);
+    options.interruption?.receipt.checkpoint(state);
     options.onGraph?.(state.tasks);
   };
 
@@ -574,10 +584,10 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     try {
       result = await runWorkerWithTimeout(signal=>runAttempts<TeamWorkerResult>({
         role:"worker",config:config.retry,signal,readOnly:capabilities.readOnly,
-        maxAttempts:config.budgets.maxAttemptsPerTask,remaining:state.limits.maxTurnsPerTask-taskState.turns,
+        maxAttempts:config.budgets.maxAttemptsPerTask-request.attempt+1,remaining:state.limits.maxTurnsPerTask-taskState.turns,
         execute:async(attempt,remainingTurns)=>{
           if(worktree && !inspectOnly) pendingTrees.add(task.id);
-          try {return await options.worker({...request,signal,attempt,remainingTurns});}
+          try {return await options.worker({...request,signal,attempt:request.attempt+attempt-1,remainingTurns});}
           finally {pendingTrees.delete(task.id);}
         },
         failed:response=>response.status === "failed",
