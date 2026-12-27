@@ -369,7 +369,7 @@ export class RoutingMetricsStore {
     if (outcome.reviewFail === true || protocolFailure) quality = 0;
     else if (outcome.failure === true) quality = externalFailure ? undefined : 0;
     else if (passedReview) quality = rework !== undefined && rework > 0 ? 0.65 : 1;
-    else if (outcome.success === true) quality = 1;
+    else if (outcome.success === true && !outcome.pendingReview) quality = 1;
     if (quality !== undefined) {
       evidence.samples += 1;
       evidence.qualityWeight += weight;
@@ -955,7 +955,7 @@ export class AdaptiveModelRouter {
                 taskKind: typeof event.taskKind === "string" ? event.taskKind : undefined,
                 role: typeof event.role === "string" ? event.role : undefined,
                 observedAt: typeof event.observedAt === "string" ? event.observedAt : event.timestamp,
-                success: event.success === true, failure: event.failure === true,
+                success: event.success === true, failure: event.failure === true, pendingReview:event.pendingReview===true,
                 reviewPass: event.reviewPass === true, reviewFail: event.reviewFail === true,
                 reworkCount: event.reworkCount, effectiveDurationMs: event.effectiveDurationMs,
                 errorCode: typeof event.errorCode === "string" ? event.errorCode : undefined,

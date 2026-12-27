@@ -254,7 +254,7 @@ async function runSession(
       return {status:"failed", error:"Missing or invalid TASK_RESULT status", errorCode:"tool_protocol",
         retryable:false, turns:output.turns || 1, model:modelRef, checkReceipts:output.checkReceipts};
     }
-    if (modelRef && (role !== "worker" || parsedTaskResult?.status === "done")) options.onOutcome?.({modelRef,sessionId,role,success:true,effectiveDurationMs:Date.now()-Date.parse(startedAt),taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
+    if (modelRef && (role !== "worker" || parsedTaskResult?.status === "done")) options.onOutcome?.({modelRef,sessionId,role,success:true,pendingReview:role==="worker",effectiveDurationMs:Date.now()-Date.parse(startedAt),taskKind:role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role)});
     return {
       status: parsedTaskResult?.status ?? "done",
       checkReceipts: output.checkReceipts,

@@ -58,6 +58,29 @@ test("dependency evidence is bounded and excludes unpublished and unrelated data
   assert.deepEqual(notes,["a: built | commit=abc; verified"]);
 });
 
+test("unchanged successful read cycles guide then escalate without stopping or disclosing results",async()=>{
+  const {SessionOutput}=await import("../src/session-output.ts");
+  const events:string[]=[],steers:string[]=[];
+  const output=new SessionOutput(e=>events.push(JSON.stringify(e)));
+  let receive!:(event:unknown)=>void;
+  output.subscribe({subscribe(fn){receive=fn;return ()=>{};},steer(message){steers.push(message);}});
+  const call=(i:number,name:string,result:string)=>{
+    receive({type:"tool_execution_start",toolCallId:String(i),toolName:name,args:{path:"private-"+i%2}});
+    receive({type:"tool_execution_end",toolCallId:String(i),isError:false,result});
+  };
+  for(let i=0;i<12;i++){
+    call(i,"read","private-"+i);receive({type:"turn_end"});
+    call(i,"bash","private-output");receive({type:"turn_end"});
+  }
+  for(let i=0;i<10;i++)call(i,"read","private-output");
+  receive({type:"turn_end"});receive({type:"turn_end"});
+  await Promise.resolve();assert.equal(steers.length,0);
+  for(let i=0;i<12;i++) {call(i,"read","private-output");receive({type:"turn_end"});}
+  await Promise.resolve();assert.equal(steers.length,2);
+  assert.equal(output.stalled,false);assert.doesNotMatch(JSON.stringify([events,steers]),/private-/);
+  assert.equal(events.filter(e=>e.includes("exploration_escalated")).length,1);
+});
+
 test("repeated tool failures steer once, stop without replay, never report arguments",async()=>{
   const {SessionOutput}=await import("../src/session-output.ts");
   const events:unknown[]=[];

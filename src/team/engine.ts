@@ -639,7 +639,7 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
     }
     if (result.model && result.status !== "blocked" && result.status !== "partial") {
       const failure = !workerSucceeded(result);
-      options.onOutcome?.({ modelRef: result.model, role:"worker",errorCode:result.errorCode,
+      options.onOutcome?.({ modelRef: result.model, role:"worker",errorCode:result.errorCode,pendingReview:!!options.reviewer && !failure,
         effectiveDurationMs:result.startedAt && result.endedAt ? Date.parse(result.endedAt)-Date.parse(result.startedAt) : undefined,
         taskKind:taskCategory(task), success: !failure, failure, quotaExhausted: result.errorCode === "quota_exhausted" });
     }
@@ -722,10 +722,12 @@ async function runTeamLocked(options: TeamRunOptions, recoveryMode?: "resume" | 
         if (!(error instanceof TeamTimeoutError || error instanceof TeamAbortedError)) throw error;
         review=failed(error.message);
       }
-      if (result.model && !isCancelled() && (review.decision==="pass" || review.decision==="reject")) {
-        options.onOutcome?.({modelRef:result.model,role:"worker",reworkCount:0,taskKind:taskCategory(task),reviewPass:review.decision==="pass",reviewFail:review.decision==="reject"});
-      }
       charge(review.turns);
+      if (result.model && !isCancelled() && taskState.turns<=state.limits.maxTurnsPerTask && (review.decision==="pass" || review.decision==="reject")) {
+        options.onOutcome?.({modelRef:result.model,role:"worker",reworkCount:0,taskKind:taskCategory(task),
+          effectiveDurationMs:result.startedAt && result.endedAt ? Date.parse(result.endedAt)-Date.parse(result.startedAt) : undefined,
+          reviewPass:review.decision==="pass",reviewFail:review.decision==="reject"});
+      }
       store.writeTaskArtifact(task.id,"review.json",review);
       if (review.decision !== "pass" || isCancelled() || taskState.turns > state.limits.maxTurnsPerTask) {
         taskState.status = "blocked";

@@ -3,6 +3,7 @@ import { buildWorkerPrompt, parseTaskResultBlock } from "./prompts.ts";
 import type { RunnerResult, WorkerRequest, WorkerRunner } from "./types.ts";
 
 export interface NormalizedWorkerResult {
+  effectiveDurationMs?:number;
   beforeTools?: boolean;
   checkReceipts?: RunnerResult["checkReceipts"];
   status: "done" | "partial" | "blocked" | "failed";
@@ -36,6 +37,7 @@ export function normalizeWorkerResult(result: RunnerResult, fallbackSummary = ""
     status,
     summary,
     text: result.text,
+    effectiveDurationMs:result.startedAt && result.endedAt ? Date.parse(result.endedAt)-Date.parse(result.startedAt) : undefined,
     checkReceipts: result.checkReceipts,
     beforeTools: result.beforeTools,
     turns: typeof result.turns === "number" && Number.isFinite(result.turns) && result.turns >= 0 ? result.turns : 1,

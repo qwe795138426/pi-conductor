@@ -370,6 +370,8 @@ export interface RouterSessionState {
 }
 
 export interface RoutingOutcome {
+  /** Health-only success; the later independent review supplies the quality sample. */
+  pendingReview?: boolean;
   /** Classification of the work whose model is being scored. */
   taskKind?: TaskKind;
   /** Role of that model, e.g. `worker` even when reporting a worker's review result. */

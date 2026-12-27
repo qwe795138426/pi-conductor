@@ -482,6 +482,8 @@ export class Orchestrator {
       this.emit({type:"run_progress",runId,mode,message,details:{...snapshot}});
     };
     const actions: Record<string,string> = {
+      exploration_warning:"重复读取没有新证据，已提示调整验证方法",
+      exploration_escalated:"重复探索仍无进展，已提示列出缺口并求助",
       queue_expired:"来源准入等待超时，本次未请求模型",
       generation_stall:"单次生成已达上限，已中止",queue_slow:"等待来源并发或 RPM 已达 60 秒",
       model_slow:"等待模型首个有效响应已达 60 秒",first_response_stall:"首个响应超时，已中止生成",

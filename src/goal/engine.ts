@@ -766,7 +766,7 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
   await reviewWorkerResult(ctx, taskId, workerResult, workerArtifact);
 }
 
-async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResult: {summary:string; status:string; model?:string}, workerArtifact:string): Promise<void> {
+async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResult: {summary:string; status:string; model?:string; effectiveDurationMs?:number}, workerArtifact:string): Promise<void> {
   let task = getTask(ctx.state, taskId);
   if (task.turns >= ctx.state.limits.maxTurnsPerTask) {
     stopWith(ctx,"budget_exhausted","turn budget exhausted before review for " + taskId);
@@ -833,7 +833,7 @@ async function reviewWorkerResult(ctx: EngineContext, taskId: string, workerResu
   }
 
   if (workerResult.model && (review.decision === "pass" || review.decision === "reject")) {
-    ctx.options.onOutcome?.({ modelRef: workerResult.model, role:"worker",reworkCount:task.reworkCount, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
+    ctx.options.onOutcome?.({ modelRef: workerResult.model, role:"worker",reworkCount:task.reworkCount,effectiveDurationMs:workerResult.effectiveDurationMs, taskKind: taskCategory(task), reviewPass: review.decision === "pass", reviewFail: review.decision === "reject" });
   }
   if (review.decision === "pass") {
     await commitTaskIfEnabled(ctx, taskId);

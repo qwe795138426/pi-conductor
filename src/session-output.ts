@@ -14,6 +14,7 @@ function safeFailure(error?: string): string {
 
 /** Pi sends final assistant content as blocks. Only the last turn is an answer. */
 import { createHash } from "node:crypto";
+import { ExplorationWatch } from "./core/exploration.ts";
 
 // Keep only ephemeral fingerprints. Ignore parallel failures in the same
 // turn, successful calls, changes of arguments and non-serializable results.
@@ -25,20 +26,33 @@ function fingerprint(value:unknown) {
 }
 
 export class SessionOutput {
+  private readonly exploration = new ExplorationWatch();
   private readonly pendingTools = new Map<string,string>();
   private lastFailure?: {key:string;turn:number;count:number};
   stalled=false;
 
   private detectLoop(e:Record<string,unknown>,session:{steer?(s:string):unknown;abort?():unknown}) {
+    if(e.type==="turn_end") {
+      const action=this.exploration.finish();
+      if(action) {
+        this.activity(action==="guide"?"exploration_warning":"exploration_escalated");
+        void Promise.resolve().then(()=>session.steer?.(action==="guide"?
+          "The same read-only requests repeatedly returned unchanged evidence. Summarize what is known and try a distinct check, or finish if sufficient. Stay within scope.":
+          "The repeated investigation is still yielding no new evidence. Explain the remaining gap and request help or report blocked instead of repeating it.")).catch(()=>{});
+      }
+      return;
+    }
     const id=e.toolCallId;
     if(typeof id!=="string") return;
     if(e.type==="tool_execution_start" && typeof e.toolName==="string" && e.args!==undefined) {
       const key=fingerprint([e.toolName,e.args]);
+      this.exploration.start(id,e.toolName,key);
       if(key && this.pendingTools.size<128) this.pendingTools.set(id,key);
     }
     if(e.type!=="tool_execution_end") return;
     const request=this.pendingTools.get(id);
     this.pendingTools.delete(id);
+    this.exploration.end(id,e.isError===false && e.result!==undefined?fingerprint(e.result):undefined);
     const key=request && e.isError===true && e.result!==undefined && fingerprint([request,e.result]);
     if(!key) { this.lastFailure=undefined; return; }
     const prior=this.lastFailure;

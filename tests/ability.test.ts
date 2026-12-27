@@ -35,6 +35,21 @@ function recordMany(store: RoutingMetricsStore, ref: string, outcome: RoutingOut
   for (let index = 0; index < count; index++) store.record(ref, outcome);
 }
 
+test("worker delivery followed by rejection is one negative sample even after log replay",t=>{
+  const logPath=path.join(scratch(t),"routing.jsonl");
+  const make=()=>new AdaptiveModelRouter({config:config(),routingLogPath:logPath,now:clock});
+  const router=make();
+  const base={modelRef:"p/a",role:"worker",taskKind:"testing" as const};
+  router.recordOutcome({...base,pendingReview:true,success:true,effectiveDurationMs:500});
+  assert.equal(router.getMetrics().getAbility("p/a",base).samples,0);
+  router.recordOutcome({...base,reviewFail:true,effectiveDurationMs:500});
+  for(const instance of [router,make()]) {
+    const a=instance.getMetrics().getAbility("p/a",base);
+    assert.equal(a.samples,1);assert.equal(a.durationSamples,0);assert(a.score<0.5);
+    assert.equal(a.successes,1);assert.equal(a.reviewFailures,1);
+  }
+});
+
 test("ability explains first passes, reworks, protocol failures, effective time and shrinking", () => {
   const store = new RoutingMetricsStore(undefined, { now: clock });
   const base = { taskKind: "testing" as const, role: "worker" };
