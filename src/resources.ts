@@ -422,8 +422,43 @@ export class ResourceScheduler {
     if (!this.dir) return ()=>{};
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(limit) || limit<1 || width<limit)
       throw new Error("Invalid stream capacity");
-    prepare(this.dir,undefined,this.portable);
-    const base=path.join(this.dir,"stream-"+key(provider));
+    const queue=path.join(this.dir,"provider-"+key(provider)+"-queue");
+    prepare(this.dir,queue,this.portable);
+    // Distinct ticket per admission. Only the oldest ready request polls the
+    // slot set; all peers wait for its lease to advance, even across hosts.
+    const coordinateQueue=this.portable?portableCoordinate:coordinate;
+    let ticket:string|undefined,fd:number|undefined;
+    let release:Release|undefined;
+    try {
+      try {
+        let head:string|undefined=await coordinateQueue(queue,signal,async()=>{
+          const state=queueState(queue);
+          const hash=key(randomUUID());
+          if(this.portable) ticket=portableQueueTicket(queue,state.next,hash).file;
+          else {
+            const name=path.join(queue,state.next+"."+hash+"."+randomUUID());
+            fd=openSlot(name,fileFlags|constants.O_EXCL);
+            ticket=name;
+            if(!await lock(fd)) throw Error("Stream ticket already locked");
+          }
+          return state.head??ticket;
+        });
+        while(head!==ticket) {
+          signal?.throwIfAborted();
+          if(!head) throw Error("Lost stream ticket");
+          if(this.portable) await portableWaitForHead(queue,head,signal);
+          else await waitForHead(head,signal);
+          head=await coordinateQueue(queue,signal,async()=>queueState(queue).head);
+        }
+        release=await this.takeStream(path.join(this.dir,"stream-"+key(provider)),limit,signal,width);
+        signal?.throwIfAborted();
+        return release;
+      } finally {
+        try {if(ticket) remove(ticket);} finally {if(fd!==undefined) closeSync(fd);}
+      }
+    } catch(error) {release?.();throw error;}
+  }
+  private async takeStream(base:string,limit:number,signal:AbortSignal|undefined,width:number):Promise<Release> {
     // A smaller index range is not a smaller occupancy: old streams can live
     // in any slot. Reserve width-limit+1 free slots atomically, keep one.
     // There is no sleep for capacity inside the per-source admission mutex.

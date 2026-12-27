@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync, readFileSync } from "node:fs";
+import { atomicWrite } from "../core/artifact-write.ts";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { matchesWorkspaceIdentity, type WorkspaceIdentity as DirectoryIdentity } from "../core/control.ts";
 import { trackIntermediate } from "../intermediates.ts";
@@ -148,22 +149,6 @@ export function resolveTeamRunDir(options: TeamStoreOptions): string {
   return candidate;
 }
 
-function atomicWrite(filePath: string, content: string): void {
-  assertCheckpointPath(path.dirname(filePath), filePath);
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-  try {
-    writeFileSync(tmp, content, {encoding:"utf8", flag:"wx", mode:0o600});
-    renameSync(tmp, filePath);
-  } catch (error) {
-    try {
-      if (existsSync(tmp)) unlinkSync(tmp);
-    } catch {
-      // best-effort cleanup of the temporary checkpoint file
-    }
-    throw error;
-  }
-}
 
 function safeArtifactPart(value: string, fallback: string, maxLength: number): string {
   const original = value.trim();

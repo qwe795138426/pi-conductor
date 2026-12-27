@@ -8,7 +8,8 @@ import { assertCheckpointPath } from "../checkout-lock.ts";
 import { beginIntermediates } from "../intermediates.ts";
 import { cleanupArtifacts } from "../artifact-cleanup.ts";
 import { sanitizeProgressText } from "../progress.ts";
-import { appendFileSync, constants, openSync, closeSync, existsSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { atomicWrite } from "../core/artifact-write.ts";
+import { appendFileSync, constants, openSync, closeSync, existsSync, readdirSync, realpathSync, fstatSync } from "node:fs";
 import path from "node:path";
 
 import { getMessageBus, messageFilePath, releaseMessageBus, type MessageBus } from "../messaging.ts";
@@ -387,6 +388,7 @@ export class Orchestrator {
     this.timings.delete(runId);
     this.supervisors.delete(runId);
     this.activeRuns.delete(runId);
+    this.usage.trim(new Set(this.activeRuns.keys()));
     this.runWorkspaceIdentities.delete(runId);
     this.runActivity.delete(runId);
     this.workFeeds.delete(runId);
@@ -475,8 +477,9 @@ export class Orchestrator {
       recent.push(line);
       if (recent.length > 5) recent.shift();
       try {
+        assertCheckpointPath(dir,path.join(dir,"work.log"));
         const fd = openSync(path.join(dir,"work.log"), constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-        try { appendFileSync(fd, at + " " + message + "\n"); } finally { closeSync(fd); }
+        try { const st=fstatSync(fd);if(st.isFile() && st.nlink===1) appendFileSync(fd, at + " " + message + "\n"); } finally { closeSync(fd); }
       } catch { /* Logging must not interrupt the run. */ }
       const snapshot = {...update};
       try { callback?.(snapshot); } catch { /* UI disconnected */ }
@@ -736,9 +739,10 @@ export class Orchestrator {
 
   private sessionOptions(runId:string, mode:"goal"|"team", cwd:string, config:ConductorConfig, inspectionOnly=false) {
     // Aggregate by selected physical model, not untrusted response metadata.
+    const usageStart=this.usage.cursor();
     const usage=new Map<string,{role:string;model?:string;value:TokenUsageSnapshot}>();
     return {
-        inspectionOnly,runId,
+        inspectionOnly,runId,usageStart,gateStart:this.gates.cursor(),
         onUsage:(role:string,value:TokenUsageSnapshot,model?:string)=>{
           const group=role+":"+(model??"");
           const total=usage.get(group)?.value;
@@ -841,8 +845,8 @@ export class Orchestrator {
       const routingDecisions = this.router.getDecisions(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
       const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
       const usagePath = path.join(result.runDir, "usage.json");
-      const usageSummary = this.usage.summary({ runId });
-      writeFileSync(usagePath, `${JSON.stringify(usageSummary, null, 2)}\n`, "utf8");
+      const usageSummary = this.usage.summary({ runId,after:session.usageStart });
+      atomicWrite(usagePath, `${JSON.stringify(usageSummary, null, 2)}\n`);
       const metadata: OrchestratorMetadata = {
         schemaVersion: 1,
         runId,
@@ -852,7 +856,7 @@ export class Orchestrator {
         startedAt,
         endedAt: this.now().toISOString(),
         rolePolicies: this.rolePoliciesForMode("goal"),
-        gates: this.gates.history().filter(gate => gate.runId === runId),
+        gates: this.gates.history(session.gateStart).filter(gate => gate.runId === runId),
         usage: usageSummary,
         handoffs,
         routingDecisions,
@@ -1110,8 +1114,8 @@ export class Orchestrator {
       const routingDecisions = this.router.getDecisions(routingStart).filter(d => d.sessionId?.startsWith(runId + ":"));
       const routingPath = writeRunRoutingLog(result.runDir, routingDecisions);
       const usagePath = path.join(result.runDir, "usage.json");
-      const usageSummary = this.usage.summary({ runId });
-      writeFileSync(usagePath, `${JSON.stringify(usageSummary, null, 2)}\n`, "utf8");
+      const usageSummary = this.usage.summary({ runId,after:session.usageStart });
+      atomicWrite(usagePath, `${JSON.stringify(usageSummary, null, 2)}\n`);
       const metadata: OrchestratorMetadata = {
         schemaVersion: 1,
         runId,
@@ -1122,7 +1126,7 @@ export class Orchestrator {
         startedAt,
         endedAt: this.now().toISOString(),
         rolePolicies: this.rolePoliciesForMode("team"),
-        gates: this.gates.history().filter(gate => gate.runId === runId),
+        gates: this.gates.history(session.gateStart).filter(gate => gate.runId === runId),
         usage: usageSummary,
         handoffs,
         routingDecisions,

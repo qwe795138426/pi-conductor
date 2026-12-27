@@ -199,6 +199,41 @@ async function until(predicate:()=>boolean,signal:AbortSignal) {
   while(!predicate()) await delay(10,undefined,{signal});
 }
 
+for(const backend of ["portable","auto"] as const) test("an older provider waiter beats immediate reacquisition and releases its ticket: "+backend,{timeout:12000},async t=>{
+  const temp=makeTempDir();t.after(temp.cleanup);
+  const pool=new ResourceScheduler(temp.dir,{}, {backend});
+  const signal=AbortSignal.timeout(8000);
+  const release=await pool.providerSlot("p",1,signal);
+  const role="provider-"+createHash("sha256").update("p").digest("hex").slice(0,24);
+  const child=spawn(process.execPath,["--input-type=module","-e",`
+    import {ResourceScheduler} from ${JSON.stringify(new URL("../src/resources.ts",import.meta.url).href)};
+    const scheduler=new ResourceScheduler(process.argv[1],{},{backend:process.argv[2]});
+    const leave=await scheduler.providerSlot("p",1,AbortSignal.timeout(7000));
+    process.send("first");
+    await new Promise(resolve=>process.once("message",resolve));leave();process.disconnect();
+  `,temp.dir,backend],{stdio:["ignore","ignore","inherit","ipc"]});
+  const exit=once(child,"exit");
+  let late=false;
+  try {
+    const first=once(child,"message",{signal});
+    await until(()=>tickets(temp.dir,role).length===1,signal);
+    const cancelled=new AbortController();
+    const waiter=pool.providerSlot("p",1,cancelled.signal);
+    await until(()=>tickets(temp.dir,role).length===2,signal);
+    cancelled.abort();await assert.rejects(waiter);
+    release();
+    const again=pool.providerSlot("p",1,signal).then(leave=>{late=true;leave();});
+    assert.equal((await first)[0],"first");assert(!late);
+    child.send("release");await again;
+    assert.equal((await exit)[0],0);assert(late);
+    assert.deepEqual(tickets(temp.dir,role),[]);
+  } finally {
+    release();
+    if(child.exitCode===null&&!child.signalCode)child.kill("SIGKILL");
+    await exit;
+  }
+});
+
 // Each child submits a full backlog to both pools, but cannot finish even
 // one job until the test sends its exact token back over IPC.
 function contender(root:string,id:string,count:number,run=id,backend?:string) {

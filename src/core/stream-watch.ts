@@ -83,6 +83,10 @@ export function watchStreams(stream: StreamFn, retry: RetryConfig, limiter?: Rat
           if(finished) slot(); else leave=slot;
         }),signal);
         signal.throwIfAborted();
+        if(leave && limiter?.canDispatch?.(model.provider)===false) {
+          const stale=leave;leave=undefined;stale();
+          continue;
+        }
         if(limiter?.tryAcquire) {
           const wait=limiter.tryAcquire(model.provider,model.id,signal);
           if(wait>0) {

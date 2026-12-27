@@ -1096,6 +1096,8 @@ async function runLoop(ctx: EngineContext): Promise<void> {
     ) {
       const interrupted = ctx.state.tasks.find(task => task.status === "reviewing" && task.lastWorkerStatus === "done");
       if (interrupted) {
+        await approveExecution(ctx,interrupted.id);
+        if(ctx.state.status!=="running" || checkControl(ctx,"before resumed review")) return;
         const file = ctx.store.workerArtifactPath(interrupted.id, interrupted.workerAttempts);
         if (realpathSync(file) !== path.join(realpathSync(ctx.state.runDir), path.relative(ctx.state.runDir, file))) {
           throw new GoalStateError("Worker artifact outside run directory");
@@ -1373,8 +1375,8 @@ function verifyGoalRecovery(store: GoalStore, state: GoalState, options: ResumeG
   }
   const cannotExecute = state.tasks.length > 0 && taskGraphWaves(state.tasks).length > options.config.budgets.maxWaves;
   // A non-Git directory has no clean index: the verified content digest above is its baseline.
-  if (!cannotExecute && snapshot.head !== "no-git" && snapshot.dirty && state.tasks.some(t =>
-      t.status !== "completed" && t.status !== "reviewing" && !t.readOnly && !(options.anchor && retryableReview(t)))) {
+  if (!cannotExecute && snapshot.head !== "no-git" && snapshot.dirty && !reviewOnlyRecovery(state,options) &&
+      state.tasks.some(t=>t.status!=="completed" && t.status!=="reviewing" && !t.readOnly)) {
     throw new GoalStateError("dirty workspace cannot safely resume writable tasks");
   }
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync,symlinkSync,linkSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -308,6 +308,35 @@ test("approval gates enforce required kinds, record history, and support hooks",
   );
   assert.equal(fromConfig.requires("before_merge"), true);
   assert.equal((await fromConfig.request({ kind: "before_merge" })).approved, true);
+});
+
+test("same run id in separate checkouts cannot inherit earlier usage or approvals",async t=>{
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const config=configWith(c=>{c.orchestrator.gates.beforeExecution=true;c.orchestrator.gates.autoApprove=true;});
+  const host=new Orchestrator({config,cwd:tmp.dir,agentDir:tmp.dir});
+  for(const turns of [5,1]){
+    const cwd=path.join(tmp.dir,String(turns));mkdirSync(cwd);
+    const result=await host.runTeam({cwd,runId:"same",readOnly:true,tasks:[goalTask()],worker:async()=>({status:"done",turns})});
+    assert.equal(result.state.status,"complete",result.state.error);
+    const metadata=JSON.parse(readFileSync(path.join(result.runDir,"orchestrator.json"),"utf8"));
+    assert.equal(metadata.gates.length,1);assert.equal(metadata.usage.turns,turns);
+    const usage=JSON.parse(readFileSync(path.join(result.runDir,"usage.json"),"utf8"));
+    assert.equal(usage.turns,turns);
+  }
+});
+
+for(const link of ["hard","symbolic"])test("settlement never follows a "+link+" link supplied in place of usage.json",{skip:process.platform==="win32"},async t=>{
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const cwd=path.join(tmp.dir,"ws");mkdirSync(cwd);
+  const host=new Orchestrator({config:configWith(()=>{}),cwd,agentDir:tmp.dir});
+  const foreign=path.join(tmp.dir,"user");writeFileSync(foreign,"untouched");
+  await assert.rejects(host.runTeam({cwd,runId:"linked",readOnly:true,tasks:[goalTask()],worker:async request=>{
+    const file=path.join(request.artifactDir,"usage.json");
+    if(link==="hard")linkSync(foreign,file);else symlinkSync(foreign,file);
+    return {status:"done"};
+  }}),/symlink|Unsafe artifact/);
+  assert.equal(readFileSync(foreign,"utf8"),"untouched");
+  assert.deepEqual(host.listActiveRuns(),[]);
 });
 
 test("usage ledger accounts tokens/turns per role and model without cost fields", () => {

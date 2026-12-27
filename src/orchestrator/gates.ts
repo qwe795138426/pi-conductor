@@ -77,8 +77,10 @@ export class ApprovalGateManager {
     return [...kinds];
   }
 
-  history(): GateDecision[] {
-    return this.decisions.map((decision) => ({ ...decision }));
+  cursor(){return this.seq;}
+
+  history(after=0): GateDecision[] {
+    return this.decisions.filter(d=>Number(d.requestId.slice(5))>after).map((decision) => ({ ...decision }));
   }
 
   clearHistory(): void {

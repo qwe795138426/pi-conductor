@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { atomicWrite } from "../core/artifact-write.ts";
+import { assertCheckpointPath } from "../checkout-lock.ts";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import type { HandoffArtifact } from "./types.ts";
@@ -32,10 +34,12 @@ export class HandoffStore {
     this.handoffsDir = path.join(this.runDir, "handoffs");
     this.indexPath = path.join(this.handoffsDir, "index.json");
     this.now = options.now ?? (() => new Date());
+    assertCheckpointPath(this.runDir,this.indexPath);
     mkdirSync(this.handoffsDir, { recursive: true });
   }
 
   private nextSeq(): number {
+    assertCheckpointPath(this.runDir,this.indexPath);
     if (existsSync(this.indexPath)) {
       try {
         const parsed = JSON.parse(readFileSync(this.indexPath, "utf8")) as unknown;
@@ -76,9 +80,9 @@ export class HandoffStore {
       createdAt: input.createdAt ?? this.now().toISOString(),
       path: target,
     };
-    writeFileSync(target, `${JSON.stringify(artifact, null, 2)}\n`, "utf8");
+    atomicWrite(target, `${JSON.stringify(artifact, null, 2)}\n`);
     const index = this.list();
-    writeFileSync(this.indexPath, `${JSON.stringify(index, null, 2)}\n`, "utf8");
+    atomicWrite(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
     return artifact;
   }
 
@@ -90,6 +94,7 @@ export class HandoffStore {
     const artifacts: HandoffArtifact[] = [];
     for (const file of files) {
       try {
+        assertCheckpointPath(this.runDir,path.join(this.handoffsDir,file));
         const parsed = JSON.parse(readFileSync(path.join(this.handoffsDir, file), "utf8")) as HandoffArtifact;
         if (parsed && typeof parsed === "object") artifacts.push(parsed);
       } catch {

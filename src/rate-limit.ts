@@ -3,6 +3,7 @@ import type { ResourceScheduler } from "./resources.ts";
 import { sleepWithAbort } from "./retry.ts";
 
 interface ProviderGate {
+  admitted:number;
   active: number;
   limit: number;
   until: number;
@@ -26,7 +27,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   private gate(provider: string): ProviderGate {
     let gate = this.gates.get(provider);
     if (!gate) {
-      gate = {active:0, limit:this.config.maxConcurrentPerProvider ?? 3, until:0, successes:0, queue:[]};
+      gate = {admitted:0,active:0, limit:this.config.maxConcurrentPerProvider ?? 3, until:0, successes:0, queue:[]};
       this.gates.set(provider,gate);
     }
     return gate;
@@ -106,10 +107,12 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
         global(); global=undefined;
       }
       if (signal?.aborted) { global?.(); signal.throwIfAborted(); }
+      gate.admitted++;
       let released = false;
       return () => {
         if (released) return;
         released = true;
+        gate.admitted--;
         try { global?.(); } finally { local(); }
       };
     } catch (error) { local(); throw error; }
@@ -120,7 +123,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   canDispatch(provider:string):boolean {
     const gate=this.gate(provider);
     this.syncGate(provider,gate);
-    return gate.until<=this.now() && gate.active<=gate.limit;
+    return gate.until<=this.now() && gate.admitted<=gate.limit;
   }
 
   onConcurrencyLimit(provider: string, retryAfterMs = 0): void {
@@ -150,7 +153,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
 
   concurrencySnapshot() {
     return Object.fromEntries([...this.gates].map(([provider,g])=>[provider,
-      {active:g.active,queued:g.queue.length,limit:g.limit,nextAllowedAt:g.until}]));
+      {active:g.admitted,queued:g.queue.length+g.active-g.admitted,limit:g.limit,nextAllowedAt:g.until}]));
   }
   private readonly now: () => number;
 

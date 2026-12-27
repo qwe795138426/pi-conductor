@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { atomicWrite } from "../core/artifact-write.ts";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -149,7 +150,7 @@ export function listRuns(options: ListRunsOptions = {}): RunSummary[] {
 export function writeOrchestratorMetadata(runDir: string, metadata: OrchestratorMetadata): string {
   mkdirSync(runDir, { recursive: true });
   const target = path.join(runDir, "orchestrator.json");
-  writeFileSync(target, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+  atomicWrite(target, `${JSON.stringify(metadata, null, 2)}\n`);
   return target;
 }
 
@@ -167,10 +168,9 @@ export function writeRunRoutingLog(runDir: string, decisions: readonly RoutingDe
   if (decisions.length === 0) return undefined;
   mkdirSync(runDir, { recursive: true });
   const target = path.join(runDir, "routing.jsonl");
-  writeFileSync(
+  atomicWrite(
     target,
     `${decisions.map((decision) => JSON.stringify({ type: "decision", ...decision })).join("\n")}\n`,
-    "utf8",
   );
   return target;
 }

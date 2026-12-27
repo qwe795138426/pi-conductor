@@ -78,6 +78,7 @@ function addTotals(target: UsageTotals, record: UsageRecord): void {
 }
 
 export interface UsageFilter {
+  after?:number;
   runId?: string;
   role?: string;
   model?: string;
@@ -132,8 +133,24 @@ export class UsageLedger {
     });
   }
 
+  cursor(){return this.seq;}
+
+  // Persisted per-run summaries are authoritative; do not grow the live ledger
+  // forever. Only trim finished invocations, never active peers.
+  trim(active:ReadonlySet<string>,limit=4096) {
+    if(this.records.length<=limit) return;
+    let excess=this.records.length-limit;
+    let kept=0;
+    for(const record of this.records) {
+      if(excess>0 && !active.has(record.runId??"")) {excess--;continue;}
+      this.records[kept++]=record;
+    }
+    this.records.length=kept;
+  }
+
   list(filter: UsageFilter = {}): UsageRecord[] {
     return this.records
+      .filter(record=>filter.after===undefined || Number(record.id.slice(6))>filter.after)
       .filter((record) => !filter.runId || record.runId === filter.runId)
       .filter((record) => !filter.role || record.role === filter.role)
       .filter((record) => !filter.model || record.model === filter.model)
@@ -143,8 +160,8 @@ export class UsageLedger {
   summary(filter: UsageFilter = {}): UsageSummary {
     const records = this.list(filter);
     const totals = emptyTotals();
-    const byRole: Record<string, UsageTotals> = {};
-    const byModel: Record<string, UsageTotals> = {};
+    const byRole: Record<string, UsageTotals> = Object.create(null);
+    const byModel: Record<string, UsageTotals> = Object.create(null);
     for (const record of records) {
       addTotals(totals, record);
       const roleKey = record.role ?? "unknown";

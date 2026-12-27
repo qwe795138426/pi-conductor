@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync, readFileSync } from "node:fs";
+import { atomicWrite } from "../core/artifact-write.ts";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { trackIntermediate } from "../intermediates.ts";
 import { assertCheckpointPath, workspaceIdentity, workspaceSnapshot, type WorkspaceIdentity, type WorkspaceSnapshot } from "../checkout-lock.ts";
@@ -295,22 +296,6 @@ export function validateGoalState(value: unknown): GoalState {
   return value as unknown as GoalState;
 }
 
-function atomicWrite(filePath: string, content: string): void {
-  assertCheckpointPath(path.dirname(filePath), filePath);
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-  try {
-    writeFileSync(tmp, content, {encoding:"utf8", flag:"wx", mode:0o600});
-    renameSync(tmp, filePath);
-  } catch (error) {
-    try {
-      if (existsSync(tmp)) unlinkSync(tmp);
-    } catch {
-      // best-effort cleanup of the temporary checkpoint file
-    }
-    throw error;
-  }
-}
 
 function sanitizeTaskId(taskId: string): string {
   const cleaned = taskId

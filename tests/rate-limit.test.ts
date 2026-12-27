@@ -91,6 +91,27 @@ test("five workers share FIFO provider slots and a gateway rejection shrinks the
   assert.equal(classifyFailure("Concurrency limit exceeded for user").code,"rate_limit");
 });
 
+test("a contender waiting for a shared stream slot is not an active stream after shrink",async t=>{
+  const {ResourceScheduler}=await import("../src/resources.ts");
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const pool=new ResourceScheduler(tmp.dir);
+  const limiter=new AdaptiveRateLimiter({maxConcurrentPerProvider:2,default:{rpm:1}},()=>1000,pool);
+  const held=await pool.providerSlot("p",2);
+  const held2=await pool.providerSlot("p",2);
+  const signal=AbortSignal.timeout(6000);
+  const waiting=[limiter.enterProvider("p",signal),limiter.enterProvider("p",signal)];
+  pool.window("stream:p",{limit:1,until:0,successes:0},s=>{s.limit=1;});
+  held();held2();
+  const first=await Promise.race(waiting);
+  assert.equal(limiter.concurrencySnapshot().p.active,1);
+  assert.equal(limiter.concurrencySnapshot().p.queued,1);
+  assert(limiter.canDispatch("p"));
+  assert.equal(limiter.tryAcquire("p","a"),0);
+  first();
+  for(const done of await Promise.all(waiting)) done();
+  assert.equal(limiter.concurrencySnapshot().p.active,0);
+});
+
 test("queued calls honor backoff received after queuing", async () => {
   const limiter = new AdaptiveRateLimiter({providers:{p:{rpm:3000}}});
   await limiter.acquire("p","fast");

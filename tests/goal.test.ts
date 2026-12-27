@@ -1348,7 +1348,7 @@ for (const recover of [resumeGoal,continueGoal]) test(recover.name + " resumes r
   } finally {temp.cleanup();}
 });
 
-for(const variant of ["pass","reject","during","before"] as const) test("verified dirty Goal continues review without replay: "+variant,async t=>{
+for(const variant of ["pass","reject","during","before","dependent","denied"] as const) test("verified dirty Goal continues review without replay: "+variant,async t=>{
   const repo=createTempGitRepo();t.after(repo.cleanup);
   const config=configWith(c=>{c.retry.enabled=false;});
   const runId="review-proof",policy={commit:false,pool:["offline/*"]};
@@ -1356,7 +1356,8 @@ for(const variant of ["pass","reject","during","before"] as const) test("verifie
   const args={cwd:repo.repo,runId,config,goal:"review interrupted",anchor};
   let writes=0,reviews=0;
   const {runners}=fakeRunners({
-    planner:async()=>({tasks:[task({predictedFiles:["feature.txt"]})]}),
+    planner:async()=>({tasks:[task({predictedFiles:["feature.txt"]}),
+      ...(variant==="dependent"?[task({id:"T2",dependencies:["T1"]})]:[])]}),
     worker:async()=>{writes++;repo.write("feature.txt","original");return {status:"done",summary:"written",turns:2};},
     reviewer:async req=>{
       if(++reviews===1) {
@@ -1383,11 +1384,17 @@ for(const variant of ["pass","reject","during","before"] as const) test("verifie
     writeFileSync(initial.statePath,JSON.stringify({...JSON.parse(saved),totalTurns:99}));
     await assert.rejects(continueGoal(retry),/private Goal checkpoint anchor/);
     writeFileSync(initial.statePath,saved);
-    const result=await continueGoal(retry);
+    const result=await continueGoal({...retry,approvalGate:async()=>({approved:variant!=="denied"})});
     assert.equal(result.state.status,variant==="pass"?"complete":"blocked",result.state.error);
-    assert.equal(reviews,2);
-    assert(result.state.tasks[0].turns>=4);
-    assert.match(readFileSync(initial.eventsPath,"utf8"),/review_resumed/);
+    assert.equal(reviews,variant==="denied"?1:2);
+    if(variant!=="denied") {
+      assert(result.state.tasks[0].turns>=4);
+      assert.match(readFileSync(initial.eventsPath,"utf8"),/review_resumed/);
+    } else assert.match(readFileSync(initial.eventsPath,"utf8"),/approval_gate_denied/);
+    if(variant==="dependent"){
+      assert.equal(result.state.tasks[0].status,"completed");
+      assert.equal(result.state.tasks[1].workerAttempts,0);
+    }
   }
   assert.equal(writes,1);
   assert.equal(repo.read("feature.txt"),variant==="before"||variant==="during"?"unrelated":"original");
