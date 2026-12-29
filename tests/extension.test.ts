@@ -8,7 +8,7 @@ import { defaultConfig } from "../src/config.ts";
 import { createGoalState } from "../src/goal/store.ts";
 import { GoalController } from "../src/goal/types.ts";
 import piConductor from "../src/index.ts";
-import { createOrchestrator } from "../src/orchestrator/orchestrator.ts";
+import { createOrchestrator, Orchestrator } from "../src/orchestrator/orchestrator.ts";
 import type { OrchestratorGoalOptions, OrchestratorTeamOptions } from "../src/orchestrator/types.ts";
 import type { TeamState } from "../src/team/types.ts";
 import type { RunProgressUpdate } from "../src/types.ts";
@@ -670,6 +670,148 @@ test("headless pi -e loads the package, virtual models, and conductor command wi
     assert.ok(conductor, "expected /conductor command registered");
     assert.match(conductor.description ?? "", /orchestration|status|routing|runs/i);
   } finally {
+    temp.cleanup();
+  }
+});
+
+
+test("background wait is not blocked by a full project scope cache", async () => {
+  const temp=makeTempDir();
+  const host=path.join(temp.dir,"host");
+  const observer=path.join(temp.dir,"observer");
+  mkdirSync(host);
+  mkdirSync(observer);
+  const owner=createOrchestrator({cwd:host,agentDir:path.join(temp.dir,"agent"),config:defaultConfig()});
+  const {pi,tools,handlers}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  const ctx={...createFakeCtx(host,[]),hasUI:false};
+  type Call = (...args:unknown[])=>Promise<{isError?:boolean; details:Record<string,unknown>}>
+  const call=(name:string,params:Record<string,unknown>)=>(tools.get("conductor_"+name)!.execute as Call)(name,params,undefined,undefined,ctx);
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  const originalRunGoal=Orchestrator.prototype.runGoal;
+  // Keep every admitted project scope pinned until the waiting call returns.
+  // The real registered tools and scope admission logic still execute.
+  Orchestrator.prototype.runGoal=async function(options) {
+    await gate;
+    const cwd=options.cwd!;
+    const runId=options.runId!;
+    const runDir=path.join(cwd,runId);
+    const state=createGoalState({config:defaultConfig(),goal:options.goal,cwd,runId});
+    state.status="complete";
+    state.phase="complete";
+    return {
+      state,runDir,statePath:path.join(runDir,"state.json"),tasksPath:path.join(runDir,"tasks.json"),
+      todoPath:path.join(runDir,"todo.md"),eventsPath:path.join(runDir,"events.jsonl"),reportPath:path.join(runDir,"report.md"),
+    };
+  };
+  const handles:Array<{cwd:string;runId:string}>=[];
+  try {
+    await handlers.get("session_start")![0]({},ctx);
+    for(let i=0;i<24;i++) {
+      const cwd=path.join(temp.dir,"project-"+i);
+      mkdirSync(cwd);
+      const result=await call("goal",{cwd,goal:"inspect",runId:"same-id",background:true});
+      assert.equal(result.isError,undefined,String(result.details.error));
+      handles.push({cwd:String(result.details.cwd),runId:String(result.details.runId)});
+    }
+    // A 25th execution still cannot allocate another active scope.
+    const overCapacity=await call("goal",{cwd:observer,goal:"inspect",runId:"extra",background:true});
+    assert.equal(overCapacity.isError,true);
+    assert.match(String(overCapacity.details.error),/Too many active project scopes/);
+
+    const hostPoll=await call("wait",{runs:[handles[0]],mode:"any",timeoutMs:0});
+    assert.equal(hostPoll.details.matched,false);
+    const poll=await call("wait",{cwd:observer,runs:handles,mode:"any",timeoutMs:0});
+    assert.equal(poll.isError,undefined,String(poll.details.error));
+    assert.equal(poll.details.cwd,realpathSync(observer));
+    assert.equal(poll.details.matched,false);
+    assert.equal((poll.details.runs as unknown[]).length,24);
+
+    finish();
+    const done=await call("wait",{cwd:observer,runs:handles,mode:"all",timeoutMs:1000});
+    assert.equal(done.isError,undefined,String(done.details.error));
+    assert.equal(done.details.matched,true);
+    const results=done.details.runs as Array<{cwd:string;runId:string;result:{details:Record<string,unknown>}}>;
+    assert.deepEqual(results.map(r=>[r.cwd,r.runId,r.result.details.status]),
+      handles.map(h=>[h.cwd,h.runId,"complete"]));
+  } finally {
+    finish();
+    if(handles.length) await call("wait",{runs:handles,mode:"all",timeoutMs:1000});
+    Orchestrator.prototype.runGoal=originalRunGoal;
+    await handlers.get("session_shutdown")![0]({},ctx);
+    temp.cleanup();
+  }
+});
+
+test("background wait does not pin an otherwise idle host's project policy", async () => {
+  const temp=makeTempDir();
+  const host=path.join(temp.dir,"host");
+  const leaf=path.join(temp.dir,"leaf");
+  const observer=path.join(temp.dir,"observer");
+  mkdirSync(path.join(host,".pi"),{recursive:true});
+  mkdirSync(leaf);
+  mkdirSync(observer);
+  const policy=path.join(host,".pi","pi-conductor.json");
+  writeFileSync(policy,JSON.stringify({routing:{recordDecisions:true}}));
+  const owner=createOrchestrator({cwd:host,agentDir:path.join(temp.dir,"agent"),config:defaultConfig()});
+  const {pi,tools,handlers,commands}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  const calls:FakeUiCall[]=[];
+  const ctx={...createFakeCtx(host,calls),hasUI:false};
+  type Call = (...args:unknown[])=>Promise<{isError?:boolean; details:Record<string,unknown>}>;
+  const call=(name:string,params:Record<string,unknown>)=>(tools.get("conductor_"+name)!.execute as Call)(name,params,undefined,undefined,ctx);
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  const originalRunGoal=Orchestrator.prototype.runGoal;
+  let hostRecordDecisions:boolean|undefined;
+  Orchestrator.prototype.runGoal=async function(options) {
+    const cwd=options.cwd!;
+    const runId=options.runId!;
+    if(cwd===realpathSync(leaf)) await gate;
+    if(cwd===realpathSync(host)) hostRecordDecisions=this.getConfig().routing.recordDecisions;
+    const runDir=path.join(cwd,runId);
+    const state=createGoalState({config:defaultConfig(),goal:options.goal,cwd,runId});
+    state.status="complete";
+    state.phase="complete";
+    return {
+      state,runDir,statePath:path.join(runDir,"state.json"),tasksPath:path.join(runDir,"tasks.json"),
+      todoPath:path.join(runDir,"todo.md"),eventsPath:path.join(runDir,"events.jsonl"),reportPath:path.join(runDir,"report.md"),
+    };
+  };
+  let waiting:ReturnType<typeof call>|undefined;
+  try {
+    await handlers.get("session_start")![0]({},ctx);
+    assert.equal(owner.getConfig().routing.recordDecisions,true);
+    const accepted=await call("goal",{cwd:leaf,goal:"leaf",runId:"leaf",background:true});
+    assert.equal(accepted.isError,undefined,String(accepted.details.error));
+    const handle={cwd:String(accepted.details.cwd),runId:String(accepted.details.runId)};
+    waiting=call("wait",{cwd:observer,runs:[handle],mode:"all",timeoutMs:5000});
+
+    writeFileSync(policy,JSON.stringify({routing:{recordDecisions:false}}));
+    // The real external execution still prevents a global reload.
+    await commands.get("conductor")!.handler("reload",ctx);
+    assert.match(calls.at(-1)?.message ?? "",/Cannot switch project configurations during active runs/);
+
+    // But observing the leaf cannot pin a separate, idle host's policy.
+    const launched=await call("goal",{cwd:host,goal:"inspect updated policy",runId:"host"});
+    assert.equal(launched.isError,undefined,String(launched.details.error));
+    assert.equal(launched.details.status,"complete");
+    assert.equal(hostRecordDecisions,false);
+    assert.equal(owner.getConfig().routing.recordDecisions,false);
+
+    finish();
+    const result=await waiting;
+    assert.equal(result.isError,undefined,String(result.details.error));
+    assert.equal(result.details.matched,true);
+    // Once the real run settles, global config reload works as before.
+    await commands.get("conductor")!.handler("reload",ctx);
+    assert.match(calls.at(-1)?.message ?? "",/Project configuration reloaded/);
+  } finally {
+    finish();
+    if(waiting) await waiting;
+    Orchestrator.prototype.runGoal=originalRunGoal;
+    await handlers.get("session_shutdown")![0]({},ctx);
     temp.cleanup();
   }
 });

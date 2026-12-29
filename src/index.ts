@@ -360,8 +360,12 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         const resume=action==="resume" && params.cwd===undefined;
         const target=typeof params.runId==="string" ? params.runId.trim() : "";
         const disk=["continue","resume-team","continue-team"].includes(action);
-        const scope=scopeFor(cwd,ctx,disk || resume || ["conductor_team","conductor_goal"].includes(definition.name),
-          resume ? target : undefined);
+        // Wait observes host-owned handles, not a project's execution policy.
+        // Do not allocate or pin an unrelated scope just to collect results.
+        const observeOnly=definition.name==="conductor_wait";
+        const scope=observeOnly ? {owner:orchestrator,state:loadedState} :
+          scopeFor(cwd,ctx,disk || resume || ["conductor_team","conductor_goal"].includes(definition.name),
+            resume ? target : undefined);
         const {owner}=scope;
         const diagnostic=["conductor_doctor","conductor_status","conductor_runs","conductor_wait"].includes(definition.name);
         const liveControl=definition.name==="conductor_control" && !disk && (!resume || owner.getActiveRun(target || undefined));
@@ -370,8 +374,11 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         const detach = params.background === true && ["conductor_goal","conductor_team"].includes(definition.name);
         // A detached run still pins the exact project scope until its real
         // execution settles, including the time before openRun registers it.
-        pending.set(owner,(pending.get(owner) ?? 0)+1);
+        // A wait references the background registry only. Real jobs still
+        // hold their own pending or active-run entry throughout execution.
+        if(!observeOnly) pending.set(owner,(pending.get(owner) ?? 0)+1);
         const release = () => {
+          if(observeOnly) return;
           const count=pending.get(owner)!-1;
           if(count) pending.set(owner,count); else pending.delete(owner);
         };
