@@ -250,20 +250,13 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   }
   attach(orchestrator);
 
-  function readLatestRunState(): { mode: "goal" | "team"; state: GoalState | TeamState } | undefined {
-    const latest = orchestrator.listRuns(1)[0];
-    if (!latest) return undefined;
-    try {
-      const raw = JSON.parse(readFileSync(latest.statePath, "utf8")) as Record<string, unknown>;
-      if (latest.mode === "goal" && typeof raw.goal === "string") return { mode: "goal", state: raw as unknown as GoalState };
-      if (latest.mode === "team" && Array.isArray(raw.waves)) return { mode: "team", state: raw as unknown as TeamState };
-    } catch {
-      return undefined;
-    }
-    return undefined;
+  function readHostRuns(limit: number, cwd = orchestrator.cwd) {
+    let state: Record<string, unknown> | undefined;
+    const runs = orchestrator.listRuns(limit, { cwd, onLatestState: raw => { state = raw; } });
+    return { runs, state };
   }
 
-  function buildSnapshot(): TuiSnapshot {
+  function buildSnapshot({ runs, state }: ReturnType<typeof readHostRuns>): TuiSnapshot {
     const usage = orchestrator.getUsage().summary();
     const activeRuns = orchestrator.listActiveRuns().map((run) => ({
       runId: run.runId,
@@ -272,15 +265,15 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       cancelled: run.controller.isCancelled(),
     }));
     const routingDecisions = orchestrator.getRecentRoutingDecisions(5);
-    const latest = readLatestRunState();
+    const mode = runs[0]?.mode;
     const extras: Partial<TuiSnapshot> = {
       activeRuns,
       usage,
       routingDecisions,
       model: activeCtx?.model ? `${activeCtx.model.provider ?? "?"}/${activeCtx.model.id ?? "?"}` : undefined,
     };
-    if (latest?.mode === "goal") return snapshotFromGoalState(latest.state as GoalState, extras);
-    if (latest?.mode === "team") return snapshotFromTeamState(latest.state as TeamState, extras);
+    if (mode === "goal" && state) return snapshotFromGoalState(state as unknown as GoalState, extras);
+    if (mode === "team" && state) return snapshotFromTeamState(state as unknown as TeamState, extras);
     return {
       title: "pi-conductor",
       tasks: [],
@@ -291,8 +284,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     };
   }
 
-  function refreshWidget(): void {
-    const snapshot = buildSnapshot();
+  function refreshWidget(observation = readHostRuns(1)): void {
+    const snapshot = buildSnapshot(observation);
     if (!dashboard) {
       dashboard = new ConductorDashboard({ snapshot, controller: orchestrator });
     } else {
@@ -303,6 +296,18 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
     } else if (activeCtx?.ui?.setWidget) {
       widget = createConductorWidget(activeCtx.ui, snapshot);
     }
+  }
+
+  function hostObservation(owner: Orchestrator, cwd: string) {
+    if (owner !== orchestrator) return undefined;
+    if (cwd !== owner.cwd) {
+      if (canonical(cwd) !== canonical(owner.cwd)) return undefined;
+      // listRuns resolves relative roots before following symlinks. A parent
+      // like ../history can differ even when both cwd paths name one project.
+      const root = owner.artifactRoot ?? owner.getConfig().artifacts.root;
+      if (canonical(path.resolve(cwd, root)) !== canonical(path.resolve(owner.cwd, root))) return undefined;
+    }
+    return readHostRuns(8, cwd);
   }
 
   type Scope={owner:Orchestrator; state:typeof loadedState};
@@ -1056,7 +1061,6 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       async execute({owner:orchestrator,state}, _toolCallId, params, _signal, _onUpdate, ctx) {
         if (ctx) setActiveContext(ctx);
         try {
-          refreshWidget();
           const runId = typeof params.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
           const active = orchestrator.getActiveRun(runId);
           const cwd = toolCwd(ctx, params.cwd ?? active?.cwd);
@@ -1064,7 +1068,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           // Text and structured output describe the same observation, even
           // if another process publishes a new checkpoint during the call.
           const background = backgroundRuns.list(canonical(cwd),runId);
-          const recentRuns = orchestrator.listRuns(8, {cwd});
+          const host = hostObservation(orchestrator, cwd);
+          refreshWidget(host);
+          const recentRuns = host?.runs ?? orchestrator.listRuns(8, {cwd});
           const lines = [
             ...recentWork,
             ...background.map(job=>`background ${job.mode} ${job.runId}: ${job.status}`),
