@@ -59,8 +59,9 @@ pi install ./pi-conductor
 
 ### LLM 工具
 
-- `conductor_goal`：参数 `{ goal, acceptanceCriteria?, runId?, commit?, maxDurationMs?, taskTimeoutMs? }`，运行 goal 模式。
-- `conductor_team`：参数 `{ tasks: TeamTask[], runId?, baseRef?, maxConcurrency?, worktrees?, autoCommit?, taskTimeoutMs? }`，运行 team 模式。
+- `conductor_goal`：参数 `{ goal, acceptanceCriteria?, runId?, commit?, maxDurationMs?, taskTimeoutMs?, background? }`，运行 goal 模式。
+- `conductor_team`：参数 `{ tasks: TeamTask[], runId?, baseRef?, maxConcurrency?, worktrees?, autoCommit?, taskTimeoutMs?, background? }`，运行 team 模式。
+- `conductor_wait`：参数 `{ runs: { cwd: string, runId: string }[], mode?: "any" | "all", timeoutMs? }`，获取本宿主后台运行的独立结果；默认等待任意一个完成，默认超时 30 秒（0 为立即查询，最大 300 秒）。
 - `conductor_status`：参数 `{ runId? }`，返回活跃/最近 run、用量、路由日志路径等状态。
 - `conductor_runs`：参数 `{ limit? }`，列出最近 goal/team run 及产物路径。
 - `conductor_doctor` 显示工作目录、Git、锁后端（`flock+portable` 或 `portable`）、模型池和注册表状态。它不会发起推理请求，也不会探测远程服务或 MCP 连通性。
@@ -126,11 +127,37 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 
 ### 长任务进度与取消
 
-`conductor_goal` / `conductor_team` 的 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：
+默认 `conductor_goal` / `conductor_team` 等执行完毕才返回。CodeMode 若需要调度多个互相独立的任务，可将两者显式设为 `background:true`，正常 await 启动调用，取得 run ID 后结束本次脚本；后续用 `conductor_wait({runs:[{cwd,runId}],mode:"any"})` 获取首个完成结果，之后只等待尚未收取的 ID。`mode:"all"` 等待全部、`timeoutMs:0` 只查询。取消等待不取消已接受的任务；需要终止时显式使用 `conductor_control` 的 cancel 和对应 cwd/runId。可同时等待来自不同工作区的句柄，写任务不可共享同一正在写入的工作区；原有工作区锁、预算、模型限流、审查和提交策略不变。后台句柄属于当前宿主会话，关闭宿主会取消工作；最近完成结果内存保留 64 条，重启或超出缓存请用 `conductor_runs` 查看磁盘记录。普通输入不再被后台任务自动截获，仍可显式 steer。
+
+CodeMode 的普通扩展工具返回文本，所以后台启动与等待结果都是可直接 `JSON.parse` 的 JSON 文本；`cwd` 是启动时已规范化的目标目录，后续传回这个值即可，不应根据当前 shell 目录推断。示例（将目录替换为两个实际存在、互不冲突的工作区）：
+
+```js
+const outcomes = await Promise.allSettled([
+  tools.conductor_goal({cwd:"/path/project-a", goal:"检查并修复已确认的解析错误", background:true}).then(JSON.parse),
+  tools.conductor_goal({cwd:"/path/project-b", goal:"检查并修复已确认的缓存错误", background:true}).then(JSON.parse),
+]);
+const runs = outcomes.filter(x=>x.status==="fulfilled").map(({value:{cwd,runId}})=>({cwd,runId}));
+store("conductor-pending", runs);
+return outcomes;
+```
+
+下一次 CodeMode 调用，使用已保存的句柄：
+
+```js
+const runs = load("conductor-pending") ?? [];
+if (!runs.length) return "没有待收取的运行";
+const result = JSON.parse(await tools.conductor_wait({runs, mode:"any", timeoutMs:30000}));
+store("conductor-pending", result.runs.filter(x=>x.status!=="finished").map(({cwd,runId})=>({cwd,runId})));
+return result;
+```
+
+这会收取已经完成的任务，同时允许长任务继续；不要把已完成句柄重复放入下一次等待。若启动失败或宿主已更换，请查看已保存的句柄、`conductor_status` 或 `conductor_runs`，不要盲目重新提交。
+
+`conductor_goal` / `conductor_team` 的同步 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：
 
 - **取消**：传入的 `AbortSignal` 会经 `orchestrator.runGoal()` / `runTeam()` 进入 goal/team engine；engine 在规划、worker、review、merge 等 checkpoint 检查取消，默认 session runner 还会在 prompt 进行中监听 `abort`、立即停止并 dispose 会话。goal/task state 会持久化为 `cancelled`，team 会清理 worktree/分支。自定义 runner 若完全忽略 signal，engine 会先返回，但无法强制终止其后台 promise。
 - **进度**：引擎生命周期事件映射为安全、有界的 `RunProgressUpdate`（phase/status、task/wave、completed/total 等计数），再经 `src/progress.ts` 的 leading/trailing 节流器输出到 `onUpdate`（默认 250ms，收尾 flush）。运行期间每 5 秒发送 `heartbeat`，内容由最近进程/会话活动、最近模型响应时间和最近阶段/任务自动计算（例如 `running 30s · last activity 2s ago · last model reply 5s ago · task T1`），因此即使模型单次响应很久也能判断是否还活着。每次工具更新只发送一行（最多 240 字符），不附带历史列表。心跳仅显示当前计时、活动和任务标识。使用 `conductor_status` 或 `/conductor status` 查看最近 5 条工作记录。模型错误记录状态码和分类，不作为有效回复。运行期间可在工作区执行 `tail -f tmp/pi-conductor/<runId>/work.log` 查看完整记录（使用自定义运行目录时替换路径）。记录包括阶段、任务、角色、工具调用与结果状态，不保存工具参数、输出、消息正文和心跳。求助及正式消息可包含正文，切勿在消息中发送凭据；`Bearer` token、API key/token/secret/password 等常见形态会被替换为 `[redacted]`。没有 `onUpdate`/`ctx.ui` 时安全降级为 no-op。
-- **运行中追加需求**：仅有一个活跃 goal/team 时，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
+- **运行中追加需求**：仅有一个同步活跃 goal/team 时，普通用户输入会被 `input` 事件拦截并作为 steering 排入当前 run（不等待长工具结束）；slash 命令仍按原流程处理。`/conductor steer` 和 `conductor_control` 的 `steer` 也可用。
 - `/conductor goal` 与 `/conductor team` 也会转发 `ctx.signal`，cwd 解析规则见下节 Paseo/headless。
 
 ### 1.0.0：任务监督与最近运行

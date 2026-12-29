@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -79,6 +79,7 @@ test("extension entry registers virtual models, commands, tools and loads headle
     assert.ok(tools.has("conductor_goal"));
     assert.ok(tools.has("conductor_team"));
     assert.ok(tools.has("conductor_status"));
+    assert.ok(tools.has("conductor_wait"));
     assert.ok(tools.has("conductor_runs"));
     assert.ok(tools.has("conductor_control"));
     for (const tool of tools.values()) {
@@ -562,6 +563,64 @@ test("conductor_goal and conductor_team tools wire throttled progress and signal
     assert.equal(teamCancelled.details.status, "cancelled");
     assert.match(teamCancelled.content[0].text, /team cancelled/);
     assert.ok(teamCancelUpdates.length > 0);
+
+    // Run the real registered tool facade with a fast Goal and a held Team.
+    // Model engines above are deterministic fakes; no provider is contacted.
+    const waitTool = tools.get("conductor_wait")!;
+    const launchAbort = new AbortController();
+    let finishSlow!: () => void;
+    const slow = new Promise<void>(resolve=>{finishSlow=resolve;});
+    let markSlowStarted!: () => void;
+    const slowStarted = new Promise<void>(resolve=>{markSlowStarted=resolve;});
+    const originalTeam = orchestrator.runTeam.bind(orchestrator);
+    const observed: {signal?: AbortSignal} = {};
+    orchestrator.runTeam = async (options) => {
+      if (options.runId === "background-slow") {
+        observed.signal = options.signal;
+        markSlowStarted();
+        await slow;
+      }
+      return originalTeam(options);
+    };
+    try {
+      const launches = await Promise.all([
+        (goalTool.execute as ToolExec)("background-fast", { goal: "fast", runId: "background-fast", background: true }, launchAbort.signal, undefined, headlessCtx),
+        (teamTool.execute as ToolExec)("background-slow", { tasks: [{ id: "T1", title: "Task", acceptanceCriteria: ["ok"] }], runId: "background-slow", background: true }, launchAbort.signal, undefined, headlessCtx),
+      ]);
+      const handles = launches.map(result => JSON.parse(result.content[0].text));
+      assert.deepEqual(handles, launches.map(result => result.details));
+      assert.deepEqual(handles, [
+        { cwd: realpathSync(temp.dir), runId: "background-fast", mode: "goal", status: "submitted", background: true },
+        { cwd: realpathSync(temp.dir), runId: "background-slow", mode: "team", status: "submitted", background: true },
+      ]);
+      await slowStarted;
+      launchAbort.abort(new Error("CodeMode script ended"));
+      assert.equal(observed.signal?.aborted, false);
+      const runs = handles.map(({cwd,runId})=>({cwd,runId}));
+      const first = await (waitTool.execute as ToolExec)("wait-any", { runs, mode: "any", timeoutMs: 1000 }, undefined, undefined, headlessCtx);
+      const firstValue = JSON.parse(first.content[0].text);
+      assert.equal(firstValue.runs[0].result.details.status, "complete");
+      assert.equal(firstValue.runs[1].status, "running");
+
+      const waitAbort = new AbortController();
+      const waiting = (waitTool.execute as ToolExec)("wait-cancel", { runs: [runs[1]], mode: "all", timeoutMs: 1000 }, waitAbort.signal, undefined, headlessCtx);
+      waitAbort.abort(new Error("Only cancel this wait"));
+      assert.equal((await waiting).isError, true);
+      assert.equal(observed.signal?.aborted, false);
+
+      const beforeRecovery = capturedTeam.length;
+      const badRecovery = await (teamTool.execute as ToolExec)("bad-recovery", { tasks: [], recoverInterrupted: true, readOnly: true, background: true }, undefined, undefined, headlessCtx);
+      assert.equal(badRecovery.isError, true);
+      assert.match(badRecovery.content[0].text, /Interrupted recovery requires a named/);
+      assert.equal(capturedTeam.length, beforeRecovery);
+
+      finishSlow();
+      const last = await (waitTool.execute as ToolExec)("wait-all", { runs: [runs[1]], mode: "all", timeoutMs: 1000 }, undefined, undefined, headlessCtx);
+      assert.equal(JSON.parse(last.content[0].text).runs[0].result.details.status, "complete");
+    } finally {
+      // Unblock the synthetic runner even if a preceding assertion fails.
+      finishSlow();
+    }
 
     const sessionShutdown = handlers.get("session_shutdown") ?? [];
     await sessionShutdown[0]({}, headlessCtx);
