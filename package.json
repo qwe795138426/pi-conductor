@@ -52,12 +52,12 @@
     ]
   },
   "dependencies": {
-    "@earendil-works/pi-mcp": "1.10.0"
+    "@earendil-works/pi-mcp": "1.12.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-ai": "^1.12.0",
+    "@earendil-works/pi-coding-agent": "^1.12.0",
+    "@earendil-works/pi-tui": "^1.12.0",
     "typebox": "*"
   },
   "devDependencies": {
