@@ -1221,8 +1221,8 @@ export class Orchestrator {
     return readRoutingLog(this.routingLogPath, limit);
   }
 
-  formatStatusLines(options: { runLimit?: number; routingLimit?: number; cwd?: string } = {}): string[] {
-    const runs = this.listRuns(options.runLimit ?? 5, {cwd:options.cwd});
+  formatStatusLines(options: { runLimit?: number; routingLimit?: number; cwd?: string; runs?: readonly RunSummary[] } = {}): string[] {
+    const runs = options.runs ?? this.listRuns(options.runLimit ?? 5, {cwd:options.cwd});
     const decisions = this.getRecentRoutingDecisions(options.routingLimit ?? 5);
     const usage = this.usage.summary();
     const active = this.listActiveRuns();
