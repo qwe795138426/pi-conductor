@@ -34,7 +34,7 @@ goal-task loops, team/swarm parallelism, and workflow orchestration.
 - Do not modify `~/.pi/agent/settings.json` automatically.
 - Do not rely on model `cost` fields for selection.
 - Keep dependencies minimal; use Node built-ins and Pi SDK APIs where possible.
-- Must work with Pi 1.10.0 and be installable as a local Pi package.
+- Must work with Pi 1.12.0 or a compatible newer 1.x release and be installable as a local Pi package.
 
 ## Package layout
 

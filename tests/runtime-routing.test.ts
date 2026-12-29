@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import path from "node:path";
+import { createAssistantMessageEventStream, type Model, type Api } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { defaultConfig } from "../src/config.ts";
 import { AdaptiveModelRouter } from "../src/model-router.ts";
@@ -101,6 +102,44 @@ test("Pi SDK creates an isolated session on the same host runtime without a prom
       assert.ok(!worker.session.getActiveToolNames?.().includes("bash"));
     } finally { await worker.dispose(); }
   } finally { temp.cleanup(); }
+});
+
+test("disposing one real SDK worker keeps the shared runtime and its peer usable", async t => {
+  const temp = makeTempDir();
+  t.after(temp.cleanup);
+  const runtime = await ModelRuntime.create({authPath:path.join(temp.dir,"auth.json"),modelsPath:path.join(temp.dir,"models.json"),refreshOnCreate:false});
+  const dispose = runtime.dispose.bind(runtime);
+  let disposals = 0;
+  runtime.dispose = () => { disposals++; return dispose(); };
+  t.after(dispose);
+  const cost = {input:0,output:0,cacheRead:0,cacheWrite:0};
+  let calls = 0;
+  runtime.registerProvider("runtime-lifetime-test", {
+    api:"runtime-lifetime-test", apiKey:"offline-only", baseUrl:"http://127.0.0.1:1",
+    models:[{id:"test-model",name:"Test",input:["text"],reasoning:false,contextWindow:64000,maxTokens:1024,cost}],
+    streamSimple(model: Model<Api>) {
+      calls++;
+      const stream = createAssistantMessageEventStream();
+      stream.push({type:"done",reason:"stop",message:{role:"assistant",api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),usage:{...cost,totalTokens:0,cost:{...cost,total:0}},stopReason:"stop",content:[{type:"text",text:"offline"}]}});
+      stream.end();
+      return stream;
+    },
+  });
+  const model = runtime.getModel("runtime-lifetime-test", "test-model");
+  assert.ok(model);
+  const create = () => createIsolatedWorkerSession({cwd:temp.dir, agentDir:temp.dir,
+    modelRegistry:new ModelRegistry(runtime), model:model as never, config:defaultConfig(),role:"planner",runId:"offline-lifetime"});
+  const first = await create();
+  t.after(() => first.dispose());
+  const second = await create();
+  t.after(() => second.dispose());
+  await first.dispose();
+  await first.dispose();
+  assert.equal(disposals, 0, "worker does not own the host runtime");
+  await second.session.prompt?.("Check the remaining worker offline");
+  assert.equal(calls, 1, "the peer still uses the live shared runtime");
+  await second.dispose();
+  assert.equal(disposals, 0, "last worker must not dispose its host's runtime");
 });
 
 test("late host registration reaches planner and unavailable models never silently use SDK defaults", async () => {

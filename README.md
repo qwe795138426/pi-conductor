@@ -28,7 +28,7 @@ pi install ./pi-conductor
 
 > Pi 扩展商店依赖 npm 发布；当前尚未发布到 npm，请使用上面的 GitHub 源或本地路径。
 
-包清单在 `package.json` 的 `pi.extensions` 中指向 `./src/index.ts`。已在 Pi 1.10.0 验证可通过 `pi --offline -e /home/fyn/项目/pi-conductor` 无网络、无模型调用加载（虚拟模型、`/conductor` 命令、工具和状态 widget 均注册成功）。
+包清单在 `package.json` 的 `pi.extensions` 中指向 `./src/index.ts`。最低宿主版本为 Pi 1.12.0（包含 semver 7.8.6 的 [安全修复](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)），请先完成旧宿主的活动任务，再通过 Pi 的正常更新方式升级宿主及扩展。可使用 `pi --offline -e /home/fyn/项目/pi-conductor --list-models` 无网络、无模型调用核对虚拟模型注册。
 
 加载后可用虚拟模型：
 
