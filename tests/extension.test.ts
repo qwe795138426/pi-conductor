@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -811,6 +811,80 @@ test("background wait does not pin an otherwise idle host's project policy", asy
     finish();
     if(waiting) await waiting;
     Orchestrator.prototype.runGoal=originalRunGoal;
+    await handlers.get("session_shutdown")![0]({},ctx);
+    temp.cleanup();
+  }
+});
+
+for(const scenario of ["moved","reused"] as const) test("wait retains exact background handles when a completed workspace is "+scenario, async () => {
+  const temp=makeTempDir();
+  const host=path.join(temp.dir,"host");
+  const leaf=path.join(temp.dir,"leaf");
+  const next=path.join(temp.dir,"next");
+  for(const cwd of [host,leaf,next]) mkdirSync(cwd);
+  const owner=createOrchestrator({cwd:host,agentDir:path.join(temp.dir,"agent"),config:defaultConfig()});
+  const {pi,tools,handlers}=createFakePi();
+  piConductor(pi as never,{orchestrator:owner});
+  const ctx={...createFakeCtx(host,[]),hasUI:false};
+  type Call = (...args:unknown[])=>Promise<{isError?:boolean; details:Record<string,unknown>}>;
+  const call=(name:string,params:Record<string,unknown>)=>(tools.get("conductor_"+name)!.execute as Call)(name,params,undefined,undefined,ctx);
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const original=Orchestrator.prototype.runGoal;
+  Orchestrator.prototype.runGoal=async function(options) {
+    const cwd=options.cwd!, runId=options.runId!;
+    if(options.goal==="next") await gate;
+    const runDir=path.join(cwd,runId);
+    const state=createGoalState({config:defaultConfig(),goal:options.goal,cwd,runId});
+    state.status="complete";
+    state.phase="complete";
+    return {
+      state,runDir,statePath:path.join(runDir,"state.json"),tasksPath:path.join(runDir,"tasks.json"),
+      todoPath:path.join(runDir,"todo.md"),eventsPath:path.join(runDir,"events.jsonl"),reportPath:path.join(runDir,"report.md"),
+    };
+  };
+  const handle=(r:{details:Record<string,unknown>})=>({cwd:String(r.details.cwd),runId:String(r.details.runId)});
+  try {
+    await handlers.get("session_start")![0]({},ctx);
+    const first=await call("goal",{cwd:leaf,goal:"first",runId:"same",background:true});
+    assert.equal(first.isError,undefined,String(first.details.error));
+    const accepted=handle(first);
+    // Completion is in the host cache. The worktree may then be archived by an independent
+    // lifecycle manager even if this collector has not yet consumed the result.
+    const initial=await call("wait",{runs:[accepted],mode:"all",timeoutMs:1000});
+    assert.equal(initial.details.matched,true);
+    renameSync(leaf,path.join(temp.dir,"archived"));
+    const pending=await call("goal",{cwd:next,goal:"next",runId:"same",background:true});
+    assert.equal(pending.isError,undefined,String(pending.details.error));
+    const nextHandle=handle(pending);
+    if(scenario==="reused") {
+      // Reusing that exact path as a symlink must not retarget an admitted handle.
+      symlinkSync(next,leaf,process.platform==="win32"?"junction":"dir");
+      const reused=await call("wait",{runs:[accepted],timeoutMs:0});
+      assert.equal(reused.isError,undefined,String(reused.details.error));
+      assert.equal(reused.details.matched,true);
+      assert.equal((reused.details.runs as Array<{cwd:string}>)[0].cwd,accepted.cwd);
+    }
+    const collected=await call("wait",{runs:[accepted,nextHandle],mode:"any",timeoutMs:0});
+    assert.equal(collected.isError,undefined,String(collected.details.error));
+    assert.equal(collected.details.matched,true);
+    const runs=collected.details.runs as Array<{cwd:string;status:string;result?:{details:Record<string,unknown>}}>;
+    assert.equal(runs[0].cwd,accepted.cwd);
+    assert.equal(runs[0].result?.details.status,"complete");
+    assert.equal(runs[1].status,"running");
+    // A fresh alias which was never a returned handle can still resolve to the live target.
+    const alias=path.join(temp.dir,"alias");
+    symlinkSync(next,alias,process.platform==="win32"?"junction":"dir");
+    const poll=await call("wait",{runs:[{cwd:alias,runId:"same"}],timeoutMs:0});
+    assert.equal(poll.details.matched,false);
+    assert.equal((poll.details.runs as Array<{cwd:string}>)[0].cwd,nextHandle.cwd);
+    release();
+    const done=await call("wait",{runs:[nextHandle],mode:"all",timeoutMs:1000});
+    assert.equal(done.details.matched,true);
+  } finally {
+    release();
+    await call("wait",{runs:[{cwd:next,runId:"same"}],mode:"all",timeoutMs:1000});
+    Orchestrator.prototype.runGoal=original;
     await handlers.get("session_shutdown")![0]({},ctx);
     temp.cleanup();
   }
