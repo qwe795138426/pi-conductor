@@ -8,6 +8,7 @@ interface ProviderGate {
   limit: number;
   until: number;
   successes: number;
+  pendingFeedback?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   queue: Array<() => void>;
 }
@@ -23,6 +24,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
   private config: RateLimitsConfig;
   private readonly buckets = new Map<string, Bucket>();
   private readonly gates = new Map<string, ProviderGate>();
+  private readonly pendingBucketFeedback = new WeakSet<Bucket>();
 
   private gate(provider: string): ProviderGate {
     let gate = this.gates.get(provider);
@@ -37,16 +39,34 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     if(!this.resources) return;
     const cap=this.config.maxConcurrentPerProvider ?? 3;
     const now=this.now();
-    const window=this.resources.window("stream:"+provider,{limit:cap,until:0,successes:0},feedback===undefined ? undefined : value=>{
-      value.limit=Math.min(cap,Math.max(1,Math.floor(value.limit)));
-      if(typeof feedback==="number") {
-        value.limit=Math.max(1,Math.floor(value.limit/2));
-        value.until=Math.max(value.until,now+Math.max(1000,feedback));
-        value.successes=0;
-      } else if(now>=value.until && ++value.successes>=10) {
-        value.successes=0; value.limit=Math.min(cap,value.limit+1);
-      }
-    });
+    let window: {limit:number;until:number;successes:number};
+    let rejected: typeof window|undefined;
+    try {
+      window=this.resources.window("stream:"+provider,{limit:cap,until:0,successes:0},
+        feedback===undefined && !gate.pendingFeedback ? undefined : value=>{
+          value.limit=Math.min(cap,Math.max(1,Math.floor(value.limit)));
+          if(gate.pendingFeedback) {
+            value.limit=Math.min(value.limit,gate.limit);
+            value.until=Math.max(value.until,gate.until);
+            value.successes=0;
+          }
+          if(typeof feedback==="number") {
+            value.limit=Math.max(1,Math.floor(value.limit/2));
+            value.until=Math.max(value.until,now+Math.max(1000,feedback));
+            value.successes=0;
+            rejected={...value};
+          } else if(feedback==="success" && now>=value.until && ++value.successes>=10) {
+            value.successes=0; value.limit=Math.min(cap,value.limit+1);
+          }
+        });
+      gate.pendingFeedback=false;
+    } catch(error) {
+      // A failed write may already have read and reduced stricter peer state.
+      // Keep the computed rejection, rather than applying it twice or losing it.
+      if(!rejected) throw error;
+      window=rejected;
+      gate.pendingFeedback=true;
+    }
     gate.limit=Math.min(cap,Math.max(1,Math.floor(window.limit)));
     gate.until=Math.max(gate.until,window.until);
     gate.successes=window.successes;
@@ -135,6 +155,7 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     gate.limit = Math.max(1, Math.floor(gate.limit / 2));
     gate.successes = 0;
     gate.until = Math.max(gate.until, this.now() + Math.max(1000, retryAfterMs));
+    if(this.resources) gate.pendingFeedback=true;
     this.drain(gate);
   }
 
@@ -143,6 +164,8 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     if(this.resources) {
       try { this.syncGate(provider,gate,"success"); this.drain(gate); return; }
       catch { /* A successful response must not be replayed for a storage failure. */ }
+      // Never relax an unpublished rejection while storage is still unavailable.
+      if(gate.pendingFeedback) return;
     }
     if (this.now() >= gate.until && ++gate.successes >= 10) {
       gate.successes = 0;
@@ -237,9 +260,15 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
     const state=this.resources.window("rpm:"+resolved.key,{...bucket},b=>{
       b.rpm=Math.max(1,Math.min(resolved.rule.rpm,b.rpm));
       b.configuredRpm=resolved.rule.rpm;
+      if(this.pendingBucketFeedback.has(bucket)) {
+        b.rpm=Math.min(b.rpm,bucket.rpm);
+        b.nextAllowedAt=Math.max(b.nextAllowedAt,bucket.nextAllowedAt);
+        b.successes=0;
+      }
       fn(b);
     });
     Object.assign(bucket,state);
+    this.pendingBucketFeedback.delete(bucket);
   }
 
   onRateLimit(provider: string, model: string, retryAfterMs?: number): void {
@@ -252,7 +281,15 @@ export class AdaptiveRateLimiter implements RateLimiterLike {
       b.nextAllowedAt=Math.max(b.nextAllowedAt,this.now()+Math.max(retryAfterMs ?? 0,60000/Math.max(1,b.rpm)));
       b.successes=0;
     };
-    try { this.updateBucket(resolved,bucket,reduce); } catch { reduce(bucket); }
+    let rejected: Bucket|undefined;
+    try { this.updateBucket(resolved,bucket,b=>{ reduce(b); rejected={...b}; }); }
+    catch {
+      if(rejected) Object.assign(bucket,rejected);
+      else reduce(bucket);
+      // Republish the conservative state at the next successful transaction.
+      // Do not replay a 429: the failed write may actually have committed.
+      this.pendingBucketFeedback.add(bucket);
+    }
   }
 
   onSuccess(provider: string, model: string): void {
