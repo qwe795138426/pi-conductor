@@ -86,6 +86,14 @@ export interface ListRunsOptions {
   cwd?: string;
   artifactRoot?: string;
   limit?: number;
+  /** Receive the winning checkpoint without putting raw state on public summaries. */
+  onLatestState?: (state: Record<string, unknown>) => void;
+}
+
+function compareRuns(a: RunSummary, b: RunSummary): number {
+  const aTime = Date.parse(a.updatedAt ?? a.startedAt ?? "") || 0;
+  const bTime = Date.parse(b.updatedAt ?? b.startedAt ?? "") || 0;
+  return bTime - aTime || a.runId.localeCompare(b.runId);
 }
 
 export function listRuns(options: ListRunsOptions = {}): RunSummary[] {
@@ -101,6 +109,7 @@ export function listRuns(options: ListRunsOptions = {}): RunSummary[] {
     return [];
   }
   const runs: RunSummary[] = [];
+  let latest: { summary: RunSummary; state: Record<string, unknown> } | undefined;
   for (const name of entries) {
     const runDir = path.join(root, name);
     const statePath = path.join(runDir, "state.json");
@@ -133,16 +142,15 @@ export function listRuns(options: ListRunsOptions = {}): RunSummary[] {
         }
       }
       runs.push(summary);
+      if (options.onLatestState && (!latest || compareRuns(summary, latest.summary) < 0)) {
+        latest = { summary, state };
+      }
     } catch {
       // ignore malformed run state
     }
   }
-  runs.sort((a, b) => {
-    const aTime = Date.parse(a.updatedAt ?? a.startedAt ?? "") || 0;
-    const bTime = Date.parse(b.updatedAt ?? b.startedAt ?? "") || 0;
-    if (aTime !== bTime) return bTime - aTime;
-    return a.runId.localeCompare(b.runId);
-  });
+  runs.sort(compareRuns);
+  if (latest) options.onLatestState?.(latest.state);
   const limit = options.limit ?? 20;
   return runs.slice(0, Math.max(1, limit));
 }
