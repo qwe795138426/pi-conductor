@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { BackgroundRuns } from "./background-runs.ts";
+import { createGoalRunId } from "./goal/store.ts";
+import { createTeamRunId } from "./team/store.ts";
 import { spawnSync } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
@@ -219,6 +222,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
 
   const invocation=new AsyncLocalStorage<{ctx?:ExtensionContextLike}>();
   const pending=new Map<Orchestrator,number>();
+  const backgroundRuns = new BackgroundRuns<ToolResultLike>(errorResult);
   function attach(ownerRun:Orchestrator) {
     const runContexts = new Map<string, ExtensionContextLike>();
     ownerRun.onEvent(event=>{
@@ -359,17 +363,42 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         const scope=scopeFor(cwd,ctx,disk || resume || ["conductor_team","conductor_goal"].includes(definition.name),
           resume ? target : undefined);
         const {owner}=scope;
-        const diagnostic=["conductor_doctor","conductor_status","conductor_runs"].includes(definition.name);
+        const diagnostic=["conductor_doctor","conductor_status","conductor_runs","conductor_wait"].includes(definition.name);
         const liveControl=definition.name==="conductor_control" && !disk && (!resume || owner.getActiveRun(target || undefined));
         if(scope.state.error && !diagnostic && !liveControl) return errorResult(scope.state.error);
+        const resolved=params.cwd===undefined ? params : {...params,cwd};
+        const detach = params.background === true && ["conductor_goal","conductor_team"].includes(definition.name);
+        // A detached run still pins the exact project scope until its real
+        // execution settles, including the time before openRun registers it.
         pending.set(owner,(pending.get(owner) ?? 0)+1);
-        try {
-          const resolved=params.cwd===undefined ? params : {...params,cwd};
-          return await invocation.run({ctx},()=>definition.execute(scope,args[0],resolved,args[2],args[3],ctx ?? activeCtx));
-        } finally {
+        const release = () => {
           const count=pending.get(owner)!-1;
           if(count) pending.set(owner,count); else pending.delete(owner);
-        }
+        };
+        const backgroundCtx=ctx ?? activeCtx;
+        const invoke = async (input: Record<string,unknown>, signal?: AbortSignal, update?: (value:unknown)=>void) => {
+          try {
+            if (detach) signal?.throwIfAborted();
+            return await invocation.run({ctx:detach ? backgroundCtx : ctx},()=>definition.execute(scope,args[0],input,signal,update,detach ? backgroundCtx : ctx ?? activeCtx));
+          } catch(error) { return errorResult(error); }
+          finally { release(); }
+        };
+        if (!detach) return await invoke(resolved,args[2],args[3]);
+        try {
+          const mode=definition.name==="conductor_goal" ? "goal" : "team";
+          const explicitRunId=typeof params.runId==="string" ? params.runId.trim() : "";
+          if(mode==="team" && params.recoverInterrupted===true && !explicitRunId)
+            throw new Error("Interrupted recovery requires a named, built-in readOnly Team with independent review and retry budget");
+          const runId=explicitRunId || (mode==="goal" ? createGoalRunId() : createTeamRunId());
+          if(owner.getActiveRun(runId)) throw new Error("Run already active: " + runId);
+          const target=canonical(cwd);
+          const job=backgroundRuns.launch({cwd:target,runId,mode},
+            signal=>invoke({...resolved,cwd:target,runId},signal),args[2] ?? backgroundCtx?.signal);
+          return {
+            content:[{type:"text",text:JSON.stringify({...job,background:true})}],
+            details:{...job,background:true},
+          };
+        } catch(error) { release(); throw error; }
       } catch(error) {return errorResult(error);}
     }});
   }
@@ -871,10 +900,12 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       promptGuidelines: [
         "Use conductor_goal when the user asks to plan and execute a multi-step goal with independent review.",
         "Do not use conductor_goal for a single trivial edit where direct tools are sufficient.",
+        "Use background:true to launch without waiting for completion, then conductor_wait with returned cwd and runId handles. Do not edit the same workspace concurrently with a writable run.",
       ],
       parameters: Type.Object({
         cwd: workspaceDirectory,
         goal: Type.String({ description: "Goal to accomplish" }),
+        background: Type.Optional(Type.Boolean({description:"Return a host-owned run handle now; use conductor_wait for independent results. Default waits for completion."})),
         acceptanceCriteria: Type.Optional(Type.Array(Type.String({ description: "Goal-level acceptance criterion" }))),
         runId: Type.Optional(Type.String({ description: "Optional run id" })),
         commit: Type.Optional(Type.Boolean({ description: "Commit each completed task when possible" })),
@@ -942,10 +973,12 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       promptGuidelines: [
         "Use cwd to target another directory. For parallel inspection of current files (even with no initial commit), use readOnly:true. For shared serial writes use worktrees:false. Never create a Git repo or baseline commit as a workaround without user approval.",
         "Declare only required ordering via dependencies/after/before; independent tasks may overlap. Use final:true for work that must wait for every non-final task. Provide acceptance criteria for every task.",
+        "Use background:true to launch without waiting for completion, then conductor_wait with returned cwd and runId handles. Do not edit the same workspace concurrently with a writable run.",
       ],
       parameters: Type.Object({
         cwd: workspaceDirectory,
         tasks: Type.Array(teamTaskSchema, { description: "Task graph" }),
+        background: Type.Optional(Type.Boolean({description:"Return a host-owned run handle now; use conductor_wait for independent results. Default waits for completion."})),
         runId: Type.Optional(Type.String({ description: "Optional run id" })),
         baseRef: Type.Optional(Type.String({ description: "Git base ref/commit for wave 0" })),
         maxConcurrency: Type.Optional(Type.Number({ description: "Maximum parallel workers" })),
@@ -1023,6 +1056,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const recentWork = active ? orchestrator.getRecentWork(active.runId) : [];
           const lines = [
             ...recentWork,
+            ...backgroundRuns.list(canonical(cwd),runId).map(job=>`background ${job.mode} ${job.runId}: ${job.status}`),
             ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5, cwd }),
             ...(active ? [`active run: ${active.runId} mode=${active.mode} paused=${active.controller.isPaused()} cancelled=${active.controller.isCancelled()}`] : []),
             ...(dashboard && params.cwd===undefined ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
@@ -1031,6 +1065,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             content: [{ type: "text", text: lines.join("\n") }],
             details: {
               recentWork,
+              backgroundRuns: backgroundRuns.list(canonical(cwd),runId),
               pipeline: active ? orchestrator.pipeline(active.runId) : [],
               activeRuns: orchestrator.listActiveRuns().map((run) => ({ runId: run.runId, mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() })),
               cwd, recentRuns: orchestrator.listRuns(8, {cwd}).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
@@ -1041,6 +1076,31 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         } catch (error) {
           return errorResult(error);
         }
+      },
+    });
+
+    register({
+      name: "conductor_wait",
+      label: "Conductor Wait",
+      description: "Wait for any or all explicitly launched background runs, or poll without waiting.",
+      promptSnippet: "Collect independent results from background Goal/Team handles. Use mode:any and omit previously collected handles on the next wait.",
+      parameters: Type.Object({
+        cwd: workspaceDirectory,
+        runs: Type.Array(Type.Object({ cwd: Type.String({minLength:1}), runId: Type.String({minLength:1}) }), {minItems:1}),
+        mode: Type.Optional(Type.Union([Type.Literal("any"),Type.Literal("all")])),
+        timeoutMs: Type.Optional(Type.Number({description:"Default 30000ms; 0 polls. Maximum 300000ms."})),
+      }),
+      async execute(_scope,_toolCallId,params,signal,_onUpdate,ctx) {
+        const cwd=canonical(toolCwd(ctx,params.cwd));
+        const targets=params.runs;
+        if(!Array.isArray(targets) || targets.some(target=>!target || typeof target.cwd!=="string" || typeof target.runId!=="string" || !target.runId.trim())) return errorResult("Invalid background run handles");
+        const mode=params.mode ?? "any";
+        if(mode!=="any" && mode!=="all") return errorResult("Invalid wait mode");
+        const timeoutMs=params.timeoutMs ?? 30_000;
+        if(typeof timeoutMs!=="number") return errorResult("Invalid timeoutMs");
+        const handles=targets.map(({cwd,runId})=>({cwd:canonical(toolCwd(ctx,cwd)),runId:runId.trim()}));
+        const result=await backgroundRuns.wait(handles,mode,timeoutMs,signal ?? ctx?.signal);
+        return {content:[{type:"text",text:JSON.stringify(result)}],details:{cwd,...result}};
       },
     });
 
@@ -1162,6 +1222,9 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const signal = _signal ?? ctx?.signal;
           if (signal?.aborted) return errorResult("Control request cancelled");
           const active = orchestrator.getActiveRun(runId);
+          if(action==="cancel" && runId && !active && backgroundRuns.cancel(canonical(cwd),runId,typeof params.message==="string"?params.message:"background run cancelled")) {
+            return {content:[{type:"text",text:`cancel requested for ${runId}`}],details:{ok:true,action,runId}};
+          }
           const activePathMatches = !!active?.cwd && (() => {
             try { return realpathSync(active.cwd) === cwd; } catch { return false; }
           })();
@@ -1223,6 +1286,8 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       owner.listActiveRuns().map(active=>({active,owner})));
     if(running.length!==1) return { action:"continue" };
     const [{active,owner}]=running;
+    // Detached jobs do not consume ordinary chat input as steering.
+    if(active.cwd && backgroundRuns.isPending(canonical(active.cwd),active.runId)) return {action:"continue"};
     const record = (event ?? {}) as { text?: unknown; source?: unknown };
     if (record.source === "extension") return { action: "continue" };
     const text = typeof record.text === "string" ? record.text.trim() : "";
@@ -1243,6 +1308,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    backgroundRuns.cancelAll("host session shutdown");
     for (const owner of [orchestrator,...[...projects.values()].map(p=>p.owner)])
       for (const run of owner.listActiveRuns()) owner.cancelRun(run.runId, "host session shutdown");
     projects.clear();
