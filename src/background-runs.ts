@@ -66,6 +66,10 @@ export class BackgroundRuns<Result> {
       .map(entry => this.snapshot(entry));
   }
 
+  has(cwd: string, runId: string): boolean {
+    return this.entries.has(this.key(cwd, runId));
+  }
+
   isPending(cwd: string, runId: string): boolean {
     const entry = this.entries.get(this.key(cwd, runId));
     return !!entry && entry.status !== "finished";

@@ -1109,7 +1109,13 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
         if(mode!=="any" && mode!=="all") return errorResult("Invalid wait mode");
         const timeoutMs=params.timeoutMs ?? 30_000;
         if(typeof timeoutMs!=="number") return errorResult("Invalid timeoutMs");
-        const handles=targets.map(({cwd,runId})=>({cwd:canonical(toolCwd(ctx,cwd)),runId:runId.trim()}));
+        const handles=targets.map(({cwd,runId})=>{
+          const id=runId.trim();
+          // Launch returns an exact host-owned handle, not a live path reference.
+          // Prefer its cached identity even after the checkout moves or is reused.
+          const target=backgroundRuns.has(cwd,id) ? cwd : canonical(toolCwd(ctx,cwd));
+          return {cwd:target,runId:id};
+        });
         const result=await backgroundRuns.wait(handles,mode,timeoutMs,signal ?? ctx?.signal);
         return {content:[{type:"text",text:JSON.stringify(result)}],details:{cwd,...result}};
       },
