@@ -1061,10 +1061,14 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
           const active = orchestrator.getActiveRun(runId);
           const cwd = toolCwd(ctx, params.cwd ?? active?.cwd);
           const recentWork = active ? orchestrator.getRecentWork(active.runId) : [];
+          // Text and structured output describe the same observation, even
+          // if another process publishes a new checkpoint during the call.
+          const background = backgroundRuns.list(canonical(cwd),runId);
+          const recentRuns = orchestrator.listRuns(8, {cwd});
           const lines = [
             ...recentWork,
-            ...backgroundRuns.list(canonical(cwd),runId).map(job=>`background ${job.mode} ${job.runId}: ${job.status}`),
-            ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5, cwd }),
+            ...background.map(job=>`background ${job.mode} ${job.runId}: ${job.status}`),
+            ...orchestrator.formatStatusLines({ runLimit: 8, routingLimit: 5, cwd, runs: recentRuns }),
             ...(active ? [`active run: ${active.runId} mode=${active.mode} paused=${active.controller.isPaused()} cancelled=${active.controller.isCancelled()}`] : []),
             ...(dashboard && params.cwd===undefined ? renderConductorStatus(dashboard.getSnapshot(), { maxTasks: 8, routingLimit: 4 }) : []),
           ];
@@ -1072,10 +1076,10 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
             content: [{ type: "text", text: lines.join("\n") }],
             details: {
               recentWork,
-              backgroundRuns: backgroundRuns.list(canonical(cwd),runId),
+              backgroundRuns: background,
               pipeline: active ? orchestrator.pipeline(active.runId) : [],
               activeRuns: orchestrator.listActiveRuns().map((run) => ({ runId: run.runId, mode: run.mode, paused: run.controller.isPaused(), cancelled: run.controller.isCancelled() })),
-              cwd, recentRuns: orchestrator.listRuns(8, {cwd}).map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
+              cwd, recentRuns: recentRuns.map((run) => ({ runId: run.runId, mode: run.mode, status: run.status, updatedAt: run.updatedAt })),
               usage: orchestrator.getUsage().summary(),
               routingLogPath: orchestrator.getRoutingLogPath(),
             },
