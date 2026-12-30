@@ -18,6 +18,11 @@
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
+  "overrides": {
+    "@getpaseo/protocol": {
+      "semver": "7.8.6"
+    }
+  },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",
     "@tanstack/react-query": "^5.90.11",
