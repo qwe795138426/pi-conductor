@@ -10,6 +10,12 @@ export interface BackgroundRunSnapshot<Result> extends BackgroundRunInfo {
   result?: Result;
 }
 
+type UnavailableRun = Pick<BackgroundRunInfo, "cwd" | "runId"> & {
+  status: "unavailable";
+  mode?: never;
+  result?: never;
+};
+
 interface Entry<Result> extends BackgroundRunSnapshot<Result> {
   controller: AbortController;
   listeners: Set<() => void>;
@@ -17,6 +23,10 @@ interface Entry<Result> extends BackgroundRunSnapshot<Result> {
 
 export class BackgroundRuns<Result> {
   private readonly entries = new Map<string, Entry<Result>>();
+  // A previously returned path may now be a symlink to a different run.
+  // Keep only roots, not results. At capacity prefer exact handles over guessing.
+  private readonly evictedRoots = new Set<string>();
+  private readonly rootLimit = 1024;
   private readonly onError: (error: unknown) => Result;
   constructor(onError: (error: unknown) => Result) { this.onError=onError; }
 
@@ -55,7 +65,10 @@ export class BackgroundRuns<Result> {
         // Large long-lived sessions keep a bounded cache; on-disk run reports
         // remain discoverable through conductor_runs.
         const completed = [...this.entries].filter(([, value]) => value.status === "finished");
-        for (const [old] of completed.slice(0, Math.max(0, completed.length - 64))) this.entries.delete(old);
+        for (const [old, job] of completed.slice(0, Math.max(0, completed.length - 64))) {
+          if (this.evictedRoots.size < this.rootLimit) this.evictedRoots.add(job.cwd);
+          this.entries.delete(old);
+        }
       }
     });
     return this.snapshot(entry);
@@ -68,6 +81,10 @@ export class BackgroundRuns<Result> {
 
   has(cwd: string, runId: string): boolean {
     return this.entries.has(this.key(cwd, runId));
+  }
+
+  canResolveAlias(cwd: string, runId: string): boolean {
+    return !this.has(cwd, runId) && this.evictedRoots.size < this.rootLimit && !this.evictedRoots.has(cwd);
   }
 
   isPending(cwd: string, runId: string): boolean {
@@ -91,15 +108,17 @@ export class BackgroundRuns<Result> {
     const keys=targets.map(({cwd,runId})=>this.key(cwd,runId));
     if (!keys.length || new Set(keys).size !== keys.length) throw new Error("Specify non-empty, distinct background run handles");
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 300_000) throw new Error("timeoutMs must be 0–300000");
-    const selected = targets.map(({cwd,runId}) => {
-      const entry = this.entries.get(this.key(cwd,runId));
-      if (!entry) throw new Error("No matching background run in this workspace: " + runId);
-      return entry;
+    const rows = targets.map(({cwd,runId},i): Entry<Result> | UnavailableRun => {
+      const entry = this.entries.get(keys[i]);
+      if (entry) return entry;
+      if (mode === "all") throw new Error("No matching background run in this workspace: " + runId);
+      return {cwd, runId, status:"unavailable"};
     });
+    const selected = rows.filter(entry => entry.status !== "unavailable");
     const settled = () => mode === "all"
       ? selected.every(entry => entry.status === "finished")
       : selected.some(entry => entry.status === "finished");
-    if (!settled() && timeoutMs) {
+    if (selected.length && !settled() && timeoutMs) {
       await new Promise<void>((resolve, reject) => {
         let done = false;
         const finish = (error?: unknown) => {
@@ -120,6 +139,7 @@ export class BackgroundRuns<Result> {
       });
     }
     signal?.throwIfAborted();
-    return { runs: selected.map(entry => this.snapshot(entry)), matched: settled() };
+    const runs = rows.map(entry => entry.status === "unavailable" ? entry : this.snapshot(entry));
+    return { runs, matched: settled() };
   }
 }
