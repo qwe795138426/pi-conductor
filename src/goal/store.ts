@@ -265,6 +265,10 @@ export function validateGoalState(value: unknown): GoalState {
         throw new GoalStateError(`task ${task.id} field ${field} must be a non-negative number`);
       }
     }
+    if (task.retryNotBeforeMs !== undefined && (task.readOnly !== true || task.status !== "pending" ||
+        typeof task.retryNotBeforeMs !== "number" || !Number.isSafeInteger(task.retryNotBeforeMs) || task.retryNotBeforeMs < 0)) {
+      throw new GoalStateError(`task ${task.id} has an invalid reader retry deadline`);
+    }
     if (typeof task.scope !== "string") task.scope = task.title;
     if (typeof task.risk !== "string") task.risk = "medium";
     if (typeof task.blastRadius !== "string") task.blastRadius = "medium";

@@ -99,6 +99,8 @@ export interface GoalTaskState extends GoalTask {
   tier: TierName;
   escalationCount: number;
   workerAttempts: number;
+  /** Absolute admission floor for a pending read-only worker retry, in Unix ms. */
+  retryNotBeforeMs?: number;
   retryReason?: "failure" | "review";
   reworkCount: number;
   failureCount: number;
