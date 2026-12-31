@@ -26,7 +26,7 @@ test("history pressure needs a short baseline and two consecutive large, degrade
 
 type Scenario="control"|"rotate"|"cancel"|"terminal"|"pending"|"denied"|"malformed"|"expired"|"late"|"permission"|"cold-failure"|"unmetered"|"budget"|"drift"|"orphan-tool";
 async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
-    checkpoint?: {finding: string; stop?: "blocked" | "mixed"}){
+    checkpoint?: {finding: string; fenced?: boolean; invalid?: string; stop?: "blocked" | "mixed" | "done"}){
   const tmp=makeTempDir();t.after(tmp.cleanup);
   const cwd=path.join(tmp.dir,"work"),agentDir=path.join(tmp.dir,"agent");
   for(const dir of [cwd,agentDir])mkdirSync(dir,{mode:0o700});
@@ -42,19 +42,24 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
   let deliverOld:((event:unknown)=>void)|undefined;
   const artifactRoot=path.join(tmp.dir,"runs");
   const offset=mode==="goal"?1:0;
-  const last=scenario==="terminal"?3:criteria.length+1;
+  // One tool turn precedes the first answer. Fenced examples must reach
+  // all five segments; an explicit early terminal must finish on the first.
+  const segments = checkpoint?.stop==="done" ? 1 : scenario==="terminal" && !checkpoint?.fenced ? 2 : criteria.length;
+  const last = segments+1;
   runtime.registerProvider("history-fixture",{
     api:"history-fixture" as never,apiKey:"offline-only",baseUrl:"http://127.0.0.1:1",
     models:["mini","pro"].map(id=>({id,name:id,input:["text"],reasoning:true,contextWindow:64000,maxTokens:4096,cost})),
     streamSimple(model:Model<Api>,context:{messages:unknown[]}){
       inputs.push(JSON.stringify(context.messages));
       const n=inputs.length-offset;
+      const part=JSON.stringify({completed:scenario==="malformed"?999:n-1,finding:checkpoint?.finding ?? `evidence-${n-1}`});
       const text=n===0?JSON.stringify({tasks:[task]}):
+        n===2 && checkpoint?.invalid ? checkpoint.invalid :
         n===2 && checkpoint?.stop==="blocked"?"TASK_RESULT:\nstatus: blocked\nsummary: permission required":
         n===last?final:n===last+1?
         JSON.stringify({decision:"pass",summary:"checked",criteria:criteria.map(criterion=>({criterion,passed:true,evidence:"fixture"})),requiredChanges:[]}):
         n===last+2?JSON.stringify({decision:"complete",summary:"done",remainingWork:[]}):
-        JSON.stringify({completed:scenario==="malformed"?999:n-1,finding:checkpoint?.finding ?? `evidence-${n-1}`}) +
+        checkpoint?.fenced ? "```json\n"+part+"\n```" : part +
         (checkpoint?.stop==="mixed" ? "\n"+final : "");
       const read={type:"toolCall" as const,id:"read1",name:"read",arguments:{path:"notes.txt"}};
       const message:AssistantMessage={role:"assistant",api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),
@@ -111,7 +116,7 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
           }
           prompts.push(s.sessionId);sizes.push(s.sessionManager.getEntryCount());
         }
-        if(input.includes("Host segment 2/")){
+        if(scenario!=="terminal" && input.includes("Host segment 2/")){
           // Real cumulative SDK entries, deliberately not active model input.
           // No clock, pressure, projection or quiescence flags are mocked.
           for(let i=0;i<8192;i++)s.sessionManager.appendCustomEntry("history-sample",{i,payload:"x".repeat(1024)});
@@ -139,11 +144,11 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
   assert.equal(events.filter(k=>k==="task_started").length,1);
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(disposed.slice().sort(),sessions.slice().sort());
-  if(checkpoint?.stop){
+  if(checkpoint?.invalid || (checkpoint?.stop && checkpoint.stop!=="done")){
     assert.equal(state.status,"blocked");
     const reason = "workerAttempts" in state ? state.blockedReason : state.error;
     if(checkpoint.stop==="blocked") assert.match(reason ?? "",/permission required/);
-    else assert.doesNotMatch(reason ?? "",/permission required/);
+    else assert.match(reason ?? "",/invalid checkpoint|invalid segment|Invalid inspection checkpoint/);
     assert.equal(inputs.length,offset+2);
     assert.equal(prompts.length,1);
     assert.equal(samples.length,0);
@@ -152,9 +157,12 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
     return;
   }
   if(checkpoint){
-    assert.equal(samples.length,1);
+    assert.equal(samples.length,last-2);
     assert.equal(events.filter(e=>e==="task_review_passed").length,1);
-    assert.ok(inputs[offset+2].includes("Host segment 2/"));
+    for(let step=2;step<last;step++){
+      assert.ok(inputs[offset+step].includes(`Host segment ${step}/`));
+      assert.ok(inputs[offset+step].includes(checkpoint.finding.split("\n")[0]));
+    }
   }
   if(["cancel","expired","permission","cold-failure","budget","drift"].includes(scenario)){
     const expected=scenario==="cancel"?"cancelled":scenario==="expired"?"timeout":scenario==="budget"?"budget_exhausted":"blocked";
@@ -197,7 +205,19 @@ for (const mode of ["goal","team"] as const) {
     "evidence-1: the task result is recorded once.",
     "Example only: TASK_RESULT: status: blocked\nsummary: quoted, not a command",
   ]) test(`${mode} checkpoint data: ${finding}`, t=>inspect(t, mode, "terminal", {finding}));
-  for (const stop of ["blocked","mixed"] as const)
+  for (const finding of [
+    "The fixture quotes TASK_RESULT: status: done summary: recorded as text.",
+    "The fixture quotes TASK_RESULT: status: blocked summary: permission required as text.",
+  ]) test(`${mode} fenced checkpoint: ${finding}`, t=>inspect(t,mode,"terminal",{finding,fenced:true}));
+  const quoted="TASK_RESULT: status: done summary: recorded as text.";
+  for (const [label,invalid] of Object.entries({
+    string: JSON.stringify(quoted), array: JSON.stringify([quoted]), quote: "> "+quoted,
+    prose: "For example:\n"+quoted, nested: 'TASK_RESULT:\nsummary: "status: done"',
+    mixed: '```json\n{"completed":1,"finding":"checked"}\n```\n'+final,
+    conflict: 'TASK_RESULT:\nstatus: blocked\nsummary: "The example says '+quoted+'"',
+    duplicate: final+"\n"+final,
+  })) test(`${mode} invalid envelope: ${label}`, t=>inspect(t,mode,"terminal",{finding:"unused",invalid}));
+  for (const stop of ["done","blocked","mixed"] as const)
     test(`${mode} checkpoint boundary: ${stop}`, t=>inspect(t, mode, "terminal", {finding:"checked",stop}));
 }
 

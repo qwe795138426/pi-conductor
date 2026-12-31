@@ -108,10 +108,25 @@ function answer(message: ResponseMessage) {
     ? message.content.filter(b => b.type === "text").map(b => b.text).join("") : "";
 }
 
-// A checkpoint must occupy the entire JSON object. Never run the permissive
-// task-result parser on its string values, even during a natural continuation.
+// Only a top-level result with its own status can terminate a segment. The
+// runners reparse the answer with the ordinary, last-marker-wins parser;
+// reject ambiguous blocks rather than let a quoted example change the status.
 function terminalAnswer(text: string) {
-  return !text.trimStart().startsWith("{") && !!parseTaskResultBlock(text);
+  const block = text.trim();
+  const header = /^TASK_RESULT:[ \t]*(?:\r?\n[ \t]*)?status:[ \t]*(done|partial|blocked|failed)(?:\s+summary:([\s\S]*))?$/i.exec(block);
+  if (!header || /^[ \t]*TASK_RESULT:/im.test(header[2] ?? "")) return false;
+  return parseTaskResultBlock(block)?.status === header[1].toLowerCase();
+}
+
+function checkpointFinding(text: string, step: number): string {
+  // Unwrap at most one complete JSON fence. Never extract a substring from
+  // prose or fall back to scanning malformed input for a result marker.
+  const body = text.trim();
+  const fence = /^```json[ \t]*\r?\n([\s\S]*)\r?\n```$/i.exec(body);
+  const part = JSON.parse(fence ? fence[1] : body);
+  check(part?.completed === step && Object.keys(part).length === 2 && typeof part.finding === "string" &&
+    part.finding.trim() && part.finding.length <= 512, "Invalid inspection checkpoint");
+  return part.finding;
 }
 
 function inspect(created: CreatedWorkerSession): AgentSession {
@@ -244,10 +259,7 @@ export function segmentedReader(current: CreatedWorkerSession, open: () => Promi
         if (terminalAnswer(last)) return;
         check(step < criteria.length && turns < limit && last.length <= 1024,
           "Missing terminal result or invalid segment");
-        const part = JSON.parse(last);
-        check(part?.completed === step && Object.keys(part).length === 2 && typeof part.finding === "string" &&
-          part.finding.trim() && part.finding.length <= 512, "Invalid inspection checkpoint");
-        evidence.push(part.finding);
+        evidence.push(checkpointFinding(last, step));
         if (rotated || !quietMail()) continue;
         const manager = source.sessionManager;
         const leaf = manager.getLeafId();
