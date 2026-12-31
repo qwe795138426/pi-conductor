@@ -147,11 +147,11 @@ return outcomes;
 const runs = load("conductor-pending") ?? [];
 if (!runs.length) return "没有待收取的运行";
 const result = JSON.parse(await tools.conductor_wait({runs, mode:"any", timeoutMs:30000}));
-store("conductor-pending", result.runs.filter(x=>x.status!=="finished").map(({cwd,runId})=>({cwd,runId})));
+store("conductor-pending", result.runs.filter(x=>x.status==="submitted" || x.status==="running").map(({cwd,runId})=>({cwd,runId})));
 return result;
 ```
 
-这会收取已经完成的任务，同时允许长任务继续；不要把已完成句柄重复放入下一次等待。若启动失败或宿主已更换，请查看已保存的句柄、`conductor_status` 或 `conductor_runs`，不要盲目重新提交。
+`any` 按输入顺序返回快照。宿主找不到的句柄（例如缓存已淘汰）返回 `{cwd,runId,status:"unavailable"}`，不算完成，也不阻止等待其他任务。全部不可用时立即返回 `matched:false`；只有实际完成的项才有 `result`，其中也可能是运行错误。下次只等待 `submitted` / `running`。请使用启动返回的原始路径；不可用项用 `conductor_runs` 核对，不要自动重提。为避免旧路径被重新指向同名任务，有过淘汰的目录不再按新别名解析；同一宿主累计 1024 个这样的目录后仅使用精确路径。`all` 仍要求每个句柄都存在；空列表、重复句柄和格式错误仍报错。
 
 `conductor_goal` / `conductor_team` 的同步 tool `execute(..., signal, onUpdate, ctx)` 完整接入 Pi 的部分结果协议：
 

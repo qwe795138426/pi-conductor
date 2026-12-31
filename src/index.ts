@@ -1100,7 +1100,7 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       name: "conductor_wait",
       label: "Conductor Wait",
       description: "Wait for any or all explicitly launched background runs, or poll without waiting.",
-      promptSnippet: "Collect independent results from background Goal/Team handles. Use mode:any and omit previously collected handles on the next wait.",
+      promptSnippet: "Collect background Goal/Team results. In mode:any missing handles are unavailable; wait again only for submitted/running handles. Mode:all requires every handle.",
       parameters: Type.Object({
         cwd: workspaceDirectory,
         runs: Type.Array(Type.Object({ cwd: Type.String({minLength:1}), runId: Type.String({minLength:1}) }), {minItems:1}),
@@ -1110,16 +1110,16 @@ export default function piConductor(pi: ExtensionApiLike, extensionOptions: Cond
       async execute(_scope,_toolCallId,params,signal,_onUpdate,ctx) {
         const cwd=canonical(toolCwd(ctx,params.cwd));
         const targets=params.runs;
-        if(!Array.isArray(targets) || targets.some(target=>!target || typeof target.cwd!=="string" || typeof target.runId!=="string" || !target.runId.trim())) return errorResult("Invalid background run handles");
+        if(!Array.isArray(targets) || targets.some(target=>!target || typeof target.cwd!=="string" || !target.cwd.trim() || target.cwd.includes("\0") || typeof target.runId!=="string" || !target.runId.trim())) return errorResult("Invalid background run handles");
         const mode=params.mode ?? "any";
         if(mode!=="any" && mode!=="all") return errorResult("Invalid wait mode");
         const timeoutMs=params.timeoutMs ?? 30_000;
         if(typeof timeoutMs!=="number") return errorResult("Invalid timeoutMs");
         const handles=targets.map(({cwd,runId})=>{
           const id=runId.trim();
-          // Launch returns an exact host-owned handle, not a live path reference.
-          // Prefer its cached identity even after the checkout moves or is reused.
-          const target=backgroundRuns.has(cwd,id) ? cwd : canonical(toolCwd(ctx,cwd));
+          // A missing checkout must not prevent collecting other handles.
+          const absolute=path.resolve(resolveContextCwd(ctx),cwd);
+          const target=backgroundRuns.canResolveAlias(absolute,id) ? canonical(absolute) : absolute;
           return {cwd:target,runId:id};
         });
         const result=await backgroundRuns.wait(handles,mode,timeoutMs,signal ?? ctx?.signal);

@@ -602,6 +602,22 @@ test("conductor_goal and conductor_team tools wire throttled progress and signal
       assert.equal(firstValue.runs[0].result.details.status, "complete");
       assert.equal(firstValue.runs[1].status, "running");
 
+      // CodeMode reads JSON text, not details. A missing directory is local to that row.
+      const lost={cwd:path.join(runs[0].cwd,"gone"),runId:runs[0].runId};
+      const poll=(targets:typeof runs,mode="any")=>(waitTool.execute as ToolExec)(
+        "poll",{runs:targets,mode,timeoutMs:0},undefined,undefined,headlessCtx);
+      const mixed=await poll([lost,...runs]);
+      assert.equal(mixed.isError,undefined);
+      const value=JSON.parse(mixed.content[0].text);
+      assert.deepEqual(value, {matched:true,runs:[{...lost,status:"unavailable"},...firstValue.runs]});
+      assert.deepEqual(value,JSON.parse(JSON.stringify({runs:mixed.details.runs,matched:mixed.details.matched})));
+      const pending=value.runs.filter((r:{status:string})=>r.status==="running" || r.status==="submitted")
+        .map(({cwd,runId}:{cwd:string;runId:string})=>({cwd,runId}));
+      assert.deepEqual(pending,[runs[1]]);
+      assert.deepEqual(JSON.parse((await poll([lost])).content[0].text),{matched:false,runs:[{...lost,status:"unavailable"}]});
+      assert.equal((await poll([lost,...runs],"all")).isError,true);
+      assert.equal((await poll([{...lost,cwd:" "},...runs])).isError,true);
+
       const waitAbort = new AbortController();
       const waiting = (waitTool.execute as ToolExec)("wait-cancel", { runs: [runs[1]], mode: "all", timeoutMs: 1000 }, waitAbort.signal, undefined, headlessCtx);
       waitAbort.abort(new Error("Only cancel this wait"));
@@ -615,7 +631,7 @@ test("conductor_goal and conductor_team tools wire throttled progress and signal
       assert.equal(capturedTeam.length, beforeRecovery);
 
       finishSlow();
-      const last = await (waitTool.execute as ToolExec)("wait-all", { runs: [runs[1]], mode: "all", timeoutMs: 1000 }, undefined, undefined, headlessCtx);
+      const last = await (waitTool.execute as ToolExec)("wait-all", { runs: pending, mode: "all", timeoutMs: 1000 }, undefined, undefined, headlessCtx);
       assert.equal(JSON.parse(last.content[0].text).runs[0].result.details.status, "complete");
     } finally {
       // Unblock the synthetic runner even if a preceding assertion fails.
@@ -878,6 +894,22 @@ for(const scenario of ["moved","reused"] as const) test("wait retains exact back
     const poll=await call("wait",{runs:[{cwd:alias,runId:"same"}],timeoutMs:0});
     assert.equal(poll.details.matched,false);
     assert.equal((poll.details.runs as Array<{cwd:string}>)[0].cwd,nextHandle.cwd);
+
+    // Evict the first result without touching the held, same-ID job. Its original
+    // path must not turn into an alias for that job, even after cache eviction.
+    let latest=accepted;
+    for(let i=0;i<64;i++) {
+      latest=handle(await call("goal",{cwd:next,goal:"fixture",runId:"fixture-"+i,background:true}));
+      assert.equal((await call("wait",{runs:[latest],mode:"all",timeoutMs:1000})).details.matched,true);
+    }
+    const after=await call("wait",{runs:[accepted,nextHandle,latest],timeoutMs:0});
+    assert.equal(after.isError,undefined);
+    assert.equal(after.details.matched,true);
+    const rows=after.details.runs as typeof runs;
+    assert.deepEqual(rows[0],{...accepted,status:"unavailable"});
+    assert.equal(rows[1].status,"running");
+    assert.equal(rows[2].result?.details.runId,latest.runId);
+    assert.equal((await call("wait",{runs:[accepted,nextHandle],mode:"all",timeoutMs:0})).isError,true);
     release();
     const done=await call("wait",{runs:[nextHandle],mode:"all",timeoutMs:1000});
     assert.equal(done.details.matched,true);
