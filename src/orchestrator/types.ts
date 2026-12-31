@@ -161,6 +161,7 @@ export interface ActiveRunInfo {
 }
 
 export interface OrchestratorGoalOptions {
+  readerHandoff?: import("../reader-handoff.ts").ReaderHandoffPolicy;
   goal: string;
   acceptanceCriteria?: string[];
   cwd?: string;
@@ -178,6 +179,7 @@ export interface OrchestratorGoalOptions {
 }
 
 export interface OrchestratorTeamOptions {
+  readerHandoff?: import("../reader-handoff.ts").ReaderHandoffPolicy;
   /** Repeat the same read-only request after host death; never starts on session load. */
   recoverInterrupted?:boolean;
   tasks: TeamTask[];

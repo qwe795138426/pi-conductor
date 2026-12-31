@@ -1,5 +1,6 @@
 import { baseTierForTask } from "../goal/graph.ts";
 import { classifyFailure } from "../retry.ts";
+import { HandoffBlocked, segmentedReader, type ReaderHandoff } from "../reader-handoff.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
 import { getMessageBus, messageFilePath, formatMessageForPrompt, type AgentMessage } from "../messaging.ts";
@@ -16,6 +17,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionTeamRunnerOptions {
+  readerHandoff?: ReaderHandoff;
   onUsage?:(role:string,usage:import("../orchestrator/usage.ts").TokenUsageSnapshot,model?:string)=>void;
   beforeResponse?:()=>void;
   runId?:string;
@@ -166,7 +168,8 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
     const policy = roleOverrideFor(options, "worker");
     const capabilities = request.capabilities;
     const restricted = request.inspectOnly === true;
-    const created = await createIsolatedWorkerSession({
+    const open = (preparedReader = false) => createIsolatedWorkerSession({
+      preparedReader,
       config: options.config,
       role: "worker",
       cwd: request.cwd,
@@ -190,6 +193,10 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.` +
         (restricted ? " Inspect only. Return findings as text; do not modify files or start processes." : ""),
     });
+    let created = await open();
+    if (restricted && request.attempt === 1 && options.readerHandoff?.taskId === request.task.id) {
+      created = segmentedReader(created, () => open(true), request, options.readerHandoff, options.onUsage);
+    }
     const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"worker", taskId:request.task.id}), request.remainingTurns ?? options.config.budgets.maxTurnsPerTask,usage=>options.onUsage?.("worker",usage,created.capabilities.model?.ref),request);
     const messageBus = request.artifactDir && typeof created.session.steer === "function"
       ? getMessageBus(messageFilePath(request.artifactDir))
@@ -248,6 +255,7 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         endedAt: new Date().toISOString(),
       };
     } catch (error) {
+      if (error instanceof HandoffBlocked) return {status:"blocked",summary:error.message,turns:collector.getTurns() || 1,retryable:false};
       const message = error instanceof Error ? error.message : String(error);
       const failure = classifyFailure(message);
       return {

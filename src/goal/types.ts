@@ -209,6 +209,8 @@ export interface PlannerRequest extends RunnerRequestBase {
 }
 
 export interface WorkerRequest extends RunnerRequestBase {
+  /** Same clock and terminal state as the owning Goal, including during a cold swap. */
+  handoffLive?: () => boolean;
   predecessorNotes?: string[];
   verificationOnly?: boolean;
   role: "worker";
@@ -394,6 +396,7 @@ export type ApprovalGateHook = (
 ) => Promise<ApprovalGateDecision> | ApprovalGateDecision;
 
 export interface GoalRunOptions {
+  segmentedReaderTaskId?: string;
   anchor?:ReturnType<typeof import("../core/checkpoint-anchor.ts").goalAnchor>;
   config: ConductorConfig;
   goal: string;
