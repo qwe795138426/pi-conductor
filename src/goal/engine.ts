@@ -281,6 +281,26 @@ async function waitForRetry(ctx: EngineContext, delayMs: number): Promise<boolea
   } finally { off?.(); }
 }
 
+// The pump owns the pending ID until this wait settles. It rechecks the graph,
+// control state and concurrency limit before granting a new worker slot.
+async function waitForReaderRetry(ctx: EngineContext, at: number, stopping: AbortSignal) {
+  const control = new AbortController();
+  const off = ctx.controller?.onEvent(event => {
+    if (event.type === "cancel" || event.type === "pause") control.abort();
+  });
+  try {
+    const signals = [stopping, control.signal];
+    if (ctx.options.signal) signals.push(ctx.options.signal);
+    const signal = AbortSignal.any(signals);
+    const until = Math.min(at, Date.parse(ctx.state.deadlineAt));
+    while (!signal.aborted && !ctx.controller?.isCancelled() && !ctx.controller?.isPaused()) {
+      const remaining = until - ctx.now().getTime();
+      if (remaining <= 0) break;
+      await sleepWithAbort(remaining, signal);
+    }
+  } finally { off?.(); }
+}
+
 function baseRequest(ctx: EngineContext, role: RunnerRole) {
   return {
     role,
@@ -718,16 +738,23 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     });
     persist(ctx);
     if (workerResult.status === "failed" && retry) {
-      const {delayMs}=notice;
+      // The agent's backoff cap must not shorten an explicit provider cooldown.
+      const providerDelay = task.readOnly && (failure.code === "rate_limit" || failure.code === "provider_error")
+        && Number.isFinite(failure.retryAfterMs) ? failure.retryAfterMs! : 0;
+      const delayMs = task.readOnly ? Math.ceil(Math.max(notice.delayMs, providerDelay)) : notice.delayMs;
+      const retryNotBeforeMs = task.readOnly && delayMs > 0
+        ? Math.min(Number.MAX_SAFE_INTEGER, ctx.now().getTime() + delayMs) : undefined;
       if (delayMs) {
-        recordEvent(ctx,{type:"task_retry_backoff",taskId,message:failure.code === "rate_limit" ? "Worker rate-limited; waiting before retry" : "Waiting before worker rotation",details:{...notice}});
-        persist(ctx);
-        if (!await waitForRetry(ctx, delayMs)) return;
-        if (!task.readOnly && checkControl(ctx, "retry backoff")) return;
+        recordEvent(ctx,{type:"task_retry_backoff",taskId,message:failure.code === "rate_limit" ? "Worker rate-limited; waiting before retry" : "Waiting before worker rotation",details:{...notice,delayMs,retryNotBeforeMs}});
+        if (!task.readOnly) {
+          persist(ctx);
+          if (!await waitForRetry(ctx, delayMs) || checkControl(ctx, "retry backoff")) return;
+        }
       }
       if (ctx.config.routing.escalateOnFailure) applyEscalation(ctx, taskId, "worker failure");
       transition(ctx, { type: "escalate_task", taskId });
       transition(ctx, { type: "rework_started", taskId });
+      if (retryNotBeforeMs !== undefined) getTask(ctx.state,taskId).retryNotBeforeMs = retryNotBeforeMs;
       recordEvent(ctx, {
         type: "task_retry_scheduled",
         message: `task ${taskId} retry scheduled after failure ${task.failureCount}/${ctx.state.limits.maxAttemptsPerTask}`,
@@ -1051,7 +1078,17 @@ async function runBatch(ctx: EngineContext, first: GoalTaskState): Promise<void>
     reviewers: first.readOnly ? ctx.config.rateLimits.maxReviewers ?? 2 : 0,
     checkpoint: () => ctx.state.status === "running" && !ctx.controller?.isPaused() && !checkAbort(ctx,"execution"),
     ready: () => first.readOnly ? eligibleTasks(ctx.state.tasks,ctx.options.estimateMs).filter(task => task.readOnly) : [first],
-    execute: (task, reviewing) => executeOneTask(ctx,task.id,reviewing),
+    execute: async (task, reviewing, yieldForRetry) => {
+      // A restored checkpoint may already be cooling. Never charge an attempt
+      // just to wait, and never use a stale task object after a transition.
+      if (task.retryNotBeforeMs !== undefined && (ctx.controller?.isPaused() || checkAbort(ctx,"reader retry"))) return;
+      if (task.retryNotBeforeMs === undefined || task.retryNotBeforeMs <= ctx.now().getTime()) {
+        await executeOneTask(ctx,task.id,reviewing);
+      }
+      const retryAt = getTask(ctx.state,task.id).retryNotBeforeMs;
+      if (retryAt !== undefined && ctx.state.status === "running")
+        await waitForReaderRetry(ctx,retryAt,yieldForRetry());
+    },
   });
 }
 

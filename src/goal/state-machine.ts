@@ -151,6 +151,7 @@ export function applyTransition(stateInput: GoalState, transition: GoalTransitio
         throw new InvalidGoalTransitionError(state, transition.type);
       }
       task.status = "executing";
+      delete task.retryNotBeforeMs;
       task.startedAt ??= at;
       task.workerAttempts += 1;
       state.phase = "execute";

@@ -50,7 +50,7 @@ export class RunExecution {
   }
 }
 
-interface Node { id: string; dependencies: readonly string[] }
+interface Node { id: string; dependencies: readonly string[]; readOnly?: boolean }
 interface Checkpoint extends Node { status: string; published?: boolean }
 
 // Legacy checkpoints had only completed. Isolated producers explicitly withhold
@@ -84,18 +84,20 @@ export function frontier<T extends Checkpoint>(tasks: readonly T[], estimate?:(t
   };
 }
 
-// A dispatch pass admits each ID once. Re-read checkpoints after each settlement:
+// A dispatch pass admits each ID once unless a reader explicitly yields for retry.
+// Re-read checkpoints after each settlement:
 // Goal replaces its state on transitions; Team publishes serially after review.
 export async function dispatch<T extends Node>(options: {
   limit: number;
   reviewers?: number;
   checkpoint: () => boolean | Promise<boolean>;
   ready: () => T[];
-  execute: (task: T, reviewing: () => Promise<boolean>) => Promise<void>;
+  execute: (task: T, reviewing: () => Promise<boolean>, yieldForRetry: () => AbortSignal) => Promise<void>;
   settle?: (task: T) => Promise<boolean>;
   overlapPublication?: boolean;
 }): Promise<void> {
   const admitted = new Set<string>();
+  const stopping = new AbortController();
   const reservations=new WriteReservations();
   const active = new Set<Promise<void>>();
   const reviews: Array<(grant:boolean)=>void> = [];
@@ -114,10 +116,10 @@ export async function dispatch<T extends Node>(options: {
     active.add(pending);
   }
   async function execute(task:T) {
-    let entered=false, granted=false;
+    let entered=false, granted=false, deferred=false;
     try {
       await options.execute(task,async()=>{
-        if (entered) throw new Error("Duplicate review handoff");
+        if (entered || deferred) throw new Error("Duplicate review handoff");
         entered=true;
         if (!slots || stopped) return !stopped;
         workers--;
@@ -125,10 +127,19 @@ export async function dispatch<T extends Node>(options: {
           reviews.push(ok=>{ granted=ok; resolve(ok); });
           notify();
         });
+      },()=>{
+        if (entered || deferred || options.settle || task.readOnly !== true)
+          throw new Error("Only an unreviewed reader can yield for retry");
+        // Keep the ID reserved and the timer tracked, but not the worker slot.
+        deferred=true;
+        workers--;
+        notify();
+        return stopping.signal;
       });
       if (options.settle && !stopped) prepared.push(task);
     } finally {
-      if (!entered || !slots) workers--;
+      if (deferred) admitted.delete(task.id);
+      else if (!entered || !slots) workers--;
       if (granted) reviewers--;
     }
   }
@@ -164,6 +175,7 @@ export async function dispatch<T extends Node>(options: {
     }
   } finally {
     stopped=true;
+    stopping.abort();
     for (const grant of reviews.splice(0)) grant(false);
     await Promise.allSettled(active);
   }
