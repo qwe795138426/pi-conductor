@@ -194,13 +194,17 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
     const messageBus = request.artifactDir && typeof created.session.steer === "function"
       ? getMessageBus(messageFilePath(request.artifactDir))
       : undefined;
-    let unsubscribeBus: (() => void) | undefined;
+    let unsubscribeBus: ((idle:boolean) => void) | undefined;
+    let settled = false;
     try {
       const { timedOut, aborted } = await promptSession(created.session, promptText, request.timeoutMs, request.signal, () => {
-        unsubscribeBus = messageBus?.subscribe(`worker:${request.task.id}`, async (message: AgentMessage) => {
-          return created.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
-        });
+        const recipient = `worker:${request.task.id}`;
+        const steer = (message: AgentMessage) =>
+          created.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
+        unsubscribeBus = restricted && created.capabilities.readOnly
+          ? messageBus?.bindReader(recipient,steer) : messageBus?.subscribe(recipient,steer);
       },!created.capabilities.readOnly);
+      settled = !timedOut && !aborted;
       if (aborted) {
         return {
           status: "failed",
@@ -259,7 +263,8 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         endedAt: new Date().toISOString(),
       };
     } finally {
-      unsubscribeBus?.();
+      unsubscribeBus?.(settled && !request.signal?.aborted && created.session.isIdle === true &&
+        created.session.pendingMessageCount === 0);
       collector.unsubscribe();
       await created.dispose();
     }

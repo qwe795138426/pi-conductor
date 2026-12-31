@@ -105,13 +105,14 @@ test("two workspaces exchange worker memos only with reciprocal live consent", {
   const received:string[]=[];
   let release!:()=>void;
   const end=new Promise<void>(r=>release=r);
-  function start(runId:string) {
-    const cwd=path.join(temp.dir,runId);
+  function start(runId:string, workspace=runId) {
+    const cwd=path.join(temp.dir,workspace);
     mkdirSync(cwd);
-    const owner=createOrchestrator({cwd,agentDir,artifactRoot,config:defaultConfig()});
+    const root=path.join(artifactRoot,workspace);
+    const owner=createOrchestrator({cwd,agentDir,artifactRoot:root,config:defaultConfig()});
     let ready!:()=>void;
     const started=new Promise<void>(r=>ready=r);
-    const bus=getMessageBus(messageFilePath(path.join(artifactRoot,runId)));
+    const bus=getMessageBus(messageFilePath(path.join(root,runId)));
     const task={id:"T1",scope:"inspect",title:"inspect",dependencies:[],acceptanceCriteria:["ok"],risk:"low" as const,blastRadius:"small" as const,suggestedTier:"auto" as const,checks:[],predictedFiles:[]};
     const running=owner.runGoal({cwd,runId,goal:"inspect",runners:{
       planner:async()=>({tasks:[task]}),reviewer:async()=>({}),goalReviewer:async()=>({}),
@@ -141,8 +142,30 @@ test("two workspaces exchange worker memos only with reciprocal live consent", {
     await assert.rejects(b.bus.sendPeer(answer));
     assert.equal(a.bus.list().find(m=>m.kind==="response")?.replyTo,question.id);
     assert.deepEqual(received,["second:observed","second:advice","first:observations"]);
-    b.owner.controlRun(b.runId,{action:"unlink",peer:a.runId});
-    await assert.rejects(send());
+    // A second workspace can legitimately use the same run and task IDs.
+    // Even with explicit new mutual consent, it cannot answer B's open thread.
+    const pending=await a.bus.sendPeer({from:"worker:T1",to:"run:second/worker:T1",body:"original",kind:"request"});
+    const other=start(b.runId,"third");
+    try {
+      await other.started;
+      other.owner.controlRun(other.runId,{action:"link",peer:a.runId,peerCwd:a.cwd});
+      a.owner.controlRun(a.runId,{action:"link",peer:other.runId,peerCwd:other.cwd});
+      const oldAnswer={...answer,threadId:pending.threadId};
+      await assert.rejects(other.bus.sendPeer(oldAnswer));
+      assert.equal(a.bus.list({threadId:pending.threadId}).length,1);
+      const fresh=await a.bus.sendPeer({from:"worker:T1",to:"run:second/worker:T1",body:"new",kind:"request"});
+      await other.bus.sendPeer({...answer,threadId:fresh.threadId});
+      assert.equal(a.bus.list({threadId:fresh.threadId,kind:"response"}).length,1);
+      a.owner.controlRun(a.runId,{action:"link",peer:b.runId,peerCwd:b.cwd});
+      await b.bus.sendPeer(oldAnswer);
+      assert.equal(a.bus.list({threadId:pending.threadId,kind:"response"}).length,1);
+      b.owner.controlRun(b.runId,{action:"unlink",peer:a.runId});
+      await assert.rejects(send());
+    } finally {
+      other.owner.cancelRun(other.runId);
+      release();
+      await other.running;
+    }
   } finally {
     for(const side of [a,b])side.owner.cancelRun(side.runId);
     release();await Promise.all([a.running,b.running]);

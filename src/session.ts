@@ -541,7 +541,8 @@ function createWorkerMessagingFactory(artifactDir: string, role: string, taskId?
         if (target.startsWith("run:")) {
           if (!["memo","request","response"].includes(kind) || replyTo || (Array.isArray(params.cc) && params.cc.length)) throw new Error("Use a direct memo/request/response without CC or replyTo; correlate via threadId");
           const memo=await bus.sendPeer({from:sender,to:target,kind,body,taskId,threadId:typeof params.threadId==="string"?params.threadId:undefined});
-          return {content:[{type:"text",text:"Peer run accepted message; thread "+memo.threadId}],details:{messageId:memo.id,threadId:memo.threadId}};
+          return {content:[{type:"text",text:`Peer run accepted message; thread ${memo.threadId}. Host receipt only; worker delivery and use are unconfirmed.`}],
+            details:{messageId:memo.id,threadId:memo.threadId,receipt:"host_accepted"}};
         }
         const message = bus.send({
           from: sender,

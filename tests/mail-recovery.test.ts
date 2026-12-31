@@ -28,6 +28,29 @@ test('reopen restores deadlines but never resends a peer request; close cancels 
   assert.deepEqual(next.list({kind:'escalation'}).map(m=>m.threadId),[question.threadId]);
 });
 
+test('restored peer requests keep the original workspace binding and fail closed without one',async t=>{
+  const tmp=makeTempDir();t.after(tmp.cleanup);
+  const file=messageFilePath(tmp.dir);
+  const first=new MessageBus(file);t.after(()=>first.close());
+  const ask={kind:'request' as const,from:'worker:A',to:'run:peer/worker:B',body:'question'};
+  first.setRelay(async()=>{});
+  const legacy=await first.sendPeer(ask);
+  first.setRelay(async()=>{},()=> 'original');
+  const request=await first.sendPeer(ask);
+  first.close();
+  let workspace='replacement';
+  const next=new MessageBus(file);t.after(()=>next.close());
+  next.setRelay(async()=>{},id=>id==='peer'?workspace:undefined);
+  next.subscribe('worker:A',()=>true);
+  const reply=(threadId:string)=>next.receivePeer({from:ask.to,to:ask.from,threadId,kind:'response',body:'answer'});
+  assert.throws(()=>reply(request.threadId),/Unmatched/);
+  workspace='original';
+  assert.throws(()=>reply(legacy.threadId),/Unmatched/);
+  assert.equal(reply(request.threadId).replyTo,request.id);
+  assert.throws(()=>reply(request.threadId),/Unmatched/);
+  assert.equal(next.list({kind:'response'}).length,1);
+});
+
 test('direct answers retain a single correlation on repeated submission',async t=>{
   const tmp=makeTempDir();t.after(tmp.cleanup);const bus=new MessageBus(messageFilePath(tmp.dir));t.after(()=>bus.close());
   const q=bus.call({from:'worker:A',to:'worker:B',body:'test'});
