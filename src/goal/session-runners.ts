@@ -1,4 +1,5 @@
 import { classifyFailure } from "../retry.ts";
+import { HandoffBlocked, segmentedReader, type ReaderHandoff } from "../reader-handoff.ts";
 import { taskCategory, clampThinkingLevel, getSupportedThinkingLevels, type AdaptiveModelRouter } from "../model-router.ts";
 import { SessionOutput } from "../session-output.ts";
 import { getMessageBus, messageFilePath, formatMessageForPrompt, type AgentMessage } from "../messaging.ts";
@@ -22,6 +23,7 @@ import type {
 } from "./types.ts";
 
 export interface SessionGoalRunnerOptions {
+  readerHandoff?: ReaderHandoff;
   onUsage?:(role:string,usage:import("../orchestrator/usage.ts").TokenUsageSnapshot,model?:string)=>void;
   inspectionOnly?: boolean;
   config: ConductorConfig;
@@ -135,7 +137,8 @@ async function runSession(
   const mayVerify = reviewer && !options.inspectionOnly && !inspectOnly &&
     (role !== "goal-reviewer" || (request as GoalReviewerRequest).canDelegateChecks === true);
   const workerGrants = mayVerify ? resolveCapabilityGrants(options.config,"worker",{overrides:roleOverrideFor(options,"worker")}) : undefined;
-  const sessionResult = await createIsolatedWorkerSession({
+  const open = (preparedReader = false) => createIsolatedWorkerSession({
+    preparedReader,
     reviewChecks: !!workerGrants && !workerGrants.readOnly && workerGrants.directTools.includes("bash"),
     config: options.config,
     role,
@@ -156,6 +159,13 @@ async function runSession(
     systemPrompt: `You are the pi-conductor ${role}. Follow the requested output contract precisely. Work in ${request.cwd}.`,
   });
 
+  const initial = await open();
+  const reader = request as WorkerRequest;
+  const segmented = role === "worker" && inspectOnly && reader.attempt === 1 && !reader.verificationOnly &&
+      options.readerHandoff && options.readerHandoff.taskId === taskId
+    ? segmentedReader(initial, () => open(true), reader, options.readerHandoff, options.onUsage)
+    : undefined;
+  const sessionResult = segmented ?? initial;
   const output = new SessionOutput(event => options.onActivity?.({...event, role, taskId}));
   output.onUsage=usage=>options.onUsage?.(role,usage,sessionResult.capabilities.model?.ref);
   if(role==="worker") output.setWorkerScope(request.cwd,(request as WorkerRequest).task.predictedFiles);
@@ -254,7 +264,8 @@ async function runSession(
     }
     if (output.stalled) return {status:"blocked",summary:"Repeated identical tool failures",turns:output.turns,retryable:false};
     if (output.budgetReached) return {status:"blocked",summary:"turn budget exhausted",turns:output.turns};
-    const parsedTaskResult = parseTaskResultBlock(output.answer());
+    const text = output.answer();
+    const parsedTaskResult = segmented ? segmented.terminalResult(text) : parseTaskResultBlock(text);
     const modelRef = sessionResult.capabilities.model?.ref;
     // The SDK finishing a prompt is not proof the worker completed its task.
     if (role === "worker" && !parsedTaskResult) {
@@ -266,8 +277,8 @@ async function runSession(
     return {
       status: parsedTaskResult?.status ?? "done",
       checkReceipts: output.checkReceipts,
-      summary: parsedTaskResult?.summary || output.text.trim().slice(0, 500),
-      text: output.text,
+      summary: parsedTaskResult?.summary || text.trim().slice(0, 500),
+      ...(segmented ? {readerEvidence: text} : {text}),
       turns: output.turns || 1,
       model: sessionResult.capabilities.model?.ref,
       thinkingLevel: sessionResult.capabilities.thinkingLevel,
@@ -275,6 +286,7 @@ async function runSession(
       endedAt: new Date().toISOString(),
     };
   } catch (error) {
+    if (error instanceof HandoffBlocked) return {status:"blocked",summary:error.message,turns:output.turns || 1,retryable:false};
     const message = error instanceof Error ? error.message : String(error);
     const failure = classifyFailure(message);
     recordRoleFailure(failure);

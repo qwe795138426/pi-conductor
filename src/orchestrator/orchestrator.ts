@@ -800,7 +800,9 @@ export class Orchestrator {
 
     const execution = this.execution(runId,!options.runners);
     const session=this.sessionOptions(runId,"goal",cwd,runConfig);
-    const raw = options.runners ?? createSessionGoalRunners(session);
+    const readerHandoff = !options.runners && !resumeDir && !continueDir && options.readerHandoff ? {...options.readerHandoff,
+      canContinue: () => !controller.isPaused() && !controller.isCancelled() && !options.signal?.aborted} : undefined;
+    const raw = options.runners ?? createSessionGoalRunners({...session,readerHandoff});
     const runDir = resolveGoalRunDir({ cwd, runId, config: this.config,
       runDir: options.runDir, artifactRoot: options.artifactRoot ?? this.artifactRoot });
     if (!resumeDir && !continueDir) this.maintain(runConfig,runDir,options.signal);
@@ -811,6 +813,7 @@ export class Orchestrator {
     const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress, options.signal);
     try {
       const runOptions = {
+        segmentedReaderTaskId: readerHandoff?.taskId,
         anchor: options.runners ? undefined : goalAnchor(this.agentDir,cwd,runId,{
           roles:this.rolePoliciesForMode("goal"),review:runConfig.review,
           gates:this.gates.requiredKindsList().sort(),autoApprove:this.gates["autoApprove"],
@@ -1031,7 +1034,10 @@ export class Orchestrator {
       const report=session.onActivity;
       session.onActivity=event=>{interruption.receipt.activity(event.taskId,event.kind);report(event);};
     }
-    const runners = createSessionTeamRunners({...session,beforeResponse:interruption?()=>interruption.receipt.close():undefined});
+    const runners = createSessionTeamRunners({...session,beforeResponse:interruption?()=>interruption.receipt.close():undefined,
+      readerHandoff: !recovery && !interruption && options.readOnly && options.readerHandoff ? {...options.readerHandoff,
+        canContinue: () => !controller.isPaused() && !controller.isCancelled() && !options.signal?.aborted} : undefined,
+    });
     const worker = options.worker ?? runners.worker;
     const arbiter = options.arbiter ?? runners.arbiter;
     const runDir = resolveTeamRunDir({ repoRoot, runId, config: this.config,

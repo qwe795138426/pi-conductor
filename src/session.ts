@@ -775,7 +775,7 @@ export async function createIsolatedWorkerSession(options: WorkerSessionOptions)
     if (options.artifactDir) {
       const dir = path.join(options.artifactDir, "sessions");
       mkdirSync(dir, { recursive: true });
-      const file = `${sanitizeFilePart(role)}-${sanitizeFilePart(options.taskId ?? "session")}.json`;
+      const file = `${options.preparedReader ? "prepared-" : ""}${sanitizeFilePart(role)}-${sanitizeFilePart(options.taskId ?? "session")}.json`;
       capabilitiesPath = path.join(dir, file);
       const text = `${JSON.stringify({ ...modelCapabilities, sessionId: result.session.sessionId, sessionFile: result.session.sessionFile }, null, 2)}\n`;
       writeFileSync(capabilitiesPath, text, "utf8");

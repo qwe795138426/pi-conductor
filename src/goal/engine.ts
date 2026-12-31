@@ -636,8 +636,11 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
     base.capabilities = {...base.capabilities,network:false,mcp:[],
       tools:base.capabilities.tools.filter(t=>["read","grep","find","ls","bash"].includes(t))};
   }
+  const segmented = task.readOnly && !verificationOnly && task.workerAttempts === 1 && ctx.options.segmentedReaderTaskId === taskId;
   const workerRequest: WorkerRequest = {
     ...base,
+    ...(segmented ? {handoffLive: () => ctx.state.status === "running" &&
+      ctx.now().getTime() < Date.parse(ctx.state.deadlineAt)} : {}),
     verificationOnly,
     remainingTurns: ctx.state.limits.maxTurnsPerTask - task.turns,
     role: "worker",
@@ -738,6 +741,13 @@ async function executeOneTask(ctx: EngineContext, taskId: string, reviewing: () 
       details: { status: workerResult.status, timedOut: workerResult.timedOut, errorCode: failure.code, retryable: failure.retryable, retryAfterMs: failure.retryAfterMs },
     });
     persist(ctx);
+    if (segmented) {
+      // A completed segment can already have consumed paid calls. Do not let
+      // the ordinary failure path launch another worker or an implicit replan.
+      transition(ctx, {type:"task_blocked", taskId, reason:workerResult.summary});
+      stopWith(ctx, "blocked", workerResult.summary || "Interrupted segmented inspection");
+      return;
+    }
     if (workerResult.status === "failed" && retry) {
       // The agent's backoff cap must not shorten an explicit provider cooldown.
       const providerDelay = task.readOnly && (failure.code === "rate_limit" || failure.code === "provider_error")

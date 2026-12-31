@@ -553,6 +553,8 @@ export interface PiSdkLike {
 }
 
 export interface WorkerSessionOptions {
+  /** Keep metadata for a cold reader separate from the still-owning session. */
+  preparedReader?: boolean;
   reviewChecks?: boolean;
   beforeResponse?:()=>void;
   onStreamActivity?: (event: import("./core/stream-watch.ts").StreamActivity, provider: string) => void;

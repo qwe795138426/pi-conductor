@@ -209,6 +209,8 @@ export interface PlannerRequest extends RunnerRequestBase {
 }
 
 export interface WorkerRequest extends RunnerRequestBase {
+  /** Same clock and terminal state as the owning Goal, including during a cold swap. */
+  handoffLive?: () => boolean;
   predecessorNotes?: string[];
   verificationOnly?: boolean;
   role: "worker";
@@ -252,6 +254,9 @@ export interface CheckReceipt {
 }
 
 export interface RunnerResult {
+  /** Raw evidence for an already parsed segmented worker result. Unlike
+   * legacy text, this is never a source of status or summary. */
+  readerEvidence?: string;
   beforeTools?: boolean;
   checkReceipts?: CheckReceipt[];
   status?: "done" | "partial" | "blocked" | "failed";
@@ -394,6 +399,7 @@ export type ApprovalGateHook = (
 ) => Promise<ApprovalGateDecision> | ApprovalGateDecision;
 
 export interface GoalRunOptions {
+  segmentedReaderTaskId?: string;
   anchor?:ReturnType<typeof import("../core/checkpoint-anchor.ts").goalAnchor>;
   config: ConductorConfig;
   goal: string;

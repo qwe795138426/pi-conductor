@@ -36,7 +36,7 @@ export function normalizeWorkerResult(result: RunnerResult, fallbackSummary = ""
   return {
     status,
     summary,
-    text: result.text,
+    text: result.text ?? result.readerEvidence,
     effectiveDurationMs:result.startedAt && result.endedAt ? Date.parse(result.endedAt)-Date.parse(result.startedAt) : undefined,
     checkReceipts: result.checkReceipts,
     beforeTools: result.beforeTools,
