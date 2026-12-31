@@ -7,7 +7,14 @@
 
 ## 安装与加载
 
-从 GitHub 公开仓库安装（无需 npm 发布，会写入 Pi 的包配置）：
+本项目的 npm 包名是 **`pi-conductor-orchestrator`**，不是 `pi-conductor`。请先核对注册表版本和仓库地址；1.1.0 上架后可按版本安装：
+
+```bash
+npm view pi-conductor-orchestrator@1.1.0 repository.url version
+pi install npm:pi-conductor-orchestrator@1.1.0
+```
+
+也可直接从 GitHub 公开仓库安装（会写入 Pi 的包配置）：
 
 ```bash
 pi install git:github.com/qwe795138426/pi-conductor
@@ -22,13 +29,13 @@ pi -e git:github.com/qwe795138426/pi-conductor
 本地开发时也可直接加载或安装：
 
 ```bash
-pi -e /home/fyn/项目/pi-conductor
+pi -e ./pi-conductor
 pi install ./pi-conductor
 ```
 
-> Pi 扩展商店依赖 npm 发布；当前尚未发布到 npm，请使用上面的 GitHub 源或本地路径。
+> npm 包包含 Pi 扩展和运行所需的共享 core，不包含独立的 Paseo 看板插件。许可与来源见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 
-包清单在 `package.json` 的 `pi.extensions` 中指向 `./src/index.ts`。最低宿主版本为 Pi 1.12.0（包含 semver 7.8.6 的 [安全修复](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)），请先完成旧宿主的活动任务，再通过 Pi 的正常更新方式升级宿主及扩展。可使用 `pi --offline -e /home/fyn/项目/pi-conductor --list-models` 无网络、无模型调用核对虚拟模型注册。
+包清单在 `package.json` 的 `pi.extensions` 中指向 `./src/index.ts`。最低宿主版本为 Pi 1.12.0（包含 semver 7.8.6 的 [安全修复](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)），请先完成旧宿主的活动任务，再通过 Pi 的正常更新方式升级宿主及扩展。可使用 `pi --offline -e ./pi-conductor --list-models` 无网络、无模型调用核对虚拟模型注册。
 
 加载后可用虚拟模型：
 
@@ -179,7 +186,7 @@ return result;
 
 ### 0.8.0：Paseo 原生运行看板
 
-Pi 与 Paseo 插件分别安装。后者是有宿主权限的可信插件，先审查代码；Paseo ≥ 0.22.4 且已开启插件时，从已核验的发布包解压目录或相应版本的检出目录执行：
+Pi 与 Paseo 插件分别安装。后者是有宿主权限的可信插件，先审查代码；Paseo ≥ 0.22.4 且已开启插件时，从含完整 `paseo-conductor/` 的对应版本 Git 源码目录执行（不是 npm 安装目录）：
 
 ```sh
 paseo plugin install "$PWD/paseo-conductor"
@@ -520,13 +527,13 @@ npm run check:install  # 打包独立安装，验证 8 个虚拟模型及本地 
 - TUI 渲染/widget/dashboard 控制；
 - 扩展入口 fake-Pi 加载/命令/工具注册 smoke（以及 `pi --offline -e` headless/RPC 加载验证）。
 
-Headless 加载冒烟（不修改用户设置）：
+在仓库根目录执行 Headless 加载冒烟（不修改用户设置）：
 
 ```bash
 TMP=$(mktemp -d)
-pi --offline -e /home/fyn/项目/pi-conductor --agent-dir "$TMP" --no-session --list-models
+pi --offline -e "$PWD" --agent-dir "$TMP" --no-session --list-models
 # 或通过 RPC 检查命令注册与 widget/status：
-printf '%s\n' '{"id":"1","type":"get_commands"}' | pi --offline -e /home/fyn/项目/pi-conductor --agent-dir "$TMP" --no-session --mode rpc
+printf '%s\n' '{"id":"1","type":"get_commands"}' | pi --offline -e "$PWD" --agent-dir "$TMP" --no-session --mode rpc
 rm -rf "$TMP"
 ```
 
