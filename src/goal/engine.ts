@@ -148,6 +148,7 @@ function emitProgress(ctx: EngineContext, input: { type: string; taskId?: string
     type: input.type,
     runId: ctx.state.runId,
     mode: "goal",
+    ...(input.type === "task_retry_scheduled" ? {deadlineAt: ctx.state.deadlineAt} : {}),
     phase: ctx.state.phase,
     status: ctx.state.status,
     taskId: input.taskId,

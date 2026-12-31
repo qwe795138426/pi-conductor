@@ -340,6 +340,8 @@ export interface RunActivityEvent {
 }
 
 export interface RunProgressUpdate {
+  /** Original Goal deadline when a worker retry is scheduled. */
+  deadlineAt?: string;
   recentWork?: string[];
   type: string;
   message: string;
@@ -508,6 +510,8 @@ export interface WorkerSessionLike {
   steer?(text: string, images?: unknown[], options?: unknown): unknown;
   sessionId?: string;
   sessionFile?: string;
+  readonly isIdle?: boolean;
+  readonly pendingMessageCount?: number;
 }
 
 export interface ResourceLoaderLike {

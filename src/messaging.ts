@@ -88,6 +88,7 @@ function priorityRank(priority: AgentMessagePriority): number {
 
 const MAX_DELIVERY_ATTEMPTS = 4;
 const INITIAL_RETRY_DELAY_MS = 100;
+const MAX_CONSULTATIONS = 64;
 const DEFAULT_CONSULTATION_TIMEOUT_MS = 60_000;
 const MAX_CONSULTATION_TIMEOUT_MS = 300_000;
 
@@ -335,6 +336,14 @@ export interface MessageMatch {
 
 type MessageHandler = (message: AgentMessage) => Promise<unknown> | unknown;
 
+interface WorkerMailbox {
+  handler?: MessageHandler;
+  off: () => void;
+  retryEligible?: () => boolean;
+  steering: number;
+  buffered: Set<string>;
+}
+
 const liveBuses = new Map<string, MessageBus>();
 
 /** Event-driven in-process bus. The JSONL store is an audit trail, not the delivery mechanism. */
@@ -345,9 +354,11 @@ export class MessageBus {
   private readonly now: () => Date;
   private connectionSeq = 0;
   private readonly inFlight = new Set<string>();
+  private readonly workers = new Map<string, WorkerMailbox>();
   private readonly retryTimers = new Map<string, { recipient: string; timer: ReturnType<typeof setTimeout> }>();
   private readonly consultations = new Map<string, { request: AgentMessage; timer: ReturnType<typeof setTimeout> }>();
   private relay?: (message: AgentMessage) => Promise<void>;
+  private peerScope?: (runId: string) => string | undefined;
   private closed = false;
 
   constructor(filePath: string, options: MessageStoreOptions = {}) {
@@ -356,9 +367,10 @@ export class MessageBus {
     this.store = new MessageStore(this.filePath, { now: this.now });
   }
 
-  setRelay(relay?: (message: AgentMessage) => Promise<void>): void {
+  setRelay(relay?: (message: AgentMessage) => Promise<void>, peerScope?: (runId: string) => string | undefined): void {
     if (this.closed && relay) throw new Error("Message bus is closed");
     this.relay = relay;
+    this.peerScope = peerScope;
   }
 
   closeConsultations(): void {
@@ -371,10 +383,11 @@ export class MessageBus {
     if (this.closed) return;
     this.closed = true;
     this.closeConsultations();
+    for (const name of this.workers.keys()) this.dropWorker(name);
     for (const entry of this.retryTimers.values()) clearTimeout(entry.timer);
     this.retryTimers.clear();
     this.subscribers.clear();
-    this.relay = undefined;
+    this.setRelay(undefined);
   }
 
   private assertOpen(): void {
@@ -386,8 +399,10 @@ export class MessageBus {
       if (recovering) return;
       throw new Error("Expert request capacity exceeded or duplicate thread");
     }
-    if (recovering && this.consultations.size >= 64) return;
-    if (!recovering && this.consultations.size >= 64) throw new Error("Expert request capacity exceeded or duplicate thread");
+    if (this.consultations.size >= MAX_CONSULTATIONS) {
+      if (recovering) return;
+      throw new Error("Expert request capacity exceeded or duplicate thread");
+    }
     const savedDeadline = Date.parse(request.replyDeadlineAt ?? "");
     const created = Date.parse(request.createdAt);
     // Historical records had no explicit deadline and used the 60 second default.
@@ -430,11 +445,20 @@ export class MessageBus {
 
   receivePeer(input: SendAgentMessageInput & { threadId: string }): AgentMessage {
     this.assertOpen();
+    const slot = this.workers.get(input.to);
+    if (slot && !slot.handler && (input.kind !== "response" || !this.canBufferReply(input.to,input.threadId)))
+      throw new Error("No active target worker");
     if (input.kind !== "response") return this.send(input);
     const match = this.consultations.get(input.threadId)?.request;
     if (!match || input.from !== match.to || input.to !== match.from) throw new Error("Unmatched expert response");
+    // A live reciprocal link authorizes current traffic, not a different
+    // workspace's earlier consultation with the same run and worker names.
+    const scope = this.peerScope?.(match.to.split("/")[0].slice(4));
+    if ((this.peerScope && !scope) || match.metadata?.peerWorkspace !== scope)
+      throw new Error("Unmatched expert response");
     const response = this.reply(match.id, input);
     if (!response) throw new Error("Missing request");
+    if (slot?.retryEligible) slot.buffered.add(response.id);
     return response;
   }
 
@@ -444,8 +468,10 @@ export class MessageBus {
         !input.from.startsWith("worker:") || input.cc?.length || Buffer.byteLength(input.body) > 8192) throw new Error("Invalid peer memo");
     const kind = input.kind ?? "memo";
     if (!["memo", "request", "response"].includes(kind) || (kind === "response" && !input.threadId)) throw new Error("Invalid expert message");
-    if (kind === "request" && this.consultations.size >= 64) throw new Error("Expert request capacity exceeded or duplicate thread");
-    const memo = this.store.send({ ...input, threadId: kind === "request" ? undefined : input.threadId, kind, requiresReply: kind === "request" },
+    if (kind === "request" && this.consultations.size >= MAX_CONSULTATIONS) throw new Error("Expert request capacity exceeded or duplicate thread");
+    const scope = kind === "request" ? this.peerScope?.(input.to.split("/")[0].slice(4)) : undefined;
+    const memo = this.store.send({ ...input, threadId: kind === "request" ? undefined : input.threadId, kind, requiresReply: kind === "request",
+        ...(scope ? {metadata:{...input.metadata, peerWorkspace:scope}} : {}) },
       kind === "request" ? { replyTimeoutMs: timeoutMs } : {});
     if (kind === "request") this.trackRequest(memo);
     try {
@@ -461,7 +487,7 @@ export class MessageBus {
   }
 
   activeWorkers(): string[] {
-    return [...this.subscribers.keys()].filter(key => key.startsWith("worker:"));
+    return [...this.subscribers.keys()].filter(key => key.startsWith("worker:") && this.hasSubscriber(key));
   }
 
   send(input: SendAgentMessageInput): AgentMessage {
@@ -471,7 +497,7 @@ export class MessageBus {
       if (duplicate) return duplicate;
     }
     const consultation = isConsultation({ kind: input.kind ?? "memo", from: clean(input.from), to: clean(input.to) });
-    if (consultation && (this.consultations.size >= 64 || (input.threadId && this.consultations.has(input.threadId)))) {
+    if (consultation && (this.consultations.size >= MAX_CONSULTATIONS || (input.threadId && this.consultations.has(input.threadId)))) {
       throw new Error("Expert request capacity exceeded or duplicate thread");
     }
     const message = this.store.send(input, consultation ? { replyTimeoutMs: DEFAULT_CONSULTATION_TIMEOUT_MS } : {});
@@ -565,8 +591,92 @@ export class MessageBus {
     };
   }
 
+  // The subscription owns only the slot, never the first session's closure.
+  private subscribeReader(name: string, slot: WorkerMailbox) {
+    return this.subscribe(name, async message => {
+      if (!slot.handler) return false;
+      slot.steering++;
+      try { return await slot.handler(message); }
+      finally { slot.steering--; }
+    });
+  }
+
+  bindReader(name: string, handler: MessageHandler): (idle:boolean) => void {
+    this.assertOpen();
+    let prior = this.workers.get(name);
+    if (prior?.handler) throw new Error("Worker session already attached");
+    if (prior?.retryEligible && !prior.retryEligible()) {
+      this.dropWorker(name);
+      prior = undefined;
+    }
+    const slot: WorkerMailbox = prior ?? {off:()=>{}, steering:0, buffered:new Set()};
+    slot.handler = handler;
+    slot.retryEligible = undefined;
+    if (!prior) {
+      this.workers.set(name, slot);
+      slot.off = this.subscribeReader(name, slot);
+    } else {
+      void this.flush(name, true).catch(()=>{ /* Still unread on disk. */ });
+    }
+    let detached = false;
+    return idle => {
+      if (detached || slot.handler !== handler) return;
+      detached = true;
+      slot.handler = undefined;
+      if (!idle || slot.steering || ![...this.consultations.values()].some(({request}) =>
+        request.from === name && request.to.startsWith("run:"))) this.dropWorker(name);
+    };
+  }
+
+  workerProgress(taskId:string, event:string, eligible:()=>boolean = () => true) {
+    const name = "worker:" + taskId;
+    const slot = this.workers.get(name);
+    if (!slot || slot.handler) return;
+    if (event === "task_retry_scheduled") {
+      // A manual ACK is only a read receipt. Match durable replies separately:
+      // they can outlive delivery or precede the parent status update.
+      const messages = this.store.list();
+      const pending = new Map<string, AgentMessage>();
+      for (const request of messages) {
+        if (address(request.from) === name && request.requiresReply &&
+            request.metadata?.category === "permission" && request.status !== "resolved")
+          pending.set(request.id, request);
+      }
+      for (const reply of messages) {
+        if (!pending.size) break;
+        const request = reply.replyTo && pending.get(reply.replyTo);
+        if (request && request.threadId && isCorrelatedReply(request, reply)) pending.delete(request.id);
+      }
+      if (pending.size || !eligible()) this.dropWorker(name);
+      else slot.retryEligible = eligible;
+    } else if (event === "task_timeout" || event === "task_blocked" || event === "task_failed" || event === "task_worker_done" ||
+      event === "task_prepared" || event === "task_completed") this.dropWorker(name);
+  }
+
+  canBufferReply(name:string, thread:string): boolean {
+    const slot = this.workers.get(name);
+    const request = this.consultations.get(thread)?.request;
+    // Only a previously opened consultation can produce a buffered reply.
+    // The original per-run limit (64), size and absolute deadline still apply.
+    return !!slot?.retryEligible?.() && slot.buffered.size < MAX_CONSULTATIONS && !!request && request.from === name &&
+      request.to.startsWith("run:") && Date.parse(request.replyDeadlineAt ?? "") > this.now().getTime();
+  }
+
+  private dropWorker(name:string) {
+    const slot = this.workers.get(name);
+    if (!slot) return;
+    this.workers.delete(name);
+    slot.handler = undefined;
+    slot.off();
+    for (const id of slot.buffered) {
+      try { this.store.deadLetter(id); } catch { /* Do not interrupt run shutdown. */ }
+    }
+  }
+
   hasSubscriber(recipient: string): boolean {
-    return (this.subscribers.get(address(recipient))?.size ?? 0) > 0;
+    const name = address(recipient);
+    const slot = this.workers.get(name);
+    return slot ? !!slot.handler : (this.subscribers.get(name)?.size ?? 0) > 0;
   }
 
   inbox(recipient: string, options: { unreadOnly?: boolean } = {}): AgentMessage[] {
@@ -634,7 +744,9 @@ export class MessageBus {
   }
 
   private async deliver(recipient: string, snapshot: AgentMessage, entries: Set<{ handler: MessageHandler; match?: MessageMatch }>, reconnected = false): Promise<void> {
-    if (this.closed) return;
+    // Parked mail is already durable. Don't burn steering attempts or issue a
+    // delivery receipt until the replacement session actually accepts it.
+    if (this.closed || !this.hasSubscriber(recipient)) return;
     const key = this.retryKey(recipient, snapshot.id);
     if (this.inFlight.has(key)) return;
     const message = this.store.inbox(recipient, { unreadOnly: true }).find(item => item.id === snapshot.id);
@@ -662,8 +774,13 @@ export class MessageBus {
         } catch { /* A rejected steer is a failed push. */ }
       }
       if (this.closed) return;
+      // A response already accepted during handover gets one steering attempt.
+      // Failure can be ambiguous; never replay it into another session.
+      const buffered = this.workers.get(recipient)?.buffered.delete(message.id);
       if (accepted) {
         this.store.markDelivered([message.id], recipient);
+      } else if (buffered) {
+        this.store.deadLetter(message.id);
       } else if (attempted && retriable) {
         const failed = this.store.recordDeliveryFailure(message.id, recipient);
         if (failed && isPendingFor(failed, recipient)) this.scheduleRetry(recipient, failed);

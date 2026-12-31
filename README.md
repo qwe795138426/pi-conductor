@@ -110,7 +110,9 @@ Goal 在成功执行待审、暂停和未完成退出时尝试建立可恢复快
 {"action":"link","cwd":"/projects/b","runId":"ui","peer":"api","peerCwd":"/projects/a"}
 ```
 
-然后 api 的 worker 可以调用 `send_message`，如 `{"to":"run:ui/worker:T2","kind":"memo","body":"接口返回字段为 items"}`。对方可沿同一个 threadId 发回备忘录。允许直达在线 worker 的 memo、request、response（8 KiB），不跨运行广播、抄送或执行审批。请求用 kind=request，回复用 kind=response、原 threadId 和原发件地址。仅匹配的双端、线程接收一次回复；超时（60 秒）转请本运行 orchestrator，不阻占执行名额，不自动启动额外模型。只在运行活跃期间计时，结束会取消定时器，重启不恢复计时。收到的内容是线索，不是授权或验收证明。已接收只代表目标宿主入队，不代表模型采纳；超时可能已经送达，不能盲重发。主机同用户进程属于信任边界，不对抗恶意本地进程。运行结束清空本端授权，或用 `{"action":"unlink","cwd":"/projects/a","runId":"api","peer":"ui"}` 撤销。宿主也可用 action=message、cwd、runId、to=worker:T2、message 定向引导单个在线任务。
+然后 api 的 worker 可以调用 `send_message`，如 `{"to":"run:ui/worker:T2","kind":"memo","body":"接口返回字段为 items"}`。对方可沿同一个 threadId 发回备忘录。允许直达在线 worker 的 memo、request、response（8 KiB），不跨运行广播、抄送或执行审批。请求用 kind=request，回复用 kind=response、原 threadId 和原发件地址。仅匹配的双端、原对端工作区和线程接收一次回复。同名运行改连其他工作区后，新工作区不能回答旧请求；旧版未记录工作区身份的请求不能自动匹配跨运行回复。超时（默认 60 秒）转请本运行 orchestrator，不阻占执行名额，不自动启动额外模型。结束会取消定时器；若重新打开原信箱并订阅，按已记录的绝对期限恢复未答请求，不重发原请求，也不恢复跨运行授权。收到的内容是线索，不是授权或验收证明。已接收只代表目标宿主入队，不代表模型采纳；超时可能已经送达，不能盲重发。主机同用户进程属于信任边界，不对抗恶意本地进程。运行结束清空本端授权，或用 `{"action":"unlink","cwd":"/projects/a","runId":"api","peer":"ui"}` 撤销。宿主也可用 action=message、cwd、runId、to=worker:T2、message 定向引导单个在线任务。
+
+**只读 worker 的换会话空窗**：Goal/Team 内置只读 worker 的旧 Pi 会话已静止、没有待处理输入或在途投递，且引擎已安排任务重试时，原宿主可暂存原线程的匹配 `response`。该 worker 有未答的 `permission` 咨询时不开此窗口。只有显式 `resolved` 或信箱中能按原请求 ID、线程和收发双方匹配的答复才算结清；手动 ACK 只是已读。咨询答复不替代正式审批，不改变引擎的重试决定。外部取消、Goal 原截止时间已到或 Team 已报告任务超时时，停止接收空窗回复。仍校验双向授权、工作区、对端、线程、大小及原咨询期限（每运行最多 64 个未答咨询）。此时不算在线，不接新跨运行请求、memo 或定向引导。同运行消息沿用原信箱。下一次尝试接入后，暂存回复只尝试注入一次；注入失败或未接入即结束记为死信。宿主接收不代表 Pi 已注入，更不代表模型采纳。消息不会触发任务重试、自动重发、延长执行时限或重置预算。这不是长会话自动切换策略。
 
 ### 跨进程运行控制（Linux / macOS / Windows）
 
@@ -296,7 +298,7 @@ paseo plugin reload paseo-conductor
 - `/conductor abilities [role]` 查看模型的分类历史。首审、返工、超时、协议失败、耗时等样本用于同级选择，不覆盖池限制或手工优先级，不用价格。阶段耗时按项目、类别与影响范围统计，至少三个样本；仅在整次成功且开启 recordDecisions 时写入。角色耗时含会话内等待，不是纯生成时间。
 - 内置角色在所有合格候选都明确额度冷却时，先等最早到期（最多 30 分钟），不占角色槽，仍受取消和超时限制。不是进程退出后的自动重启。运行中每 15 秒检查，在线 worker 静默 120 秒发送一次提醒，240 秒升级；不打断工具、不重放写入，不把人工等待算成卡死。Team 独立工作树按 predictedFiles 的同名及父子路径互斥至发布；不解释 glob 或推断未声明写入。
 - 已发布任务将审核证据、来源和最多 8 个可核验文件摘要纳入检查点。仅向依赖后继投影，摘要变化时忽略相关事实；无可用摘要的证据只按任务版本检查。它们不是指令或验收凭据。
-- 运行内 send_message 增加 query、consult、directive、report、notice、objection、evidence。消息不授权；按收件人有界重投，失败进入死信。订阅时恢复未答咨询期限及待投消息，不轮询。重复的关联回复只投一次；不承诺崩溃下恰好一次。跨运行仍需双向授权和在线端点，只允许 memo/request/response。
+- 运行内 send_message 增加 query、consult、directive、report、notice、objection、evidence。消息不授权；按收件人有界重投，失败进入死信。订阅时恢复未答咨询期限及待投消息，不轮询。重复的关联回复只投一次；不承诺崩溃下恰好一次。跨运行仍需双向授权，只允许 memo/request/response；在线端点要求及只读 worker 换会话时的回复例外见 §0.4。
 
 ### 预演 Team
 

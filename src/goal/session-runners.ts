@@ -171,7 +171,8 @@ async function runSession(
     options.onOutcome?.({ modelRef: ref, sessionId, role, taskKind: role === "worker" ? taskCategory((request as WorkerRequest).task) : taskKindForRole(role), failure: true, errorCode: failure.code, quotaExhausted: failure.code === "quota_exhausted" });
   };
   let unsubscribe: (() => void) | undefined;
-  let unsubscribeBus: (() => void) | undefined;
+  let unsubscribeBus: ((idle:boolean) => void) | undefined;
+  let settled = false;
   try {
     if (request.signal?.aborted) return {status:"failed",error:"cancelled",summary:role + " cancelled",turns:0};
     unsubscribe = output.subscribe(sessionResult.session,request.remainingTurns);
@@ -196,9 +197,10 @@ async function runSession(
       });
       const promptPromise = Promise.resolve(sessionResult.session.prompt?.(promptText));
       if(!sessionResult.capabilities.readOnly) trackWriter(promptPromise);
-      unsubscribeBus = messageBus?.subscribe(recipient, async (message: AgentMessage) => {
-        return sessionResult.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
-      });
+      const steer = (message: AgentMessage) =>
+        sessionResult.session.steer?.(formatMessageForPrompt(message), undefined, { source: "extension" });
+      unsubscribeBus = role === "worker" && inspectOnly && sessionResult.capabilities.readOnly
+        ? messageBus?.bindReader(recipient,steer) : messageBus?.subscribe(recipient,steer);
       const outcome = await Promise.race([
         promptPromise.then(() => "done" as const),
         new Promise<"timeout">((resolve) => {
@@ -209,6 +211,7 @@ async function runSession(
         }),
         abortPromise,
       ]);
+      settled = outcome === "done";
       if (outcome === "aborted") aborted = true;
     } finally {
       if (timer) clearTimeout(timer);
@@ -289,7 +292,8 @@ async function runSession(
       endedAt: new Date().toISOString(),
     };
   } finally {
-    unsubscribeBus?.();
+    unsubscribeBus?.(settled && !request.signal?.aborted && sessionResult.session.isIdle === true &&
+      sessionResult.session.pendingMessageCount === 0);
     unsubscribe?.();
     await sessionResult.dispose();
   }

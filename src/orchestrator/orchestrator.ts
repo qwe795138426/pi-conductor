@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { publishBoard } from "../../paseo-conductor/server/core/live.ts";
 import { dashboardGraph, type GraphTask } from "../core/dashboard-graph.ts";
 import { sleepWithAbort } from "../retry.ts";
@@ -466,7 +466,7 @@ export class Orchestrator {
     return [...(this.recentWork.get(runId) ?? [])];
   }
 
-  private workReporter(runId: string, mode: "goal" | "team", dir: string, callback?: (update: RunProgressUpdate) => void) {
+  private workReporter(runId: string, mode: "goal" | "team", dir: string, callback?: (update: RunProgressUpdate) => void, signal?: AbortSignal) {
     const recent: string[] = [];
     this.recentWork.set(runId, recent);
     let latest: RunProgressUpdate | undefined;
@@ -502,6 +502,11 @@ export class Orchestrator {
       publish({...latest,runId,mode,taskId:event.taskId,type:event.kind,message:sanitizeProgressText(message)});
     });
     return (update: RunProgressUpdate) => {
+      if (update.taskId) {
+        const until = mode === "goal" ? Date.parse(update.deadlineAt ?? "") : Infinity;
+        this.runBuses.get(runId)?.workerProgress(update.taskId, update.type,
+          () => !signal?.aborted && this.now().getTime() < until);
+      }
       this.recordActivity(runId,{kind:"progress",phase:update.phase,taskId:update.taskId,message:update.message});
       if (update.taskId) this.observe(runId,update.taskId, mode==="goal" && update.type==="task_review_passed" ? "goal_task_passed" : update.type);
       latest = update;
@@ -536,7 +541,11 @@ export class Orchestrator {
       }
       case "message": case "relay": {
         const bus=this.runBuses.get(runId);
-        if(!bus?.hasSubscriber(command.to)) throw new Error("No active target worker");
+        const live=this.activeRuns.get(runId);
+        if(!bus || !live || live.controller.isCancelled()) throw new Error("No active target worker");
+        if(!bus.hasSubscriber(command.to) && !(command.action==="relay" && command.intent==="response" &&
+            !live.controller.isPaused() && bus.canBufferReply(command.to,command.thread)))
+          throw new Error("No active target worker");
         if(command.action==="relay") {
           const source=this.peerLinks.get(runId)?.get(command.peer);
           if(!source || !matchesWorkspaceIdentity(source,command.peerCwd)) throw new Error("Peer not authorized");
@@ -622,6 +631,11 @@ export class Orchestrator {
       await sendControl({agentDir:this.agentDir,cwd:dest.cwd,runId:peer},
         {action:"relay",peer:runId,peerCwd:cwd,to,from:memo.from,thread:memo.threadId,message:memo.body,
           intent:memo.kind==="request" || memo.kind==="response" ? memo.kind : "memo"},abort.signal);
+    }, peer => {
+      const workspace=peers.get(peer);
+      if (!workspace) return undefined;
+      // Bind the request locally, without putting workspace paths on the message wire.
+      return createHash("sha256").update(JSON.stringify([workspace.cwd,workspace.device,workspace.inode])).digest("hex");
     });
     const disconnect = ["orchestrator", "user"].map(name => bus.subscribe(name, message => {
       if (message.to !== name) return false;
@@ -794,7 +808,7 @@ export class Orchestrator {
     const startedAt = this.now().toISOString();
     const finish = await this.openRun({ runId, mode: "goal", controller, cwd }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
-    const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress);
+    const onProgress = this.workReporter(runId, "goal", runDir, options.onProgress, options.signal);
     try {
       const runOptions = {
         anchor: options.runners ? undefined : goalAnchor(this.agentDir,cwd,runId,{
@@ -1027,7 +1041,7 @@ export class Orchestrator {
     const startedAt = this.now().toISOString();
     const finish = await this.openRun({ runId, mode: "team", controller, cwd: repoRoot }, runDir, options.onProgress);
     const intermediates = beginIntermediates(runDir);
-    const onProgress = this.workReporter(runId, "team", runDir, options.onProgress);
+    const onProgress = this.workReporter(runId, "team", runDir, options.onProgress, options.signal);
     const revoke=()=>interruption?.receipt.close();
     const off=interruption?controller.onEvent(revoke):undefined;
     if(interruption) options.signal?.addEventListener("abort",revoke,{once:true});
