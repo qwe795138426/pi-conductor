@@ -1,0 +1,14 @@
+Pi Conductor (npm: pi-conductor-orchestrator)
+https://github.com/qwe795138426/pi-conductor
+
+The Pi Conductor extension and its shared runtime are distributed under the
+MIT License (see LICENSE). The shared modules in paseo-conductor/server/core/
+are part of this project. They are used by both the extension and the optional
+Paseo panel. Repository history credits Yining Feng for these modules:
+control.ts and portable-locks.ts originated in src/core/ and were shared in
+89ec252; live.ts was added in 89ec252 and history.ts in 5b6a564.
+
+The optional panel is developed against the Paseo plugin SDK (@getpaseo/plugin,
+https://github.com/getpaseo/paseo, Apache-2.0). Neither that SDK nor the panel
+entry points and UI are bundled in this npm package. Separately installed
+dependencies retain their own licenses. This notice does not change them.

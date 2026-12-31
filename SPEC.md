@@ -182,7 +182,7 @@ Behavioral rules:
 
 ## Acceptance criteria for this build
 
-1. Package loads as a Pi extension (`pi -e /home/fyn/项目/pi-conductor` or package path).
+1. Package loads as a Pi extension (`pi -e ./pi-conductor` or package path).
 2. Goal mode works end-to-end with fake/real sessions: plan, execute, review, rework,
    persist, resume.
 3. Adaptive router selects models from live registry without cost; honors tiers,
