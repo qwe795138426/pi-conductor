@@ -193,10 +193,11 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
       systemPrompt: `You are a pi-conductor team worker. Work only in ${request.cwd}. Do not delegate to other agents.` +
         (restricted ? " Inspect only. Return findings as text; do not modify files or start processes." : ""),
     });
-    let created = await open();
-    if (restricted && request.attempt === 1 && options.readerHandoff?.taskId === request.task.id) {
-      created = segmentedReader(created, () => open(true), request, options.readerHandoff, options.onUsage);
-    }
+    const initial = await open();
+    const segmented = restricted && request.attempt === 1 && options.readerHandoff?.taskId === request.task.id
+      ? segmentedReader(initial, () => open(true), request, options.readerHandoff, options.onUsage)
+      : undefined;
+    const created = segmented ?? initial;
     const collector = collectSessionText(created.session, event => options.onActivity?.({...event, role:"worker", taskId:request.task.id}), request.remainingTurns ?? options.config.budgets.maxTurnsPerTask,usage=>options.onUsage?.("worker",usage,created.capabilities.model?.ref),request);
     const messageBus = request.artifactDir && typeof created.session.steer === "function"
       ? getMessageBus(messageFilePath(request.artifactDir))
@@ -242,9 +243,11 @@ export function createSessionTeamWorker(options: SessionTeamRunnerOptions): Team
         };
       }
       const text = collector.answer();
-      const parsed = parseTaskResultBlock(text);
+      const parsed = segmented ? segmented.terminalResult(text) : parseTaskResultBlock(text);
       return {
         status: parsed?.status ?? "failed",
+        // A terminal report about a provider error isn't a failed transport.
+        ...(segmented ? {retryable:false} : {}),
         ...(!parsed ? {error:"Missing TASK_RESULT status"} : {}),
         summary: parsed?.summary || text.trim().slice(0, 500),
         text,

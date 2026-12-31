@@ -254,6 +254,9 @@ export interface CheckReceipt {
 }
 
 export interface RunnerResult {
+  /** Raw evidence for an already parsed segmented worker result. Unlike
+   * legacy text, this is never a source of status or summary. */
+  readerEvidence?: string;
   beforeTools?: boolean;
   checkReceipts?: CheckReceipt[];
   status?: "done" | "partial" | "blocked" | "failed";

@@ -36,7 +36,7 @@ for (const scenario of ["normal", "duplicate", "missing usage", "wrong leaf", "r
       streamSimple(model: Model<Api>, context: { messages: unknown[] }) {
         const n = compacting ? 0 : ++answers;
         const reading = n >= 2 && n <= 9;
-        const text = n === 0 ? "Prior read results summarized." : n === 11 ? "TASK_RESULT:\nstatus: done\nsummary: inspected" :
+        const text = n === 0 ? "Prior read results summarized." : n === 11 ? "TASK_RESULT:\nstatus: done\nsummary: verified the task result format." :
           n === 12 ? JSON.stringify({decision: "pass", summary: "valid", criteria: criteria.map(criterion => ({criterion, passed:true, evidence:"fixture"})), requiredChanges:[]}) :
           JSON.stringify({ completed: n === 1 ? 1 : 2, finding: `record ${n}` });
         const input = Math.ceil(JSON.stringify(context.messages).length / 4), totalTokens = input + 12;
@@ -89,7 +89,8 @@ for (const scenario of ["normal", "duplicate", "missing usage", "wrong leaf", "r
     // Team's unpublished task stops the wave as failed, the task itself stays blocked.
     assert.equal(result.state.tasks[0].status, ok ? "completed" : "blocked");
     assert.equal(result.state.status, ok ? "complete" : "failed");
-    if (!ok) assert.equal(result.state.tasks[0].error, "Reader did not settle cleanly");
+    if (ok) assert.equal(result.state.tasks[0].summary, "verified the task result format.");
+    else assert.equal(result.state.tasks[0].error, "Reader did not settle cleanly");
     assert.equal(answers, ok ? 12 : 10);
     assert.equal(result.state.tasks[0].turns, answers);
     assert.equal(reviews, ok ? 1 : 0);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import * as sdk from "@earendil-works/pi-coding-agent";
@@ -25,8 +26,18 @@ test("history pressure needs a short baseline and two consecutive large, degrade
 });
 
 type Scenario="control"|"rotate"|"cancel"|"terminal"|"pending"|"denied"|"malformed"|"expired"|"late"|"permission"|"cold-failure"|"unmetered"|"budget"|"drift"|"orphan-tool";
-async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
-    checkpoint?: {finding: string; fenced?: boolean; invalid?: string; stop?: "blocked" | "mixed" | "done"}){
+type Terminal = {text: string; status: "done" | "blocked" | "partial" | "failed"; summary: string};
+interface Checkpoint {
+  finding: string;
+  fenced?: boolean;
+  invalid?: string;
+  stop?: "blocked" | "mixed" | "done";
+  terminal?: Terminal;
+  interrupt?: "pending" | "unmetered" | "collector" | "cancel";
+}
+async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario, checkpoint?: Checkpoint){
+  const terminal = checkpoint?.terminal;
+  const interrupt = checkpoint?.interrupt;
   const tmp=makeTempDir();t.after(tmp.cleanup);
   const cwd=path.join(tmp.dir,"work"),agentDir=path.join(tmp.dir,"agent");
   for(const dir of [cwd,agentDir])mkdirSync(dir,{mode:0o700});
@@ -44,7 +55,8 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
   const offset=mode==="goal"?1:0;
   // One tool turn precedes the first answer. Fenced examples must reach
   // all five segments; an explicit early terminal must finish on the first.
-  const segments = checkpoint?.stop==="done" ? 1 : scenario==="terminal" && !checkpoint?.fenced ? 2 : criteria.length;
+  const segments = scenario!=="terminal" || checkpoint?.fenced ? criteria.length :
+    terminal || checkpoint?.stop==="done" ? 1 : 2;
   const last = segments+1;
   runtime.registerProvider("history-fixture",{
     api:"history-fixture" as never,apiKey:"offline-only",baseUrl:"http://127.0.0.1:1",
@@ -56,14 +68,14 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
       const text=n===0?JSON.stringify({tasks:[task]}):
         n===2 && checkpoint?.invalid ? checkpoint.invalid :
         n===2 && checkpoint?.stop==="blocked"?"TASK_RESULT:\nstatus: blocked\nsummary: permission required":
-        n===last?final:n===last+1?
+        n===last ? terminal?.text ?? final : n===last+1?
         JSON.stringify({decision:"pass",summary:"checked",criteria:criteria.map(criterion=>({criterion,passed:true,evidence:"fixture"})),requiredChanges:[]}):
         n===last+2?JSON.stringify({decision:"complete",summary:"done",remainingWork:[]}):
         checkpoint?.fenced ? "```json\n"+part+"\n```" : part +
         (checkpoint?.stop==="mixed" ? "\n"+final : "");
       const read={type:"toolCall" as const,id:"read1",name:"read",arguments:{path:"notes.txt"}};
       const message:AssistantMessage={role:"assistant",api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),
-        usage:scenario==="unmetered" && n===2 ? {...cost,totalTokens:0,cost:{...cost,total:0}} :
+        usage:(scenario==="unmetered" || interrupt==="unmetered") && n===2 ? {...cost,totalTokens:0,cost:{...cost,total:0}} :
           {...cost,input:11,output:6,totalTokens:17,cost:{...cost,total:0}},stopReason:n===1?"toolUse":"stop",
         content:n===1?[read]:[{type:"text",text}]};
       const stream=createAssistantMessageEventStream();
@@ -92,13 +104,15 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
         getMessageBus(messageFilePath(path.join(artifactRoot,"history"))).call({from:"worker:T",to:"user",body:"permission?",metadata:{category:"permission"}});
       }
       if(cold && scenario==="drift")deliverOld!({type:"agent_start"});
-      if(["late","drift","orphan-tool"].includes(scenario) && sessions.length===offset+1){
+      if((interrupt==="collector" || ["late","drift","orphan-tool"].includes(scenario)) && sessions.length===offset+1){
         const subscribe=s.subscribe.bind(s);
         s.subscribe=(listener:(e:unknown)=>void)=>{
           deliverOld=listener;
           return subscribe((e:{type:string;message?:{role?:string}})=>{
             if(scenario==="orphan-tool" && e.type==="message_end" && e.message?.role==="toolResult")return;
             listener(e);
+            if(interrupt==="collector" && e.type==="agent_settled")
+              listener({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:" changed"}});
           });
         };
       }
@@ -122,7 +136,10 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
           for(let i=0;i<8192;i++)s.sessionManager.appendCustomEntry("history-sample",{i,payload:"x".repeat(1024)});
         }
         await prompt(...args);
-        if(scenario==="pending" && input.includes("Host segment 1/"))await s.steer("unconsumed input");
+        if(input.includes("Host segment 1/")){
+          if(scenario==="pending" || interrupt==="pending")await s.steer("unconsumed input");
+          if(interrupt==="cancel")stop.abort("after terminal, before prompt return");
+        }
       };
       return created;
     }} as unknown as PiSdkLike});
@@ -144,6 +161,47 @@ async function inspect(t:TestContext, mode:"goal"|"team", scenario:Scenario,
   assert.equal(events.filter(k=>k==="task_started").length,1);
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(disposed.slice().sort(),sessions.slice().sort());
+  if(interrupt){
+    assert.equal(prompts.length,1);
+    assert.equal(inputs.length,offset+2);
+    assert.equal(usage.totalTokens,(inputs.length-Number(interrupt==="unmetered"))*17);
+    assert.ok(!events.includes("task_review_passed"));
+    if(interrupt==="cancel")assert.equal(result.state.status,"cancelled");
+    else {
+      assert.equal(state.status,"blocked");
+      const reason="workerAttempts" in state ? state.blockedReason : state.error;
+      assert.equal(reason,interrupt==="collector" ? "Missing or inconsistent reader result" : "Reader did not settle cleanly");
+    }
+    return;
+  }
+  if(terminal){
+    const done = terminal.status === "done";
+    assert.equal(prompts.length,segments);
+    assert.equal(samples.length,segments-1);
+    assert.equal(events.filter(e=>e==="task_review_passed").length,Number(done));
+    assert.equal(usage.byRole.worker.totalTokens,last*17);
+    assert.equal(usage.totalTokens,inputs.length*17);
+    // Inspect the artifact consumed by the reviewer, not just the run status.
+    if(mode==="goal" || done){
+      const file = mode==="goal" ? "worker-attempt-1.json" : "worker-result.json";
+      const key = "tasks/T/"+file;
+      const raw = path.join(result.runDir,key);
+      const saved = JSON.parse(existsSync(raw) ? readFileSync(raw,"utf8") :
+        JSON.parse(gunzipSync(readFileSync(path.join(result.runDir,"intermediates.json.gz"))).toString())[key]);
+      const worker = mode==="goal" ? saved.result : saved;
+      assert.equal(worker.status,terminal.status);
+      assert.equal(worker.summary,terminal.summary);
+      assert.equal(worker.text,terminal.text);
+    }
+    if(!done){
+      assert.equal(state.status,mode==="goal" || terminal.status==="blocked" ? "blocked" : "failed");
+      assert.equal("workerAttempts" in state ? state.blockedReason : state.error,terminal.summary);
+      assert.equal(inputs.length,offset+last,"no review, retry or replan");
+      assert.equal(state.turns,last);
+      return;
+    }
+    assert.equal("workerAttempts" in state ? state.lastWorkerSummary : state.summary,terminal.summary);
+  }
   if(checkpoint?.invalid || (checkpoint?.stop && checkpoint.stop!=="done")){
     assert.equal(state.status,"blocked");
     const reason = "workerAttempts" in state ? state.blockedReason : state.error;
@@ -214,9 +272,37 @@ for (const mode of ["goal","team"] as const) {
     string: JSON.stringify(quoted), array: JSON.stringify([quoted]), quote: "> "+quoted,
     prose: "For example:\n"+quoted, nested: 'TASK_RESULT:\nsummary: "status: done"',
     mixed: '```json\n{"completed":1,"finding":"checked"}\n```\n'+final,
-    conflict: 'TASK_RESULT:\nstatus: blocked\nsummary: "The example says '+quoted+'"',
+    statusTwice: final+"\nstatus: done", summaryTwice: final+"\nsummary: no",
+    badStatus: "TASK_RESULT: status: approved", unknown: final+"\nextra: unknown",
+    fencedResult: "```yaml\n"+final+"\n```", trailingJson: final+'\n{"completed":1,"finding":"not a field"}',
+    unclosed: '```json\n{"completed":1,"finding":"'+quoted+'"}',
     duplicate: final+"\n"+final,
   })) test(`${mode} invalid envelope: ${label}`, t=>inspect(t,mode,"terminal",{finding:"unused",invalid}));
+  const fields = (summary:string)=>"TASK_RESULT:\r\nstatus: done\r\nsummary: "+summary+
+    "\r\nchanges:\r\n- none\r\nverification:\r\n- synthetic feedback checked\r\nremaining:\r\n- none";
+  const cases: Record<string,Terminal> = {};
+  for(const summary of ["verified the five sections.","verified the task result format."])
+    cases[summary] = {text:fields(summary),status:"done",summary};
+  const example = '"The example says '+quoted+'"';
+  cases["quoted done in blocked"] = {text:"TASK_RESULT:\nstatus: blocked\nsummary: "+example,status:"blocked",summary:example};
+  const reference = "Read TASK_RESULT: status: blocked summary: example only.";
+  cases["quoted blocked in done"] = {text:fields(reference),status:"done",summary:reference};
+  cases["evidence list"] = {text:final+"\nverification:\n- saw TASK_RESULT: status: failed summary: old log",status:"done",summary:"checked"};
+  cases["spaced inline"] = {text:" \tTask_Result :  STATUS : DoNe  summary : task-result sample. \r\n",status:"done",summary:"task-result sample."};
+  cases["block scalar"] = {text:"TASK_RESULT:\n\n status: done\nsummary: |\n  checked the task result\n  with care\nremaining: none",status:"done",summary:"checked the task result\nwith care"};
+  cases["nested fields"] = {text:"TASK_RESULT:\nstatus: done\nsummary: >-\n  TASK_RESULT:\n  status: blocked\n  summary: example\nchanges: none",
+    status:"done",summary:"TASK_RESULT: status: blocked summary: example"};
+  cases["partial"] = {text:"TASK_RESULT: status: partial\nsummary: task result incomplete",status:"partial",summary:"task result incomplete"};
+  cases["failed"] = {text:"TASK_RESULT: status: failed\nsummary: observed 503 in sample",status:"failed",summary:"observed 503 in sample"};
+  for (const [label,terminal] of Object.entries(cases))
+    test(`${mode} reader terminal: ${label}`,t=>inspect(t,mode,"terminal",{finding:"checked",terminal}));
+  test(`${mode} reader terminal: after fenced checkpoints`,t=>inspect(t,mode,"terminal",{
+    finding:quoted,fenced:true,terminal:cases["quoted blocked in done"],
+  }));
+  for (const interrupt of ["pending","unmetered","collector","cancel"] as const)
+    test(`${mode} terminal guard: ${interrupt}`,t=>inspect(t,mode,"terminal",{
+      finding:"unused",terminal:cases["quoted blocked in done"],interrupt,
+    }));
   for (const stop of ["done","blocked","mixed"] as const)
     test(`${mode} checkpoint boundary: ${stop}`, t=>inspect(t, mode, "terminal", {finding:"checked",stop}));
 }

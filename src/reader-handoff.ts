@@ -1,4 +1,5 @@
-import { parseTaskResultBlock } from "./goal/prompts.ts";
+import { parseReaderResult } from "./reader-result.ts";
+import type { ParsedTaskResultBlock } from "./goal/prompts.ts";
 import { getMessageBus, messageFilePath } from "./messaging.ts";
 import { extractUsageFromAssistantMessage, type TokenUsageSnapshot } from "./orchestrator/usage.ts";
 import type { CreatedWorkerSession, WorkerSessionLike } from "./types.ts";
@@ -108,16 +109,6 @@ function answer(message: ResponseMessage) {
     ? message.content.filter(b => b.type === "text").map(b => b.text).join("") : "";
 }
 
-// Only a top-level result with its own status can terminate a segment. The
-// runners reparse the answer with the ordinary, last-marker-wins parser;
-// reject ambiguous blocks rather than let a quoted example change the status.
-function terminalAnswer(text: string) {
-  const block = text.trim();
-  const header = /^TASK_RESULT:[ \t]*(?:\r?\n[ \t]*)?status:[ \t]*(done|partial|blocked|failed)(?:\s+summary:([\s\S]*))?$/i.exec(block);
-  if (!header || /^[ \t]*TASK_RESULT:/im.test(header[2] ?? "")) return false;
-  return parseTaskResultBlock(block)?.status === header[1].toLowerCase();
-}
-
 function checkpointFinding(text: string, step: number): string {
   // Unwrap at most one complete JSON fence. Never extract a substring from
   // prose or fall back to scanning malformed input for a result marker.
@@ -145,11 +136,16 @@ function idle(s: AgentSession) {
     s.isBashRunning === false && s.hasPendingBashMessages === false && s.pendingMessageCount === 0;
 }
 
+interface SegmentedSession extends CreatedWorkerSession {
+  terminalResult(text: string): ParsedTaskResultBlock;
+}
+
 // Output, accounting, role lease, timeout, bus subscription and final result
 // all stay with the calling runner. Only the native session changes, at most once.
 export function segmentedReader(current: CreatedWorkerSession, open: () => Promise<CreatedWorkerSession>,
   request: Reader, policy: ReaderHandoff,
-  recordSummary?: (role: "worker", usage: TokenUsageSnapshot, model?: string) => void): CreatedWorkerSession {
+  recordSummary?: (role: "worker", usage: TokenUsageSnapshot, model?: string) => void): SegmentedSession {
+  let terminal: { text: string; result: ParsedTaskResultBlock } | undefined;
   const criteria = [...request.task.acceptanceCriteria];
   const limit = request.remainingTurns ?? 0;
   const pressure = new ProjectionPressure();
@@ -190,6 +186,7 @@ export function segmentedReader(current: CreatedWorkerSession, open: () => Promi
       let receipts = 0;
       const previousTurns = turns;
       let last = "";
+      let candidate: ParsedTaskResultBlock | undefined;
       const tools = new Set<string>();
       const outstanding = new Set<string>();
       const owner = current;
@@ -201,7 +198,7 @@ export function segmentedReader(current: CreatedWorkerSession, open: () => Promi
         if (event.type === "agent_start") settled = false;
         if (event.type === "agent_settled") settled = !compactParent && event.aborted === false;
         if (event.type === "turn_start") {
-          if (compactParent || awaitingAnswer || terminalAnswer(last)) unsafe = true;
+          if (compactParent || awaitingAnswer || candidate) unsafe = true;
           awaitingAnswer = true;
         }
         if (event.type === "tool_execution_start") {
@@ -244,6 +241,7 @@ export function segmentedReader(current: CreatedWorkerSession, open: () => Promi
             else outstanding.add(block.id);
           }
           last = answer(event.message);
+          candidate = parseReaderResult(last);
         }
         if (event.type === "turn_end") turns++;
         listener?.(event);
@@ -256,7 +254,10 @@ export function segmentedReader(current: CreatedWorkerSession, open: () => Promi
         check(settled && !compactParent && idle(source) && !tools.size && !outstanding.size && !unsafe && !awaitingAnswer && last && turns <= limit &&
           receipts === turns - previousTurns,
           "Reader did not settle cleanly");
-        if (terminalAnswer(last)) return;
+        if (candidate) {
+          terminal = {text: last, result: candidate};
+          return;
+        }
         check(step < criteria.length && turns < limit && last.length <= 1024,
           "Missing terminal result or invalid segment");
         evidence.push(checkpointFinding(last, step));
@@ -313,5 +314,15 @@ export function segmentedReader(current: CreatedWorkerSession, open: () => Promi
     get isIdle() { return current.session.isIdle; },
     get pendingMessageCount() { return current.session.pendingMessageCount; },
   };
-  return {...current, session, async dispose() { closed = true; listener = undefined; await current.dispose(); }};
+  return {
+    ...current, session,
+    terminalResult(text) {
+      // Only the settled answer seen by the original output collector may be
+      // used. No fallback to a marker search on stale or inconsistent text.
+      ensureLive();
+      check(terminal && terminal.text === text, "Missing or inconsistent reader result");
+      return terminal.result;
+    },
+    async dispose() { closed = true; listener = undefined; await current.dispose(); },
+  };
 }

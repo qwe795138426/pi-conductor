@@ -159,12 +159,13 @@ async function runSession(
     systemPrompt: `You are the pi-conductor ${role}. Follow the requested output contract precisely. Work in ${request.cwd}.`,
   });
 
-  let sessionResult = await open();
+  const initial = await open();
   const reader = request as WorkerRequest;
-  if (role === "worker" && inspectOnly && reader.attempt === 1 && !reader.verificationOnly &&
-      options.readerHandoff && options.readerHandoff.taskId === taskId) {
-    sessionResult = segmentedReader(sessionResult, () => open(true), reader, options.readerHandoff, options.onUsage);
-  }
+  const segmented = role === "worker" && inspectOnly && reader.attempt === 1 && !reader.verificationOnly &&
+      options.readerHandoff && options.readerHandoff.taskId === taskId
+    ? segmentedReader(initial, () => open(true), reader, options.readerHandoff, options.onUsage)
+    : undefined;
+  const sessionResult = segmented ?? initial;
   const output = new SessionOutput(event => options.onActivity?.({...event, role, taskId}));
   output.onUsage=usage=>options.onUsage?.(role,usage,sessionResult.capabilities.model?.ref);
   if(role==="worker") output.setWorkerScope(request.cwd,(request as WorkerRequest).task.predictedFiles);
@@ -263,7 +264,8 @@ async function runSession(
     }
     if (output.stalled) return {status:"blocked",summary:"Repeated identical tool failures",turns:output.turns,retryable:false};
     if (output.budgetReached) return {status:"blocked",summary:"turn budget exhausted",turns:output.turns};
-    const parsedTaskResult = parseTaskResultBlock(output.answer());
+    const text = output.answer();
+    const parsedTaskResult = segmented ? segmented.terminalResult(text) : parseTaskResultBlock(text);
     const modelRef = sessionResult.capabilities.model?.ref;
     // The SDK finishing a prompt is not proof the worker completed its task.
     if (role === "worker" && !parsedTaskResult) {
@@ -275,8 +277,8 @@ async function runSession(
     return {
       status: parsedTaskResult?.status ?? "done",
       checkReceipts: output.checkReceipts,
-      summary: parsedTaskResult?.summary || output.text.trim().slice(0, 500),
-      text: output.text,
+      summary: parsedTaskResult?.summary || text.trim().slice(0, 500),
+      ...(segmented ? {readerEvidence: text} : {text}),
       turns: output.turns || 1,
       model: sessionResult.capabilities.model?.ref,
       thinkingLevel: sessionResult.capabilities.thinkingLevel,
