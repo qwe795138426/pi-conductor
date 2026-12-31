@@ -40,23 +40,27 @@ export class HandoffStore {
 
   private nextSeq(): number {
     assertCheckpointPath(this.runDir,this.indexPath);
+    let highest = 0;
     if (existsSync(this.indexPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(this.indexPath, "utf8")) as unknown;
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const maxSeq = Math.max(...parsed.map((item) => (item && typeof item === "object" ? Number((item as { seq?: unknown }).seq) || 0 : 0)));
-          if (maxSeq > 0) return maxSeq + 1;
+        const index: unknown = JSON.parse(readFileSync(this.indexPath, "utf8"));
+        if (Array.isArray(index)) {
+          for (const item of index) {
+            if (Number.isSafeInteger(item?.seq)) highest = Math.max(highest, item.seq);
+          }
         }
       } catch {
-        // fall through to directory scan
+        // A missing or malformed index is rebuilt by the next write.
       }
     }
-    try {
-      const files = readdirSync(this.handoffsDir).filter((file) => file.endsWith(".json") && file !== "index.json");
-      return files.length + 1;
-    } catch {
-      return 1;
+    // The artifact is published before the index. Even a valid index may lag;
+    // reserve every published filename, including unreadable artifacts and gaps.
+    for (const file of readdirSync(this.handoffsDir)) {
+      const match = /^handoff-([1-9]\d*)-[\w.-]+-to-[\w.-]+\.json$/.exec(file);
+      if (match) highest = Math.max(highest, Number(match[1]));
     }
+    if (!Number.isSafeInteger(highest + 1)) throw new Error("Handoff sequence exhausted");
+    return highest + 1;
   }
 
   write(input: HandoffInput): HandoffArtifact {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync,symlinkSync,linkSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -383,6 +383,56 @@ test("usage ledger accounts tokens/turns per role and model without cost fields"
     extractUsageFromAssistantMessage({ role: "assistant", content: "no usage" }),
     undefined,
   );
+});
+
+test("a stale handoff index cannot overwrite the last published artifact after restart", t=>{
+  const temp=makeTempDir(); t.after(temp.cleanup);
+  const store=new HandoffStore(temp.dir);
+  const roles={fromRole:"worker",toRole:"reviewer"};
+  store.write({...roles,summary:"first"});
+  const previous=readFileSync(store.indexPath);
+  const second=store.write({...roles,summary:"saved before interruption"});
+  const saved=readFileSync(second.path!);
+  // Model the disk state after publishing #2 but before replacing index.json.
+  writeFileSync(store.indexPath,previous);
+  const reopened=new HandoffStore(temp.dir);
+  const third=reopened.write({...roles,summary:"after restart"});
+  assert.equal(third.seq,3);
+  assert.deepEqual(readFileSync(second.path!),saved);
+  assert.deepEqual(reopened.list().map(item=>item.summary),["first","saved before interruption","after restart"]);
+  assert.deepEqual(JSON.parse(readFileSync(store.indexPath,"utf8")),reopened.list());
+});
+
+for(const state of ["missing","malformed"]) test(`handoff sequence respects gaps with a ${state} index`,t=>{
+  const temp=makeTempDir(); t.after(temp.cleanup);
+  const store=new HandoffStore(temp.dir);
+  const input={fromRole:"worker",toRole:"reviewer",summary:"existing"};
+  const first=store.write(input);
+  const second=store.write(input);
+  const saved=readFileSync(second.path!);
+  unlinkSync(first.path!);
+  if(state==="missing") unlinkSync(store.indexPath);
+  else writeFileSync(store.indexPath,"{");
+  const next=new HandoffStore(temp.dir).write({...input,summary:"next"});
+  assert.equal(next.seq,3);
+  assert.deepEqual(readFileSync(second.path!),saved);
+  assert.deepEqual(store.list().map(item=>item.seq),[2,3]);
+});
+
+test("handoff allocation preserves the indexed high water and reserves unreadable published names",t=>{
+  const temp=makeTempDir(); t.after(temp.cleanup);
+  const store=new HandoffStore(temp.dir);
+  const input={fromRole:"worker",toRole:"reviewer",summary:"existing"};
+  const first=store.write(input);
+  unlinkSync(first.path!);
+  assert.equal(store.write(input).seq,2);
+  const damaged=path.join(store.handoffsDir,"handoff-7-planner-to-worker.json");
+  writeFileSync(damaged,"{");
+  writeFileSync(path.join(store.handoffsDir,"handoff-9-worker-to-reviewer.json.tmp-42"),"partial");
+  assert.equal(store.write(input).seq,8);
+  assert.equal(readFileSync(damaged,"utf8"),"{");
+  writeFileSync(path.join(store.handoffsDir,`handoff-${Number.MAX_SAFE_INTEGER}-worker-to-reviewer.json`),"{}");
+  assert.throws(()=>store.write(input),/sequence exhausted/);
 });
 
 test("handoff store writes safe artifacts and an index", () => {
