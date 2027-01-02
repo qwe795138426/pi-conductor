@@ -1,4 +1,4 @@
-import { classifyFailure, computeRetryDelayMs, isToolProtocolFailure, sleepWithAbort, type FailureClassification } from "../retry.ts";
+import { classifyFailure, computeRetryDelayMs, isConcurrencyLimit, isToolProtocolFailure, sleepWithAbort, type FailureClassification } from "../retry.ts";
 import type { RetryConfig } from "../types.ts";
 import { roles, type Role } from "./roles.ts";
 
@@ -22,6 +22,14 @@ export function failureOf(result: FailureEvidence): FailureClassification {
   if (parsed.code === "cancelled") return parsed;
   const code = codes.has(result.errorCode ?? "") ? result.errorCode as FailureClassification["code"]
     : isToolProtocolFailure(result.summary) ? "tool_protocol" : parsed.code;
+  // A gateway concurrency refusal is retried within the same SDK turn, with
+  // provider-slot admission and cooldown. If it reaches role recovery that
+  // bounded retry has ended (or was unavailable). Starting another role
+  // session can rotate models and duplicate the task against the same account.
+  // Retain the failure and cooldown evidence for an explicit later resume.
+  if (code === "rate_limit" && isConcurrencyLimit(message)) return {
+    code, retryable:false, retryAfterMs:result.retryAfterMs ?? parsed.retryAfterMs,
+  };
   // A failed assertion or a runner wrapper containing 'failed' isn't a transport outage.
   const transport = code !== "provider_error" || result.errorCode === code ||
     /\b5\d\d\b|ECONN|ENOTFOUND|EAI_AGAIN|overloaded|unavailable|fetch failed|network error|socket hang up/i.test(message);
